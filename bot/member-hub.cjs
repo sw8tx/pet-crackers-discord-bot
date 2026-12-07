@@ -4,7 +4,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { PermissionFlagsBits: P, MessageFlags } = require('discord.js');
 const { dataDirectory, readJson, writeJson, lock, problem, safeCode, snowflake, nonce, object, now,
-  loadLayout, isOwnedMessage, ensurePublicPanel } = require('./community-core.cjs');
+  loadLayout, isOwnedMessage, isOwnedInteractionReply, ensurePublicPanel } = require('./community-core.cjs');
 const { readEmojiIds } = require('./community-theme.cjs');
 const { assertRoleMutationSafety } = require('./role-safety.cjs');
 const { HUB_VERSION, HUB_IDS: IDS, ROLE_SPECS, SELECTABLE, buildMemberHub, buildRolePicker,
@@ -302,7 +302,7 @@ async function selectRoles(interaction, dir, id, options) {
       form.guildId !== interaction.guildId || form.guildId !== context.guild.id || form.channelId !== interaction.channelId ||
       form.channelId !== context.state.channelId || form.sourceMessageId !== panel?.messageId ||
       !stamp(form.expiresAt) || form.usedAt !== null || !(flags & MessageFlags.Ephemeral) ||
-      !isOwnedMessage(interaction.message, context.botId, [IDS.select + id]) || !validSelection(interaction.values)) throw problem('FORM_INVALID');
+      !isOwnedInteractionReply(interaction.message, context.botId, [IDS.select + id]) || !validSelection(interaction.values)) throw problem('FORM_INVALID');
   if (form.expiresAt <= now(options)) throw problem('FORM_EXPIRED');
   // Persist the desired role set first; a failed form consumption can never
   // duplicate changes because the event watermark is in the same intent file.

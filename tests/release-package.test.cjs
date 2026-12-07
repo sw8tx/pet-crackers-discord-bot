@@ -1,0 +1,234 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const os = require('node:os');
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+const { verifyRelease } = require('../scripts/verify-release.cjs');
+const { sha256, MAX_BUNDLE_BYTES } = require('../updater.cjs');
+
+const execute = promisify(execFile);
+const SCRIPT = path.resolve(__dirname, '../scripts/verify-release.cjs');
+const VERSION = '2026.12.07.fixture';
+const clone = value => JSON.parse(JSON.stringify(value));
+const sourcePath = (env, name) => path.join(env.root, 'bot', ...name.split('/'));
+const releasePath = env => path.join(env.root, env.pointer.bundlePath);
+async function writeRelease(env, value = env.bundle, pointerVersion = value.version) {
+  env.bundle = value;
+  const bytes = Buffer.from(JSON.stringify(value, null, 2) + '\n');
+  env.pointer = { schema: 1, version: pointerVersion, bundlePath: 'releases/' + pointerVersion + '.json',
+    sha256: sha256(bytes), bytes: bytes.length };
+  await fs.mkdir(path.join(env.root, 'releases'), { recursive: true });
+  await fs.writeFile(releasePath(env), bytes);
+  await fs.writeFile(path.join(env.root, 'bootstrap.json'), bytes);
+  await fs.writeFile(path.join(env.root, 'latest.json'), JSON.stringify(env.pointer));
+}
+async function fixture(t) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pc-release-check-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const pkg = { name: 'pet-crackers-release-fixture', version: '1.0.0', private: true,
+    dependencies: { beta: '2.0.0', alpha: '1.0.0' } };
+  const lock = { name: pkg.name, version: pkg.version, lockfileVersion: 3, packages: {
+    '': { name: pkg.name, version: pkg.version, dependencies: { alpha: '1.0.0', beta: '2.0.0' } },
+    'node_modules/alpha': { version: '1.0.0' }, 'node_modules/beta': { version: '2.0.0' },
+  } };
+  const files = [
+    { path: 'index.cjs', content: "throw new Error('SOURCE_MUST_NOT_EXECUTE');\n" },
+    { path: 'package.json', content: JSON.stringify(pkg, null, 2) + '\n' },
+    { path: 'package-lock.json', content: JSON.stringify(lock, null, 2) + '\n' },
+    { path: 'nested/helper.cjs', content: "module.exports = '🐾 ready';\n" },
+  ].map(file => ({ ...file, sha256: sha256(Buffer.from(file.content)) }));
+  const env = { root, bundle: { schema: 1, version: VERSION, entryPoint: 'index.cjs', files } };
+  for (const file of files) {
+    await fs.mkdir(path.dirname(sourcePath(env, file.path)), { recursive: true });
+    await fs.writeFile(sourcePath(env, file.path), file.content);
+  }
+  await writeRelease(env);
+  return env;
+}
+async function replacePackagedJson(env, filename, mutate) {
+  const file = env.bundle.files.find(item => item.path === filename);
+  const data = JSON.parse(file.content);
+  mutate(data);
+  file.content = JSON.stringify(data, null, 2) + '\n';
+  file.sha256 = sha256(Buffer.from(file.content));
+  await fs.writeFile(sourcePath(env, filename), file.content);
+  await writeRelease(env);
+}
+async function rejectsCode(root, code) {
+  await assert.rejects(verifyRelease(root), error => {
+    assert.equal(error.code, code);
+    assert.equal(error.message, code);
+    assert.equal(error.cause, undefined);
+    return true;
+  });
+}
+
+test('release verification matches exact source bytes without executing code and ignores installed dependency contents', async t => {
+  const env = await fixture(t);
+  await fs.mkdir(sourcePath(env, 'node_modules'), { recursive: true });
+  await fs.writeFile(sourcePath(env, 'node_modules/private-secret.log'), 'UNREAD_INSTALLED_PRIVATE_VALUE');
+  const originalOpen = fs.open;
+  const opened = [];
+  fs.open = async (...args) => { opened.push(String(args[0])); return originalOpen(...args); };
+  let result;
+  try { result = await verifyRelease(env.root); }
+  finally { fs.open = originalOpen; }
+  assert.deepEqual(result, { version: VERSION, sha256: env.pointer.sha256, files: 4 });
+  assert.equal(opened.some(filename => filename.includes('node_modules')), false);
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(env.root, 'latest.json'), 'utf8')), env.pointer);
+  assert.equal(await fs.readFile(sourcePath(env, 'index.cjs'), 'utf8'), env.bundle.files[0].content);
+});
+
+test('pointer and immutable bundle size or hash drift is rejected with fixed codes', async t => {
+  for (const [kind, code] of [['pointer-hash', 'RELEASE_HASH_MISMATCH'], ['pointer-bytes', 'RELEASE_SIZE_MISMATCH'],
+    ['bundle-content', 'RELEASE_HASH_MISMATCH']]) {
+    const env = await fixture(t);
+    if (kind === 'pointer-hash') env.pointer.sha256 = '0'.repeat(64);
+    if (kind === 'pointer-bytes') env.pointer.bytes++;
+    if (kind === 'bundle-content') {
+      const bytes = await fs.readFile(releasePath(env));
+      bytes[bytes.indexOf(Buffer.from('ready'))] = 'R'.charCodeAt(0);
+      await fs.writeFile(releasePath(env), bytes);
+    }
+    await fs.writeFile(path.join(env.root, 'latest.json'), JSON.stringify(env.pointer));
+    await rejectsCode(env.root, code);
+  }
+});
+
+test('updater pointer and bundle validators reject traversal, invalid file hashes and version substitution', async t => {
+  const badPointer = await fixture(t);
+  await fs.writeFile(path.join(badPointer.root, 'latest.json'), JSON.stringify({ ...badPointer.pointer, bundlePath: '../private.json' }));
+  await rejectsCode(badPointer.root, 'INVALID_POINTER');
+  const badBundle = await fixture(t);
+  badBundle.bundle.files[0].content += '// changed\n';
+  await writeRelease(badBundle);
+  await rejectsCode(badBundle.root, 'INVALID_BUNDLE');
+  const wrongVersion = await fixture(t);
+  await writeRelease(wrongVersion, wrongVersion.bundle, '2026.12.07.different');
+  await rejectsCode(wrongVersion.root, 'RELEASE_VERSION_MISMATCH');
+});
+
+test('bootstrap must match the immutable bundle byte for byte', async t => {
+  const env = await fixture(t);
+  await fs.appendFile(path.join(env.root, 'bootstrap.json'), ' ');
+  await rejectsCode(env.root, 'RELEASE_BOOTSTRAP_MISMATCH');
+});
+
+test('a source edit after packaging cannot pass even when the pointer and bundle are valid', async t => {
+  const env = await fixture(t);
+  await fs.appendFile(sourcePath(env, 'nested/helper.cjs'), '// source moved ahead of release\n');
+  await rejectsCode(env.root, 'RELEASE_SOURCE_MISMATCH');
+});
+
+test('omitted package source, newly added source and removed source all fail exact file-set verification', async t => {
+  for (const kind of ['omitted', 'extra', 'removed']) {
+    const env = await fixture(t);
+    if (kind === 'omitted') {
+      env.bundle.files = env.bundle.files.filter(file => file.path !== 'nested/helper.cjs');
+      await writeRelease(env);
+    }
+    if (kind === 'extra') await fs.writeFile(sourcePath(env, 'new-system.cjs'), 'module.exports = {};\n');
+    if (kind === 'removed') await fs.unlink(sourcePath(env, 'nested/helper.cjs'));
+    await rejectsCode(env.root, 'RELEASE_SOURCE_SET_MISMATCH');
+  }
+});
+
+test('dependency lock metadata and direct exact versions must match the packaged manifest, independent of property order', async t => {
+  for (const mutate of [
+    lock => { lock.packages[''].dependencies.alpha = '1.0.1'; },
+    lock => { lock.packages['node_modules/alpha'].version = '9.0.0'; },
+    lock => { delete lock.packages['node_modules/beta']; },
+    lock => { lock.name = 'different-project'; },
+    lock => { lock.packages[''].version = '2.0.0'; },
+    lock => { lock.packages[''].devDependencies = { test: '^1.0.0' }; },
+    lock => { lock.lockfileVersion = 1; },
+  ]) {
+    const env = await fixture(t);
+    await replacePackagedJson(env, 'package-lock.json', mutate);
+    await rejectsCode(env.root, 'RELEASE_DEPENDENCIES_MISMATCH');
+  }
+});
+
+test('pointer, bundle, bootstrap and source reads remain bounded before parsing their contents', async t => {
+  for (const [kind, size] of [['pointer', 16 * 1024 + 1], ['bundle', MAX_BUNDLE_BYTES + 1],
+    ['bootstrap', MAX_BUNDLE_BYTES + 1], ['source', 1024 * 1024 + 1]]) {
+    const env = await fixture(t);
+    const filename = kind === 'pointer' ? path.join(env.root, 'latest.json') : kind === 'bundle' ? releasePath(env)
+      : kind === 'bootstrap' ? path.join(env.root, 'bootstrap.json') : sourcePath(env, 'nested/helper.cjs');
+    await fs.writeFile(filename, Buffer.alloc(size, 32));
+    await rejectsCode(env.root, 'RELEASE_TOO_LARGE');
+  }
+});
+
+test('source traversal has bounded file count and depth', async t => {
+  const wide = await fixture(t);
+  for (let index = 0; index < 101; index++) await fs.writeFile(sourcePath(wide, 'extra-' + index + '.cjs'), '');
+  await rejectsCode(wide.root, 'RELEASE_TOO_LARGE');
+  const deep = await fixture(t);
+  await fs.mkdir(sourcePath(deep, Array(34).fill('folder').join('/')), { recursive: true });
+  await rejectsCode(deep.root, 'RELEASE_TOO_LARGE');
+});
+
+test('symlinked source files, source directories and release inputs are rejected without following their contents', async t => {
+  for (const kind of ['file', 'directory', 'bot', 'pointer', 'bootstrap', 'bundle', 'releases']) {
+    await t.test(kind, async subtest => {
+      const env = await fixture(subtest);
+      const source = kind === 'file' ? sourcePath(env, 'nested/helper.cjs') : kind === 'directory' ? sourcePath(env, 'nested')
+        : kind === 'bot' ? path.join(env.root, 'bot') : kind === 'pointer' ? path.join(env.root, 'latest.json')
+          : kind === 'bootstrap' ? path.join(env.root, 'bootstrap.json') : kind === 'bundle' ? releasePath(env) : path.join(env.root, 'releases');
+      const target = path.join(env.root, 'outside-' + kind);
+      const directory = (await fs.lstat(source)).isDirectory();
+      await fs.rename(source, target);
+      try { await fs.symlink(target, source, directory && process.platform === 'win32' ? 'junction' : directory ? 'dir' : 'file'); }
+      catch (error) {
+        if (process.platform === 'win32' && ['EPERM', 'ENOTSUP'].includes(error.code)) { subtest.skip('File symlinks are unavailable on this Windows runner.'); return; }
+        throw error;
+      }
+      await rejectsCode(env.root, 'RELEASE_SYMLINK');
+    });
+  }
+});
+
+test('an edit to an already read release input during verification invalidates the snapshot', async t => {
+  const env = await fixture(t);
+  const originalOpen = fs.open;
+  let changed = false;
+  fs.open = async (...args) => {
+    if (!changed && args[0] === sourcePath(env, 'nested/helper.cjs')) {
+      changed = true;
+      await fs.appendFile(path.join(env.root, 'latest.json'), ' ');
+    }
+    return originalOpen(...args);
+  };
+  try { await rejectsCode(env.root, 'RELEASE_CHANGED_DURING_CHECK'); }
+  finally { fs.open = originalOpen; }
+  assert.equal(changed, true);
+});
+
+test('CLI defaults to its project root and prints only version, hash and file count', async t => {
+  const env = await fixture(t);
+  await fs.mkdir(path.join(env.root, 'scripts'));
+  await fs.copyFile(SCRIPT, path.join(env.root, 'scripts/verify-release.cjs'));
+  await fs.copyFile(path.resolve(__dirname, '../updater.cjs'), path.join(env.root, 'updater.cjs'));
+  const result = await execute(process.execPath, [path.join(env.root, 'scripts/verify-release.cjs')], { cwd: os.tmpdir(), maxBuffer: 8192 });
+  assert.equal(result.stderr, '');
+  assert.deepEqual(JSON.parse(result.stdout), { version: VERSION, sha256: env.pointer.sha256, files: 4 });
+});
+
+test('CLI failures expose a fixed code without paths, file contents, dependency values or credentials', async t => {
+  const env = await fixture(t);
+  await fs.writeFile(sourcePath(env, 'private-secret.json'), 'SECRET_PRIVATE_SOURCE_VALUE');
+  await assert.rejects(execute(process.execPath, [SCRIPT, env.root], {
+    env: { ...process.env, DISCORD_BOT_TOKEN: 'SECRET_SYNTHETIC_TOKEN' }, maxBuffer: 8192,
+  }), error => {
+    assert.equal(error.code, 1);
+    assert.equal(error.stdout, '');
+    assert.deepEqual(JSON.parse(error.stderr), { error: 'RELEASE_SOURCE_INVALID' });
+    assert.doesNotMatch(error.stderr, /SECRET|private-secret|pc-release-check|stack|Error:/);
+    return true;
+  });
+});

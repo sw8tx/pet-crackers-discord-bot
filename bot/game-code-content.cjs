@@ -112,5 +112,23 @@ function buildGameCodeStatus(value, record) {
     ? 'https://discord.com/channels/' + record.guildId + '/' + record.channelId + '/' + record.messageId : null;
   return message([text(value + (url ? '\n\n[View code listing](' + url + ')' : ''))], true);
 }
+function buildGameCodeHistory({ records = [], filter = 'active', emojiIds = {} } = {}) {
+  if (!['active', 'archive'].includes(filter) || records.length > 5) throw new TypeError('Invalid game code history page.');
+  const rows = records.map(record => {
+    if (record.historyAvailability === 'pending') return '**Publishing is being checked.**\nA saved listing will appear when its original card is confirmed.';
+    if (record.historyAvailability !== 'visible') return '**Original listing unavailable.**\nA removed code is not shown again here.';
+    if (typeof record.code !== 'string' || !/^[A-Za-z0-9_-]{1,40}$/.test(record.code)) throw new TypeError('Invalid code history entry.');
+    const status = record.historyExpired ? '⌛ Announced expiry reached' : { listed: '🟢 Listed', expired: '⌛ Expired', withdrawn: '🔒 Withdrawn' }[record.status];
+    if (!status || ![record.guildId, record.channelId, record.messageId].every(snowflake)) throw new TypeError('Invalid code history status.');
+    const url = 'https://discord.com/channels/' + record.guildId + '/' + record.channelId + '/' + record.messageId;
+    return '`' + record.code + '` · **' + status + '**\n' + safeText(record.reward, 200)
+      + (record.expiresAt === null ? '\nNo expiry announced.' : `\nExpiry: <t:${Math.floor(record.expiresAt / 1000)}:f>`)
+      + (record.status === 'withdrawn' ? '\nReason: ' + safeText(record.withdrawReason, 160) : '')
+      + '\n[Open original listing](' + url + ')';
+  });
+  return message([text(`## ${icon(emojiIds, 'pc_key', '🔑')} ${filter === 'active' ? 'Active Game Codes' : 'Game Code Archive'}`),
+    text(rows.length ? rows.join('\n\n') : filter === 'active' ? 'No active codes are published right now. Choose Archive to browse expired and withdrawn listings.' : 'No archived code listings have been saved yet.'),
+    text('-# Only you can see this browser. Codes keep their exact original letter case. The team supplies listings; the bot does not verify redemption or award rewards.')], true);
+}
 module.exports = { CODE_VERSION, CODE_IDS, CODE_LIMITS, gameCodeCardIds, buildGameCodePanel, buildGameCodeModal,
-  buildGameCodeCard, buildActiveGameCodes, buildGameCodeGuide, buildGameCodeStatus };
+  buildGameCodeCard, buildActiveGameCodes, buildGameCodeGuide, buildGameCodeStatus, buildGameCodeHistory };

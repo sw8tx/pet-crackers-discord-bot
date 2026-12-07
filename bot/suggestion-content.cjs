@@ -164,9 +164,27 @@ function buildSuggestionStatus({ text: value, idea } = {}) {
   const url = idea && suggestionUrl(idea);
   return message([text(safeText(value, 2500) + (url && !idea.unavailable ? '\n\n[View suggestion](' + url + ')' : ''))], true);
 }
+function buildSuggestionHistory({ ideas = [], emojiIds = {} } = {}) {
+  if (ideas.length > 5) throw new TypeError('Invalid suggestion history page.');
+  const entries = ideas.map(idea => {
+    if (idea.historyAvailability === 'pending') return '**Publishing is being checked.**\nYour saved suggestion will appear when its original card is confirmed.';
+    if (idea.historyAvailability !== 'visible') return '**Original message unavailable.**\nIts removed content is not shown again here.';
+    const status = SUGGESTION_STATUSES[idea.status];
+    if (!status) throw new TypeError('Invalid saved suggestion status.');
+    const url = suggestionUrl(idea);
+    const votes = Object.values(idea.votes || {});
+    return '**' + safeText(idea.title, 180) + '**\n' + status.emoji + ' ' + status.label
+      + ` · ${votes.filter(vote => vote.choice === 'up').length} up · ${votes.filter(vote => vote.choice === 'down').length} down`
+      + (id(idea.statusBy) && Number.isSafeInteger(idea.statusAt) ? `\nReviewed by <@${idea.statusBy}> <t:${Math.floor(idea.statusAt / 1000)}:R>` : '')
+      + (url ? '\n[Open original suggestion](' + url + ')' : '');
+  });
+  return message([text('## ' + icon(emojiIds, 'pc_scroll', '📂') + ' My Suggestions'),
+    text(entries.length ? entries.join('\n\n') : 'You have not submitted an idea yet. Choose **Submit Suggestion** to share one with the community.'),
+    text('-# Only you can see this browser. Use Previous and Next to browse all your saved ideas. Voting and team decisions stay on the original public card.')], true);
+}
 
 module.exports = {
   SUGGESTIONS_VERSION, SUGGESTION_IDS, SUGGESTION_LIMITS, SUGGESTION_STATUSES,
   buildSuggestionPanel, buildSuggestionModal, buildSuggestionCard, buildSuggestionHelp,
-  buildMySuggestions, buildSuggestionStatus, suggestionCardIds,
+  buildMySuggestions, buildSuggestionStatus, suggestionCardIds, buildSuggestionHistory,
 };

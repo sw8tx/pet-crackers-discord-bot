@@ -12,7 +12,7 @@ const {
 const { provisionGiveaways, handleGiveawayInteraction, parseDuration, drawWinners } = require('../bot/giveaways.cjs');
 const {
   GIVEAWAY_IDS: IDS, buildGiveawayPanel, buildGiveawayModal, buildGiveawayCard,
-  buildGiveawayHelp, buildActiveGiveaways, buildGiveawayStatus,
+  buildGiveawayHelp, buildActiveGiveaways, buildGiveawayStatus, buildGiveawayHistory,
 } = require('../bot/giveaway-content.cjs');
 
 const GUILD_ID = '100000000000000001';
@@ -159,6 +159,18 @@ function interaction(env, customId, changes = {}) {
       assert.equal(this.deferred, true);
       assert.equal(Number(payload.flags || 0) & MessageFlags.Ephemeral, 0);
       calls.push({ action: 'reply', payload }); this.replied = true;
+      const message = Number(this.message?.flags) & MessageFlags.Ephemeral ? this.message : {
+        id: (++env.nextInteraction).toString(), guildId: GUILD_ID, channelId: CHANNEL_ID,
+        author: { id: BOT_ID, bot: true }, webhookId: null,
+        flags: MessageFlags.Ephemeral | MessageFlags.IsComponentsV2,
+        interactionMetadata: { id: this.id, user: { id: this.user.id }, interactedMessageId: this.message.id },
+      };
+      message.components = clone(payload.components); this.replyMessage = message; return message;
+    },
+    async deferUpdate() { calls.push({ action: 'deferUpdate' }); this.deferred = true; },
+    async followUp(payload) {
+      assert.ok(Number(payload.flags) & MessageFlags.Ephemeral);
+      calls.push({ action: 'reply', payload }); this.replied = true;
     },
     ...changes,
   };
@@ -194,6 +206,86 @@ function cardAction(env, record, action, changes = {}) {
   });
 }
 function responseText(event) { return event.calls.filter(call => call.action === 'reply').map(call => messageText(call.payload)).join('\n'); }
+function navigate(env, previous, action, changes = {}) {
+  const message = clone(previous.replyMessage);
+  const customId = message.components.flatMap(component => component.components || [])
+    .find(component => component.custom_id?.endsWith(':' + action)).custom_id;
+  return interaction(env, customId, { message, isButton: () => action !== 'filter',
+    isStringSelectMenu: () => action === 'filter', ...changes });
+}
+
+test('private results paginate every saved draw without changing winners or publishing messages', async t => {
+  const env = await prepared(t);
+  const records = [];
+  for (let index = 0; index < 6; index++) {
+    const record = await publish(env, { prize: 'Saved prize ' + index, winners: '1' });
+    await handle(env, cardAction(env, record, 'enter'));
+    await handle(env, cardAction(env, record, 'end', admin));
+    records.push(await readRecord(env, record.nonce));
+    env.time += 60_001;
+  }
+  const originalIndex = await readIndex(env);
+  const mutations = env.guild.mutations.length;
+  const opened = interaction(env, IDS.active);
+  await handle(env, opened);
+  assert.match(responseText(opened), /No giveaways are open or awaiting a draw/);
+  const results = navigate(env, opened, 'filter', { values: ['results'] });
+  await handle(env, results);
+  assert.match(responseText(results), /Page 1 of 2 · 6 results/);
+  assert.match(responseText(results), /Saved prize 5/);
+  assert.equal(responseText(results).includes('Saved prize 0'), false);
+  assert.equal(results.replyMessage.id, opened.replyMessage.id);
+  assert.equal(results.calls[0].action, 'deferUpdate');
+  validateV2(results.calls.at(-1).payload);
+  // An existing private view remains usable if staff remove the public hub.
+  env.guild.channel.messages.cache.delete(opened.message.id);
+  const next = navigate(env, results, 'next');
+  await handle(env, next);
+  assert.match(responseText(next), /Page 2 of 2 · 6 results/);
+  assert.match(responseText(next), /Saved prize 0/);
+  assert.match(responseText(next), new RegExp('<@' + USER_ID + '>'));
+  assert.equal(env.guild.mutations.length, mutations);
+  assert.deepEqual(await readIndex(env), originalIndex);
+  for (const record of records) assert.deepEqual(await readRecord(env, record.nonce), record);
+});
+
+test('a due giveaway stays visible as drawing pending, and removed originals reveal no saved content', async t => {
+  const env = await prepared(t);
+  const record = await publish(env, { prize: 'Pending community prize', duration: '10m' });
+  await handle(env, cardAction(env, record, 'enter'));
+  env.time = record.endsAt;
+  const before = await readRecord(env, record.nonce);
+  const mutations = env.guild.mutations.length;
+  const opened = interaction(env, IDS.active);
+  await handle(env, opened);
+  assert.match(responseText(opened), /Drawing pending · Entries are closed/);
+  assert.match(responseText(opened), /Pending community prize/);
+  assert.equal(responseText(opened).includes('Ended ·'), false);
+  const results = navigate(env, opened, 'filter', { values: ['results'] });
+  await handle(env, results);
+  assert.match(responseText(results), /No completed giveaways have been saved/);
+  assert.deepEqual(await readRecord(env, record.nonce), before);
+  const active = navigate(env, results, 'filter', { values: ['active'] });
+  await handle(env, active);
+  env.guild.channel.messages.cache.delete(record.messageId);
+  const refreshed = navigate(env, active, 'refresh');
+  await handle(env, refreshed);
+  assert.match(responseText(refreshed), /Original giveaway unavailable/);
+  assert.equal(responseText(refreshed).includes('Pending community prize'), false);
+  assert.equal(env.guild.mutations.length, mutations);
+  assert.deepEqual(await readRecord(env, record.nonce), before);
+});
+
+test('five worst-case giveaway result rows serialize through the real SDK within V2 limits', () => {
+  const record = { nonce: 'a'.repeat(24), guildId: GUILD_ID, channelId: CHANNEL_ID,
+    messageId: '400000000000000001', prize: '@everyone **[]**'.repeat(10), winnerCount: 10,
+    winners: Array.from({ length: 10 }, (_, index) => String(BigInt(USER_ID) + BigInt(index))),
+    status: 'ended', historyAvailability: 'visible', endsAt: Date.now() };
+  for (const state of [record, { ...record, status: 'cancelled', cancelReason: '@everyone [] **'.repeat(15) },
+    { ...record, status: 'open', historyDrawingPending: true }]) {
+    validateV2(buildGiveawayHistory({ records: Array(5).fill(state), filter: 'results' }));
+  }
+});
 
 test('uncertain initial acknowledgements never trigger a second response or mutate saved giveaways', async t => {
   const env = await prepared(t);

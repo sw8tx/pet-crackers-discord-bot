@@ -7,8 +7,9 @@ const { MessageFlags, PermissionFlagsBits: P } = require('discord.js');
 const { dataDirectory, readJson, writeJson, lock, problem, safeCode, snowflake, nonce, object, now,
   loadLayout, getPublicChannel, isOwnedMessage, fetchOwnedMessage, findOwnedMessage, ensurePublicPanel } = require('./community-core.cjs');
 const { readEmojiIds } = require('./community-theme.cjs');
+const { historyAction, openCommunityHistory, handleCommunityHistoryInteraction } = require('./community-history.cjs');
 const { CODE_VERSION: VERSION, CODE_IDS: IDS, CODE_LIMITS: LIMITS, gameCodeCardIds,
-  buildGameCodePanel, buildGameCodeModal, buildGameCodeCard, buildActiveGameCodes, buildGameCodeGuide, buildGameCodeStatus } = require('./game-code-content.cjs');
+  buildGameCodePanel, buildGameCodeModal, buildGameCodeCard, buildGameCodeGuide, buildGameCodeStatus, buildGameCodeHistory } = require('./game-code-content.cjs');
 
 const PANEL_IDS = [IDS.active, IDS.help, IDS.add];
 const FORM_TTL = 15 * 60_000;
@@ -134,11 +135,16 @@ async function releaseActive(client, dir, id) {
     if (state.active[id]) { delete state.active[id]; await writeJson(indexPath(dir), state); }
   });
 }
-async function panelSource(dir, interaction) {
-  const context = await bound(interaction.client, dir);
+async function panelBinding(client, dir) {
+  const context = await bound(client, dir);
   const panel = await readJson(path.join(dir, 'game-codes-panel.json'), 32768);
   if (!panel || panel.schema !== 1 || panel.guildId !== context.state.guildId || panel.channelId !== context.state.channelId ||
-      !snowflake(panel.messageId) || panel.messageId !== interaction.message?.id || interaction.guildId !== context.state.guildId ||
+      !snowflake(panel.messageId)) throw problem('FORM_INVALID');
+  return { ...context, panel };
+}
+async function panelSource(dir, interaction) {
+  const context = await panelBinding(interaction.client, dir);
+  if (context.panel.messageId !== interaction.message?.id || interaction.guildId !== context.state.guildId ||
       interaction.channelId !== context.state.channelId || !isOwnedMessage(interaction.message, context.botId, PANEL_IDS)) throw problem('FORM_INVALID');
   return context;
 }
@@ -337,6 +343,46 @@ async function answer(interaction, content, record) {
   if (interaction.deferred) { payload.flags = MessageFlags.IsComponentsV2; await interaction.editReply(payload); }
   else await interaction.reply(payload);
 }
+function codeHistory(interaction, options) {
+  const dir = dataDirectory(options);
+  return { ...options, dataDir: dir, feature: 'game-codes', pageSize: 5, initialFilter: 'active',
+    filters: [{ value: 'active', label: 'Active Codes', description: 'Current team-listed codes.' },
+      { value: 'archive', label: 'Expired & Withdrawn', description: 'Previous listings and their saved status.' }],
+    async bind() {
+      const context = await panelBinding(interaction.client, dir);
+      return { guildId: context.state.guildId, channelId: context.state.channelId, botId: context.botId,
+        sourceMessageId: context.panel.messageId, sourceIds: PANEL_IDS, context };
+    },
+    async list({ filter, binding }) {
+      const { state } = binding.context;
+      const active = new Set();
+      const preparing = new Set();
+      for (const id of Object.keys(state.active)) {
+        const record = await readRecord(dir, id, state);
+        if (!record.unavailable && record.status === 'listed' && (record.expiresAt === null || record.expiresAt > now(options))) {
+          if (record.messageId) active.add(id); else preparing.add(id);
+        }
+      }
+      return Object.entries(state.records).filter(([id]) => filter === 'active' ? active.has(id) : !active.has(id) && !preparing.has(id))
+        .sort((a, b) => b[1].createdAt - a[1].createdAt || b[0].localeCompare(a[0])).map(([id]) => id);
+    },
+    async render({ ids, filter, binding }) {
+      const { state, guild } = binding.context;
+      const { channel, botId } = await getPublicChannel(interaction.client, dir, 'codes');
+      const records = [];
+      for (const id of ids) {
+        const record = await readRecord(dir, id, state);
+        let historyAvailability = record.unavailable ? 'unavailable' : record.messageId ? 'visible' : 'pending';
+        if (historyAvailability === 'visible') {
+          try { await fetchOwnedMessage(channel, record.messageId, botId, gameCodeCardIds(id)); }
+          catch (error) { if (error?.code === 'MESSAGE_UNAVAILABLE') historyAvailability = 'unavailable'; else throw error; }
+        }
+        records.push({ ...record, historyAvailability,
+          historyExpired: record.status === 'listed' && record.expiresAt !== null && record.expiresAt <= now(options) });
+      }
+      return buildGameCodeHistory({ records, filter, emojiIds: await readEmojiIds(dir, guild) });
+    } };
+}
 async function provisionGameCodes(client, options = {}) {
   const dir = dataDirectory(options);
   return lock(dir + ':game-codes-provision', async () => {
@@ -376,12 +422,14 @@ function route(interaction) {
   return null;
 }
 async function handleGameCodeInteraction(interaction, options = {}) {
+  if (historyAction('game-codes', interaction)) return handleCommunityHistoryInteraction(interaction, codeHistory(interaction, options));
   const selected = route(interaction);
   if (!selected || ![interaction.id, interaction.guildId, interaction.channelId, interaction.user?.id, interaction.client?.user?.id].every(snowflake) ||
       interaction.deferred || interaction.replied || interaction.user.bot) return false;
   let acknowledgementStarted = false; let acknowledgementConfirmed = false;
   try {
     const dir = dataDirectory(options);
+    if (selected.action === IDS.active) return openCommunityHistory(interaction, codeHistory(interaction, options));
     if (selected.action === IDS.add || selected.action === 'withdraw') {
       const kind = selected.action === IDS.add ? 'add' : 'withdraw';
       const form = await openForm(dir, interaction, kind, options, kind === 'withdraw' ? selected.id : null);
@@ -403,10 +451,10 @@ async function handleGameCodeInteraction(interaction, options = {}) {
     else {
       const { state, guild } = await panelSource(dir, interaction);
       options = { ...options, emojiIds: options.emojiIds ?? await readEmojiIds(dir, guild) };
-      await answer(interaction, selected.action === IDS.active ? buildActiveGameCodes(await activeRecords(dir, state, options), options) : buildGameCodeGuide(options));
+      await answer(interaction, buildGameCodeGuide(options));
     }
   } catch (error) {
-    if (acknowledgementStarted && !acknowledgementConfirmed && !interaction.deferred && !interaction.replied) return true;
+    if (acknowledgementStarted && !acknowledgementConfirmed) return true;
     const code = safeCode(error, EXTRA_CODES);
     const wording = code === 'ACTION_FORBIDDEN' ? 'Only server administrators can publish or withdraw game codes.'
       : ['FORM_INVALID', 'FORM_EXPIRED'].includes(code) ? 'This form is invalid, expired or already used. Open a fresh form. Codes use 1–40 letters, numbers, underscores or hyphens; expiry is blank or 1–365 days.'

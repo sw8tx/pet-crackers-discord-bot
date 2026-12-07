@@ -4,6 +4,18 @@ Status: **🐾 Playing Pet Crackers**
 
 Dieses neue Projekt verbindet den Bot mit einem automatischen Updater. Der Discord-Token wird einmal auf deinem Windows-PC hinterlegt und bleibt bei Code-Updates erhalten. Für Updates ist kein GitHub-Token erforderlich.
 
+## Bedienung und sichere Wiederherstellung · 2026.12.07.15
+
+- **Giveaways und Codes:** Die vorhandenen Listen öffnen private Ansichten mit Vor/Zurück, Aktualisieren und passenden Filtern. Gespeicherte Auslosungen, abgelaufene Codes und zurückgezogene Einträge bleiben auffindbar. Eine fällige Auslosung zeigt bis zum gespeicherten Ergebnis **Drawing pending**; der Listenaufruf lost nicht erneut aus.
+- **My Suggestions:** Eigene Vorschläge sind vollständig seitenweise erreichbar. Gelöschte ursprüngliche Karten werden als nicht verfügbar gekennzeichnet und beim Blättern nicht neu gepostet.
+- **/server-status → Permission Checks:** Prüft gezielt die derzeit gemeldeten Rechteprobleme, zeigt konkrete fehlende Rechte und unterscheidet unklare Ergebnisse. Die Übersicht selbst bleibt schnell; private Ticketinhalte werden nicht gelesen.
+- **Private Tickets und Bewerbungen:** Bestehende Vorgänge bleiben auch nach Verlust des öffentlichen Ausgangskanals bedienbar. Alte erneut zugestellte Bug-Report-Aktionen überschreiben keine neuere Zuständigkeit oder Schließung. Inkonsistente Zuordnungen liefern keinen Link auf einen fremden privaten Report.
+- **Server-Schutz:** Neue Moderationsaktionen prüfen die aktuellen Team-Rechte. Eine noch nicht ausgeführte Aktion wird bei entzogener Berechtigung verworfen; bereits ausgeführte Aktionen werden weiterhin ohne doppelte Bestrafung abgeglichen.
+- **Discord-Oberflächen:** Private Antworten der eigenen Discord-Anwendung werden korrekt erkannt. Das behebt einen tatsächlichen Formatunterschied zu gewöhnlichen Bot-Nachrichten, etwa bei Rollenmenüs und privaten Aktualisierungsbuttons.
+- **Verbindungsüberwachung:** Korrekturen der Windows-Uhr können den Wiederverbindungs-Watchdog nicht mehr vorzeitig auslösen oder dauerhaft aufhalten.
+
+Das Spiel bleibt ohne veröffentlichte Place-ID **Coming Soon**. Das alte transparente Rules-Banner, die sieben Level-Rollen, die gespeicherten Zugangsdaten und der bestehende Update-Weg bleiben erhalten.
+
 ## Zuverlässigkeitsupdate · 2026.12.07.14
 
 - Ein geplanter Neustart lässt bereits angenommene Interaktionen und Speicherarbeiten zuerst abschließen. Nach höchstens fünf Sekunden endet der Prozess weiterhin, damit der vorhandene Updater zuverlässig übernehmen kann.

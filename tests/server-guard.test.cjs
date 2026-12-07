@@ -40,10 +40,12 @@ async function environment(t, setup = true) {
   const env = { dataDir, clock: TIME, nextId: 500000000000000000n, mutations: [], timeouts: new Map(),
     members: new Map([[USER, { permissions: 0n, position: 1 }], [USER2, { permissions: 0n, position: 1 }],
       [ADMIN, { permissions: P.Administrator, position: 10 }], [OWNER, { permissions: 0n, position: 20 }]]) };
-  const guild = { id: GUILD, ownerId: OWNER, available: true };
+  const guild = { id: GUILD, ownerId: OWNER, available: true,
+    async fetch() { env.beforeIo?.(); await env.beforeGuildFetch?.(); return this; } };
   const me = { id: BOT, permissions: new PermissionsBitField(PermissionsBitField.All),
     roles: { highest: { comparePositionTo: role => 100 - role.position } } };
-  guild.roles = { everyone: { id: GUILD } };
+  guild.roles = { everyone: { id: GUILD, name: '@everyone', permissions: new PermissionsBitField(0n) },
+    async fetch() { env.beforeIo?.(); await env.beforeRolesFetch?.(); return new Collection([[GUILD, this.everyone]]); } };
   guild.members = {
     me, fetchMe: async () => { env.beforeIo?.(); return me; },
     async fetch(options) {
@@ -431,6 +433,96 @@ test('public explanation replies privately and a null saved-message response nev
   env.nullMessageOnce = true;
   assert.equal((await run(env)).code, 'HISTORY_UNCERTAIN');
   assert.equal(env.mutations.length, before);
+});
+
+test('uncertain initial guard acknowledgement never sends another reply or changes the review', async t => {
+  const env = await environment(t); await post(env);
+  const before = await read(env); const beforeMutations = env.mutations.length;
+  let attempts = 0;
+  const click = await interaction(env, 'timeout', {
+    async deferReply() { attempts++; throw Object.assign(new Error('Lost initial response'), { code: 'ECONNRESET' }); },
+  });
+  await act(env, click);
+  assert.equal(attempts, 1); assert.equal(click.responses.length, 0);
+  assert.deepEqual(await read(env), before); assert.equal(env.mutations.length, beforeMutations);
+});
+
+test('guard ignores bot and already acknowledged interactions before any new response', async t => {
+  const env = await environment(t); await post(env);
+  for (const changes of [{ user: { id: ADMIN, bot: true } }, { deferred: true }, { replied: true }]) {
+    const click = await interaction(env, 'timeout', { ...changes,
+      async deferReply() { assert.fail('This interaction must not be acknowledged again.'); } });
+    assert.equal(await act(env, click), false);
+  }
+  assert.equal((await caseRecord(env)).stage, 'review');
+});
+
+test('fresh reviewer membership, roles and ownership override a stale administrator interaction', async t => {
+  for (const kind of ['revoked', 'left', 'roles-changed', 'owner-changed']) {
+    const env = await environment(t); await post(env);
+    const click = await interaction(env, 'timeout');
+    if (kind === 'revoked') env.members.get(ADMIN).permissions = 0n;
+    if (kind === 'left') env.members.delete(ADMIN);
+    if (kind === 'roles-changed') env.beforeRolesFetch = () => { env.members.get(ADMIN).permissions = 0n; };
+    if (kind === 'owner-changed') {
+      click.user = { id: OWNER, bot: false }; click.memberPermissions = new PermissionsBitField(0n);
+      env.beforeGuildFetch = () => { env.guild.ownerId = USER2; };
+    }
+    await act(env, click);
+    assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0, kind);
+    assert.equal((await caseRecord(env)).stage, 'review', kind);
+  }
+});
+
+test('restart cancels an unattempted moderation intent when the original reviewer lost authorization', async t => {
+  const env = await environment(t); await post(env);
+  const state = await read(env); const record = Object.values(state.cases)[0];
+  record.timeoutAttempted = true;
+  record.action = { kind: 'timeout', actorId: ADMIN, interactionId: (++env.nextId).toString(), at: TIME,
+    until: TIME + 600000, attempted: false };
+  record.lastActorId = ADMIN; record.lastInteractionId = record.action.interactionId;
+  await fs.writeFile(path.join(env.dataDir, 'server-guard.json'), JSON.stringify(state));
+  env.members.get(ADMIN).permissions = 0n;
+  await run(env);
+  const after = await caseRecord(env);
+  assert.equal(after.action, null); assert.equal(after.stage, 'review');
+  assert.equal(after.notice, 'reviewer_changed'); assert.equal(after.timeoutAttempted, false);
+  assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0);
+  env.members.get(ADMIN).permissions = P.Administrator;
+  await run(env);
+  assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0, 'Re-granting rights does not resume a cancelled action.');
+});
+
+test('lost successful moderation is still reconciled after its reviewer leaves, with no second write', async t => {
+  const env = await environment(t); await post(env);
+  env.loseTimeoutOnce = true;
+  await act(env, await interaction(env, 'timeout'));
+  env.members.delete(ADMIN);
+  await run(env);
+  assert.equal((await caseRecord(env)).stage, 'timed_out');
+  assert.equal((await caseRecord(env)).timeoutActorId, ADMIN);
+  assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 1);
+});
+
+test('safe status distinguishes setup permission failures from a pending moderation permission failure', async t => {
+  const setup = await environment(t, false);
+  setup.guild.members.me.permissions.remove(P.ManageChannels | P.Administrator);
+  assert.equal((await run(setup)).permissionScope, 'setup');
+
+  const env = await environment(t); await post(env);
+  const state = await read(env); const record = Object.values(state.cases)[0];
+  record.timeoutAttempted = true;
+  record.action = { kind: 'timeout', actorId: ADMIN, interactionId: (++env.nextId).toString(), at: TIME,
+    until: TIME + 600000, attempted: false };
+  record.lastActorId = ADMIN; record.lastInteractionId = record.action.interactionId;
+  await fs.writeFile(path.join(env.dataDir, 'server-guard.json'), JSON.stringify(state));
+  env.guild.members.me.permissions.remove(P.ModerateMembers | P.Administrator);
+  const result = await run(env);
+  assert.equal(result.code, 'MISSING_PERMISSIONS'); assert.equal(result.permissionScope, 'moderation');
+  const status = JSON.parse(await fs.readFile(path.join(env.dataDir, 'server-guard-status.json'), 'utf8'));
+  assert.equal(status.permissionScope, 'moderation');
+  assert.equal('cases' in status, false); assert.equal('action' in status, false); assert.equal('actorId' in status, false);
+  assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0);
 });
 
 test('native mention protection uses the real SDK, blocks only messages over eight unique mentions and creates once', async t => {

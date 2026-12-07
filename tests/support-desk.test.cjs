@@ -585,11 +585,38 @@ test('bounded retained-ticket capacity preserves old records and rejects further
 });
 
 test('a failed or uncertain initial acknowledgement never mutates a ticket or attempts a second ACK', async t => {
-  const env = await prepared(t); const record = await ticket(env); const before = env.guild.mutations.length;
-  let ackCalls = 0;
-  const click = privateInteraction(env, record, 'close', { async deferReply() { ackCalls++; throw Object.assign(new Error('ACK response lost'), { code: 'ECONNRESET' }); } });
-  await handle(env, click); assert.equal(ackCalls, 1); assert.equal(click.calls.length, 0);
-  assert.equal(env.guild.mutations.length, before); assert.equal((await readRecord(env, record.nonce)).status, 'open');
+  for (const deferredFlag of [false, true]) {
+    const env = await prepared(t); const record = await ticket(env); const before = env.guild.mutations.length;
+    let ackCalls = 0;
+    const click = privateInteraction(env, record, 'close', { async deferReply() {
+      ackCalls++; this.deferred = deferredFlag; throw Object.assign(new Error('ACK response lost'), { code: 'ECONNRESET' });
+    } });
+    await handle(env, click); assert.equal(ackCalls, 1); assert.equal(click.calls.length, 0);
+    assert.equal(env.guild.mutations.length, before); assert.equal((await readRecord(env, record.nonce)).status, 'open');
+  }
+});
+
+test('uncertain support modal and existing-ticket responses never trigger a second initial reply', async t => {
+  for (const repliedFlag of [false, true]) {
+    const env = await prepared(t); const before = env.guild.mutations.length;
+    const click = interaction(env, IDS.select, { values: ['general'], isButton: () => false, isStringSelectMenu: () => true,
+      async showModal(modal) { this.calls.push({ method: 'modal', payload: modal.toJSON() }); this.replied = repliedFlag; throw new Error('Lost modal response'); } });
+    await handle(env, click);
+    assert.deepEqual(click.calls.map(call => call.method), ['modal']); assert.equal(env.guild.mutations.length, before);
+    const id = (await readState(env)).forms[USER_ID].nonce;
+    await handle(env, submit(env, id)); assert.equal((await readRecord(env, id)).status, 'open');
+    const existing = interaction(env, IDS.select, { values: ['appeal'], isButton: () => false, isStringSelectMenu: () => true,
+      async reply(payload) { this.calls.push({ method: 'reply', payload }); this.replied = repliedFlag; throw new Error('Lost existing-ticket response'); } });
+    await handle(env, existing); assert.deepEqual(existing.calls.map(call => call.method), ['reply']);
+    assert.equal((await readState(env)).active[USER_ID], id);
+  }
+});
+
+test('support validation before an ACK attempt still sends one actionable private response', async t => {
+  const env = await prepared(t); const before = env.guild.mutations.length;
+  const click = interaction(env, IDS.select, { values: ['not_a_support_area'], isButton: () => false, isStringSelectMenu: () => true });
+  await handle(env, click); assert.deepEqual(click.calls.map(call => call.method), ['reply']);
+  assert.match(allText(click), /Choose a support area again/); assert.equal(env.guild.mutations.length, before);
 });
 
 test('unknown channel-create outcomes without an authoritative match are not blindly retried', async t => {

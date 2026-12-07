@@ -8,6 +8,7 @@ if (!token || /\s/.test(token)) {
 }
 
 const { Client, Events, GatewayIntentBits, ActivityType } = require('discord.js');
+const { performance } = require('node:perf_hooks');
 const { provisionServerLayout } = require('./server-layout.cjs');
 const { provisionEmojis } = require('./emoji-import.cjs');
 const { provisionLevelRoles } = require('./level-roles.cjs');
@@ -38,7 +39,9 @@ const client = new Client({
     }],
   },
 });
-let offlineSince = Date.now();
+// Reconnect deadlines measure elapsed time. Windows clock synchronisation
+// must neither trigger an immediate restart nor postpone one indefinitely.
+let offlineSince = performance.now();
 let stopping = false;
 // Every admitted task stays visible until its persisted work has completed.
 // Stop admits no new jobs, then drains these within the launcher's grace period.
@@ -63,8 +66,8 @@ let panelStatus = null;
 let bugsBusy = false;
 let bugsStatus = null;
 const communityJobs = new Map();
-let lastXpErrorAt = 0;
-let lastGuardErrorAt = 0;
+let lastXpErrorAt = -Infinity;
+let lastGuardErrorAt = -Infinity;
 
 async function setupCommunityFeature(key, label, provision) {
   if (stopping || communityJobs.get(key)?.busy || !client.isReady()) return;
@@ -179,7 +182,7 @@ function report(type) {
 function offline() {
   if (stopping) return;
   if (offlineSince === null) {
-    offlineSince = Date.now();
+    offlineSince = performance.now();
     report('bot-offline');
   }
 }
@@ -272,16 +275,16 @@ client.on(Events.InteractionCreate, interaction => {
 client.on(Events.MessageCreate, message => {
   if (stopping || !client.isReady()) return;
   void trackWork(() => handleGuardMessage(message)).catch(() => {
-    if (Date.now() - lastGuardErrorAt > 60000) {
+    if (performance.now() - lastGuardErrorAt > 60000) {
       log('Server-Schutz prueft gespeicherte Ereignisse beim naechsten Durchlauf.');
-      lastGuardErrorAt = Date.now();
+      lastGuardErrorAt = performance.now();
     }
   });
   void trackWork(() => handleXpMessage(message)).catch(() => {
     // Never log message text, member data, or raw Discord error objects.
-    if (Date.now() - lastXpErrorAt > 60000) {
+    if (performance.now() - lastXpErrorAt > 60000) {
       log('XP-Verarbeitung wartet; gespeicherte Rollen-Aktionen werden erneut geprueft.');
-      lastXpErrorAt = Date.now();
+      lastXpErrorAt = performance.now();
     }
   });
 });
@@ -301,7 +304,7 @@ client.on(Events.ShardError, () => { log('Gateway-Fehler; Verbindung wird ueberw
 // wenn der Client ueber mehrere Minuten nicht wieder bereit wird.
 const watchdog = setInterval(() => {
   if (!client.isReady()) offline();
-  if (offlineSince !== null && Date.now() - offlineSince > 180000) {
+  if (offlineSince !== null && performance.now() - offlineSince > 180000) {
     log('Seit ueber 3 Minuten offline. Automatischer Prozessneustart.');
     stop(1);
   }

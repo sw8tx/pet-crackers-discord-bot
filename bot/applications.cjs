@@ -157,9 +157,9 @@ function privateChannel(channel, guild, botId, userId, closed = false) {
     .every(bit => channel.permissionsFor(guild.members.me)?.has(bit))) throw problem('MISSING_PERMISSIONS');
   return channel;
 }
-async function freshChannels(guild, sourceId) {
+async function freshChannels(guild, sourceId, requireSource = true) {
   const all = await guild.channels.fetch();
-  if (!all || typeof all.values !== 'function' || !all.has(sourceId)) throw problem('CHANNEL_STATE_UNCERTAIN');
+  if (!all || typeof all.values !== 'function' || (requireSource && !all.has(sourceId))) throw problem('CHANNEL_STATE_UNCERTAIN');
   for (const channel of all.values()) if (!snowflake(channel?.id) || channel.guildId !== guild.id) throw problem('CHANNEL_STATE_UNCERTAIN');
   return all;
 }
@@ -253,7 +253,7 @@ async function createSummary(dir, client, record, channel) {
 async function loadPrivateChannel(dir, client, record, mayBeArchived = false) {
   const { state, guild, botId } = await bound(dir, client);
   await botPermissions(guild);
-  const all = await freshChannels(guild, state.channelId);
+  const all = await freshChannels(guild, state.channelId, false);
   if (!all.has(state.categoryId) || !all.has(record.channelId)) throw problem('SAVED_CHANNEL_UNAVAILABLE');
   privateChannel(all.get(state.categoryId), guild, botId);
   const channel = all.get(record.channelId);
@@ -266,8 +266,9 @@ async function loadPrivateChannel(dir, client, record, mayBeArchived = false) {
   }
   return { channel, closed, guild };
 }
-async function applicationRole(dir, client, kind) {
+async function applicationRole(dir, client, kind, privateChannelId) {
   return lock(dir + ':applications-roles', async () => {
+    if (!snowflake(privateChannelId)) throw problem('STATE_INVALID');
     const { state, guild } = await bound(dir, client);
     const me = await guild.members.fetchMe({ force: true });
     if (!me?.permissions?.has(P.ManageRoles)) throw problem('MISSING_PERMISSIONS');
@@ -300,14 +301,16 @@ async function applicationRole(dir, client, kind) {
       await updateState(dir, client, current => { current.roleIds[kind] = role.id; });
     }
     if (!me.roles?.highest || typeof me.roles.highest.comparePositionTo !== 'function' || me.roles.highest.comparePositionTo(role) <= 0) throw problem('ROLE_HIERARCHY');
-    await assertRoleChannelSafety(guild, [role.id], [state.channelId]);
+    // The verified private application is the authoritative completeness anchor.
+    // Removing the public application hub must not strand an existing review.
+    await assertRoleChannelSafety(guild, [role.id], [privateChannelId]);
     return role;
   });
 }
 async function grantRole(dir, client, record, options) {
   if (record.roleGrantedAt !== null) return;
-  const role = await applicationRole(dir, client, record.kind);
-  const { guild, state } = await bound(dir, client);
+  const role = await applicationRole(dir, client, record.kind, record.channelId);
+  const { guild } = await bound(dir, client);
   const fetchMember = async () => {
     const member = await guild.members.fetch({ user: record.userId, force: true, cache: false });
     if (!member || member.id !== record.userId || !member.roles?.cache || (member.guild?.id && member.guild.id !== guild.id)) throw problem('MEMBER_UNAVAILABLE');
@@ -318,7 +321,7 @@ async function grantRole(dir, client, record, options) {
     // Recheck after the member lookup, including roles recovered from an
     // uncertain creation. Existing member/manual role collections stay intact.
     await assertRoleMutationSafety(guild, { botId: client.user.id,
-      roles: [{ id: role.id, name: ROLE_NAMES[record.kind] }], sourceIds: [state.channelId] });
+      roles: [{ id: role.id, name: ROLE_NAMES[record.kind] }], sourceIds: [record.channelId] });
     let failure;
     // A single role ID uses Discord's idempotent PUT endpoint. Never replace the
     // member's whole role collection or infer approval from a cached response.
@@ -447,9 +450,7 @@ async function openForm(dir, interaction, kind, options, applicationNonce = null
       channelId: interaction.channelId, messageId: interaction.message.id, expiresAt: now(options) + FORM_TTL };
     state.forms[interaction.user.id] = form;
   });
-  if (current) return answer(interaction, 'You already have an application of this type in progress.\n\n' + description(current));
-  // Only bounded local state was accessed before this initial response.
-  await interaction.showModal(buildApplicationModal({ nonce: form.nonce, kind }));
+  return { form, current };
 }
 function formFor(state, interaction, id, options) {
   const form = state.forms[interaction.user.id];
@@ -558,15 +559,25 @@ async function handleApplicationInteraction(interaction, options = {}) {
   if (typeof id !== 'string' || !id.startsWith('pc:apply:')) return false;
   const button = interaction.isButton?.() === true;
   const modal = interaction.isModalSubmit?.() === true;
-  if (!button && !modal) return false;
+  if ((!button && !modal) || interaction.deferred || interaction.replied) return false;
+  let acknowledgementStarted = false;
+  let acknowledgementConfirmed = false;
   try {
     const dir = dataDirectory(options);
-    if (button && [IDS.tester, IDS.creator].includes(id)) {
-      await openForm(dir, interaction, id === IDS.tester ? 'tester' : 'creator', options);
-    } else if (button && id.startsWith(IDS.decline) && nonce(id.slice(IDS.decline.length))) {
-      await openForm(dir, interaction, 'decline', options, id.slice(IDS.decline.length));
+    const formKind = button && [IDS.tester, IDS.creator].includes(id) ? (id === IDS.tester ? 'tester' : 'creator')
+      : button && id.startsWith(IDS.decline) && nonce(id.slice(IDS.decline.length)) ? 'decline' : null;
+    if (formKind) {
+      const { form, current } = await openForm(dir, interaction, formKind, options,
+        formKind === 'decline' ? id.slice(IDS.decline.length) : null);
+      // Only bounded local state precedes this one initial response.
+      acknowledgementStarted = true;
+      if (current) await answer(interaction, 'You already have an application of this type in progress.\n\n' + description(current));
+      else await interaction.showModal(buildApplicationModal({ nonce: form.nonce, kind: formKind }));
+      acknowledgementConfirmed = true;
     } else {
+      acknowledgementStarted = true;
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      acknowledgementConfirmed = true;
       if (button && id === IDS.mine) await mine(dir, interaction);
       else if (button && id.startsWith(IDS.approve) && nonce(id.slice(IDS.approve.length))) {
         await approveApplication(dir, interaction, id.slice(IDS.approve.length), options);
@@ -579,6 +590,9 @@ async function handleApplicationInteraction(interaction, options = {}) {
       } else throw problem('FORM_INVALID');
     }
   } catch (error) {
+    // Transport failure does not prove that Discord rejected the initial ACK.
+    // Never retry it or start a decision without confirmed acknowledgement.
+    if ((acknowledgementStarted && !acknowledgementConfirmed) || interaction.replied) return true;
     const code = safeCode(error, EXTRA_CODES);
     const wording = {
       ACTION_FORBIDDEN: 'Only server administrators can review applications.',

@@ -355,8 +355,7 @@ async function openForm(interaction, dir, options) {
       messageId: state.messageId, expiresAt: now(options) + FORM_TTL };
     state.forms[interaction.user.id] = form;
   });
-  if (current) { await answer(interaction, 'You already have an active support ticket. Continue there so the team has the full context.', current.channelId); return; }
-  await interaction.showModal(buildSupportModal(form));
+  return { form, current };
 }
 function submittedFields(interaction) {
   const result = {};
@@ -462,11 +461,21 @@ async function handleSupportInteraction(interaction, options = {}) {
       interaction.deferred || interaction.replied || interaction.user.bot ||
       !isOwnedMessage(interaction.message, interaction.client.user.id, selected.panel ? PANEL_IDS : ticketIds(selected.id))) return false;
   let acknowledgementStarted = false;
+  let acknowledgementConfirmed = false;
   try {
     const dir = dataDirectory(options);
-    if (selected.action === 'select') { await openForm(interaction, dir, options); return true; }
+    if (selected.action === 'select') {
+      const { form, current } = await openForm(interaction, dir, options);
+      acknowledgementStarted = true;
+      if (current) await answer(interaction, 'You already have an active support ticket. Continue there so the team has the full context.', current.channelId);
+      else await interaction.showModal(buildSupportModal(form));
+      acknowledgementConfirmed = true;
+      return true;
+    }
     acknowledgementStarted = true;
-    const acknowledgement = interaction.deferReply({ flags: MessageFlags.Ephemeral }).then(() => null, error => error);
+    const acknowledgement = interaction.deferReply({ flags: MessageFlags.Ephemeral }).then(() => {
+      acknowledgementConfirmed = true; return null;
+    }, error => error);
     if (!selected.panel) {
       // Queue mutation order immediately; initial ACKs run independently.
       await change(interaction, dir, selected.id, selected.action, options, acknowledgement); return true;
@@ -481,7 +490,7 @@ async function handleSupportInteraction(interaction, options = {}) {
   } catch (error) {
     // A lost initial ACK may already have reached Discord. Do not send a
     // second initial response or mutate a ticket without confirmed ACK.
-    if (acknowledgementStarted && !interaction.deferred && !interaction.replied) return true;
+    if ((acknowledgementStarted && !acknowledgementConfirmed) || interaction.replied) return true;
     const code = safeCode(error, EXTRA_CODES);
     const wording = code === 'SUPPORT_LIMIT' ? 'Only one support ticket can be active per person. Use My Ticket and close your current ticket before opening or reopening another.'
       : code === 'SUPPORT_CAPACITY' ? 'The Support Desk has reached its current capacity. Existing tickets are preserved. Please ask a server administrator for help.'

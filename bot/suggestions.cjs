@@ -4,6 +4,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { readEmojiIds } = require('./community-theme.cjs');
+const { historyAction, openCommunityHistory, handleCommunityHistoryInteraction } = require('./community-history.cjs');
 const { MessageFlags, PermissionFlagsBits: P } = require('discord.js');
 const {
   dataDirectory, readJson, writeJson, lock, problem, safeCode, snowflake, nonce, object, now,
@@ -12,7 +13,7 @@ const {
 const {
   SUGGESTIONS_VERSION, SUGGESTION_IDS: IDS, SUGGESTION_LIMITS: LIMITS, SUGGESTION_STATUSES: STATUSES,
   buildSuggestionPanel, buildSuggestionModal, buildSuggestionCard, buildSuggestionHelp,
-  buildMySuggestions, buildSuggestionStatus, suggestionCardIds,
+  buildSuggestionStatus, suggestionCardIds, buildSuggestionHistory,
 } = require('./suggestion-content.cjs');
 
 const PANEL_IDS = [IDS.submit, IDS.mine, IDS.help];
@@ -131,11 +132,16 @@ async function initialize(client, dir) {
     return state;
   });
 }
-async function panelSource(dir, interaction) {
-  const { state, guild, botId } = await bound(interaction.client, dir);
+async function panelBinding(client, dir) {
+  const { state, guild, botId } = await bound(client, dir);
   const panel = await readJson(path.join(dir, 'suggestions-panel.json'), 32768);
   if (!panel || panel.schema !== 1 || panel.guildId !== state.guildId || panel.channelId !== state.channelId ||
-      !snowflake(panel.messageId) || panel.messageId !== interaction.message?.id ||
+      !snowflake(panel.messageId)) throw problem('FORM_INVALID');
+  return { state, guild, botId, panel };
+}
+async function panelSource(dir, interaction) {
+  const { state, guild, botId, panel } = await panelBinding(interaction.client, dir);
+  if (panel.messageId !== interaction.message?.id ||
       state.guildId !== interaction.guildId || state.channelId !== interaction.channelId ||
       !isOwnedMessage(interaction.message, botId, PANEL_IDS)) throw problem('FORM_INVALID');
   return { state, guild, botId, panel };
@@ -348,18 +354,35 @@ async function changeIdea(dir, interaction, id, action, options, acknowledgement
     await answer(interaction, response, idea);
   });
 }
-async function showMine(dir, interaction) {
-  const { state } = await panelSource(dir, interaction);
-  const entries = Object.entries(state.ideas).filter(([, entry]) => entry.authorId === interaction.user.id)
-    .sort((a, b) => b[1].createdAt - a[1].createdAt).slice(0, 10);
-  const ideas = [];
-  for (const [id] of entries) {
-    let idea = await loadIdea(dir, id, state);
-    try { idea = await resumeIdea(dir, interaction.client, id); }
-    catch { idea = await loadIdea(dir, id, state); }
-    ideas.push(idea);
-  }
-  await editPrivate(interaction, buildMySuggestions(ideas));
+function suggestionHistory(interaction, options) {
+  const dir = dataDirectory(options);
+  return { ...options, dataDir: dir, feature: 'suggestions', pageSize: 5, initialFilter: 'mine',
+    filters: [{ value: 'mine', label: 'My Suggestions' }],
+    async bind() {
+      const context = await panelBinding(interaction.client, dir);
+      return { guildId: context.state.guildId, channelId: context.state.channelId, botId: context.botId,
+        sourceMessageId: context.panel.messageId, sourceIds: PANEL_IDS, context };
+    },
+    async list({ userId, binding }) {
+      return Object.entries(binding.context.state.ideas).filter(([, metadata]) => metadata.authorId === userId)
+        .sort((a, b) => b[1].createdAt - a[1].createdAt || b[0].localeCompare(a[0])).map(([id]) => id);
+    },
+    async render({ ids, userId, binding }) {
+      const { state, guild } = binding.context;
+      const { channel, botId } = await getPublicChannel(interaction.client, dir, 'suggestions');
+      const ideas = [];
+      for (const id of ids) {
+        const idea = await loadIdea(dir, id, state);
+        if (idea.authorId !== userId) throw problem('FORM_INVALID');
+        let historyAvailability = idea.unavailable ? 'unavailable' : idea.messageId ? 'visible' : 'pending';
+        if (historyAvailability === 'visible') {
+          try { await fetchOwnedMessage(channel, idea.messageId, botId, suggestionCardIds(id)); }
+          catch (error) { if (error?.code === 'MESSAGE_UNAVAILABLE') historyAvailability = 'unavailable'; else throw error; }
+        }
+        ideas.push({ ...idea, historyAvailability });
+      }
+      return buildSuggestionHistory({ ideas, emojiIds: await readEmojiIds(dir, guild) });
+    } };
 }
 async function scanPending(dir, client) {
   const state = await lock(stateLock(dir), async () => {
@@ -430,6 +453,7 @@ function route(interaction) {
   return null;
 }
 async function handleSuggestionInteraction(interaction, options = {}) {
+  if (historyAction('suggestions', interaction)) return handleCommunityHistoryInteraction(interaction, suggestionHistory(interaction, options));
   const selected = route(interaction);
   if (!selected || ![interaction.id, interaction.guildId, interaction.channelId, interaction.user?.id, interaction.client?.user?.id].every(snowflake) ||
       interaction.deferred || interaction.replied ||
@@ -438,6 +462,7 @@ async function handleSuggestionInteraction(interaction, options = {}) {
   let acknowledgementConfirmed = false;
   try {
     const dir = dataDirectory(options);
+    if (selected.action === IDS.mine) return openCommunityHistory(interaction, suggestionHistory(interaction, options));
     if (selected.action !== IDS.submit) {
       // Observe rejection immediately even while this action waits in the card
       // queue; do not leave a rejected acknowledgement promise unhandled.
@@ -460,7 +485,6 @@ async function handleSuggestionInteraction(interaction, options = {}) {
       acknowledgementConfirmed = true;
     }
     else if (selected.action === 'form') await submitForm(dir, interaction, selected.id, options);
-    else if (selected.action === IDS.mine) await showMine(dir, interaction);
     else if (selected.action === IDS.help) await editPrivate(interaction, buildSuggestionHelp());
   } catch (error) {
     // A rejected initial response can still have reached Discord. No second

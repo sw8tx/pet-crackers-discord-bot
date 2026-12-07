@@ -6,11 +6,12 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const {
-  ApplicationCommand, ApplicationCommandManager, Collection, ComponentType, MessageFlags, MessageFlagsBitField,
+  ApplicationCommand, ApplicationCommandManager, ChannelType, Client, Collection, ComponentType, Message, MessageFlags, MessageFlagsBitField,
   PermissionsBitField, PermissionFlagsBits: P, createComponentBuilder,
 } = require('../bot/node_modules/discord.js');
 const { provisionServerHealth, handleServerHealthInteraction, readHealthSnapshot, COMMAND, STATUS_FILES } = require('../bot/server-health.cjs');
-const { HEALTH_PREFIX: PREFIX, buildHealthDashboard } = require('../bot/server-health-content.cjs');
+const { HEALTH_PREFIX: PREFIX, HEALTH_PERMISSIONS_PREFIX: PERMISSIONS_PREFIX,
+  HEALTH_OVERVIEW_PREFIX: OVERVIEW_PREFIX, buildHealthDashboard } = require('../bot/server-health-content.cjs');
 
 const GUILD = '100000000000000001';
 const OTHER_GUILD = '100000000000000002';
@@ -88,9 +89,17 @@ function interaction(env, changes = {}) {
       assert.equal(this.deferred, true);
       assert.equal(Number(payload.flags) & MessageFlags.Ephemeral, 0);
       validateV2(payload);
-      const message = this.message || { id: (++env.nextMessage).toString(), author: { id: BOT }, webhookId: null };
-      message.components = clone(payload.components);
-      message.flags = new MessageFlagsBitField(MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral);
+      let message = this.message || { id: (++env.nextMessage).toString(), author: { id: BOT }, webhookId: null };
+      if (env.sdkReplyClient) message = new Message(env.sdkReplyClient, {
+        id: message.id, guild_id: GUILD, channel_id: CHANNEL, type: 0,
+        author: { id: BOT, bot: true, username: 'Pet Crackers', discriminator: '0', avatar: null },
+        webhook_id: BOT, application_id: BOT, flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral,
+        components: clone(payload.components),
+      });
+      else {
+        message.components = clone(payload.components);
+        message.flags = new MessageFlagsBitField(MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral);
+      }
       env.messages.set(message.id, message);
       this.replyMessage = message;
       this.replied = true;
@@ -113,6 +122,56 @@ async function writeStatuses(env, changes = {}) {
   await Promise.all(STATUS_FILES.map(([filename]) => fs.writeFile(path.join(env.dir, filename), JSON.stringify({
     status: 'complete', guildId: GUILD, updatedAt: new Date(env.time).toISOString(), ...changes,
   }))));
+}
+async function permissionEnvironment(t) {
+  const env = await prepared(t);
+  await writeStatuses(env);
+  env.permissionReads = [];
+  env.rolePermissions = new PermissionsBitField(PermissionsBitField.All & ~P.Administrator);
+  env.publicPermissions = new PermissionsBitField([P.ViewChannel, P.SendMessages, P.ReadMessageHistory]);
+  const everyone = { id: GUILD, guild: env.guild, permissions: new PermissionsBitField(P.ViewChannel) };
+  const botRole = { id: '800000000000000001', guild: env.guild, permissions: env.rolePermissions, name: 'SECRET_ROLE_NAME' };
+  env.freshRoles = new Collection([[everyone.id, everyone], [botRole.id, botRole]]);
+  const me = { id: BOT, guild: env.guild, get permissions() { return env.rolePermissions; } };
+  env.guild.roles = { everyone, cache: new Collection(), fetch: async (...args) => {
+    assert.deepEqual(args, []);
+    env.permissionReads.push('roles');
+    await env.permissionGuard?.('roles');
+    if (env.rolesError) throw env.rolesError;
+    return env.freshRoles;
+  } };
+  env.guild.members = { me: { id: BOT, permissions: new PermissionsBitField() }, fetchMe: async options => {
+    assert.deepEqual(options, { force: true });
+    env.permissionReads.push('member');
+    await env.permissionGuard?.('member');
+    return env.memberOverride || me;
+  } };
+  env.sources = new Map();
+  env.layout = { schema: 1, guildId: GUILD, categoryIds: {}, channelIds: {}, completedVersion: null };
+  for (const [index, key] of ['rules', 'bug-reports', 'support', 'welcome', 'suggestions', 'giveaways', 'updates', 'codes'].entries()) {
+    const id = (200000000000000010n + BigInt(index)).toString();
+    env.layout.channelIds[key] = id;
+    env.sources.set(id, { id, guildId: GUILD, type: ChannelType.GuildText, name: 'SECRET_CHANNEL_NAME',
+      permissionsFor: subject => subject.id === GUILD ? new PermissionsBitField(P.ViewChannel) : env.publicPermissions });
+  }
+  env.guild.channels = { fetch: async (id, options) => {
+    assert.deepEqual(options, { force: true });
+    assert.ok([...Object.values(env.layout.channelIds)].includes(id), 'Only exact saved public sources may be read.');
+    env.permissionReads.push(id);
+    await env.permissionGuard?.(id);
+    if (env.channelError) throw env.channelError;
+    return env.sources.get(id) || null;
+  } };
+  await fs.writeFile(path.join(env.dir, 'server-layout.json'), JSON.stringify(env.layout));
+  return env;
+}
+async function permissionFailure(env, filename, changes = {}) {
+  await fs.writeFile(path.join(env.dir, filename), JSON.stringify({ status: 'pending', code: 'MISSING_PERMISSIONS',
+    guildId: GUILD, updatedAt: new Date(env.time).toISOString(), ...changes }));
+}
+function permissionSnapshot(env, changes = {}) {
+  return readHealthSnapshot(env.client, env.dir, { guild: env.guild, layout: env.layout, botId: BOT },
+    { ...opts(env), includePermissions: true, ...changes });
 }
 
 test('registers only its guild-scoped administrator command and preserves unrelated definitions', async t => {
@@ -198,6 +257,47 @@ test('private dashboard acknowledges before local I/O and uses real SDK V2 compo
   const view = await readView(env);
   assert.equal(view.messageId, event.replyMessage.id);
   assert.equal(view.userId, ADMIN);
+});
+
+test('uncertain initial health acknowledgements never trigger another response or change the saved private view', async t => {
+  const env = await prepared(t);
+  const initial = interaction(env, {
+    async deferReply() { this.calls.push({ action: 'defer-attempt' }); throw new Error('Response lost'); },
+  });
+  await handle(env, initial);
+  assert.deepEqual(initial.calls.map(call => call.action), ['defer-attempt']);
+  await assert.rejects(readView(env), { code: 'ENOENT' });
+
+  await dashboard(env);
+  const view = await readView(env);
+  const refreshEvent = refresh(env, view, {
+    async deferUpdate() { this.calls.push({ action: 'update-defer-attempt' }); throw new Error('Response lost'); },
+  });
+  await handle(env, refreshEvent);
+  assert.deepEqual(refreshEvent.calls.map(call => call.action), ['update-defer-attempt']);
+  assert.deepEqual(await readView(env), view);
+});
+
+test('real SDK application-webhook health replies remain bound and refreshable while foreign application replies are rejected', async t => {
+  const env = await prepared(t);
+  env.sdkReplyClient = new Client({ intents: [] });
+  t.after(() => env.sdkReplyClient.destroy());
+  const initial = await dashboard(env);
+  assert.ok(initial.replyMessage instanceof Message);
+  assert.equal(initial.replyMessage.webhookId, BOT);
+  assert.equal(initial.replyMessage.applicationId, BOT);
+  const view = await readView(env);
+  assert.equal(view.messageId, initial.replyMessage.id);
+  const checks = refresh(env, view, { customId: PERMISSIONS_PREFIX + view.nonce });
+  await handle(env, checks);
+  assert.equal(checks.replyMessage.id, view.messageId);
+  assert.match(responseText(checks), /No permission failures are currently reported/);
+  for (const changes of [{ webhookId: OTHER }, { applicationId: OTHER }]) {
+    const saved = await readView(env);
+    const foreign = refresh(env, saved, { message: { ...checks.replyMessage, ...changes } });
+    assert.equal(await handle(env, foreign), false);
+    assert.deepEqual(foreign.calls, []);
+  }
 });
 
 test('status projection reads only the explicit allowlist and omits secrets, records, PIDs and arbitrary error strings', async t => {
@@ -399,4 +499,180 @@ test('a replaced command identity cannot open a dashboard and unknown interactio
   const unknown = interaction(env, { commandName: 'unrelated' });
   assert.equal(await handle(env, unknown), false);
   assert.deepEqual(unknown.calls, []);
+});
+
+test('permission checks are explicitly opened inside the same private SDK view; Overview performs no extra Discord reads', async t => {
+  const env = await permissionEnvironment(t);
+  await permissionFailure(env, 'support-desk-status.json');
+  env.rolePermissions = new PermissionsBitField(PermissionsBitField.All & ~P.Administrator & ~P.ManageRoles);
+  env.publicPermissions = new PermissionsBitField([P.ViewChannel, P.ReadMessageHistory]);
+  const original = await dashboard(env);
+  assert.deepEqual(env.permissionReads, []);
+  const view = await readView(env);
+  const checks = refresh(env, view, { customId: PERMISSIONS_PREFIX + view.nonce });
+  env.permissionGuard = async () => assert.equal(checks.deferred, true);
+  await handle(env, checks);
+  assert.equal(checks.calls[0].action, 'update-defer');
+  assert.equal(checks.replyMessage.id, original.replyMessage.id);
+  assert.equal((await readView(env)).page, 'permissions');
+  assert.deepEqual(env.permissionReads, ['roles', 'member', env.layout.channelIds.support]);
+  assert.match(responseText(checks), /Missing:\*\* Manage Roles/);
+  assert.match(responseText(checks), /Missing: Send Messages/);
+  assert.doesNotMatch(responseText(checks), /SECRET|Administrator access/);
+  validateV2(checks.calls.find(call => call.action === 'edit').payload);
+  env.permissionGuard = null;
+  const back = refresh(env, await readView(env), { customId: OVERVIEW_PREFIX + view.nonce });
+  await handle(env, back);
+  assert.equal(back.replyMessage.id, original.replyMessage.id);
+  assert.equal((await readView(env)).page, 'overview');
+  assert.equal(env.messages.size, 1);
+  assert.equal(env.permissionReads.length, 3);
+});
+
+test('permission diagnostics deduplicate shared sources, share a bounded cache and never read private records', async t => {
+  const env = await permissionEnvironment(t);
+  await permissionFailure(env, 'applications-status.json');
+  await permissionFailure(env, 'support-desk-status.json');
+  await permissionFailure(env, 'game-stats-status.json');
+  await fs.writeFile(path.join(env.dir, 'applications.json'), JSON.stringify({ token: 'SECRET_APPLICATION' }));
+  await fs.writeFile(path.join(env.dir, 'runner-status.json'), JSON.stringify({ schema: 1, botPid: process.pid, pid: process.ppid,
+    state: 'online', version: '2026.12.07.14', updatedAt: new Date(env.time).toISOString(), token: 'SECRET_RUNNER' }));
+  const originalRead = fs.readFile;
+  const reads = [];
+  fs.readFile = async (...args) => { reads.push(path.basename(String(args[0]))); return originalRead(...args); };
+  let first, second;
+  try { [first, second] = await Promise.all([permissionSnapshot(env), permissionSnapshot(env)]); }
+  finally { fs.readFile = originalRead; }
+  assert.deepEqual(new Set(reads), new Set([...STATUS_FILES.map(([filename]) => filename), 'runner-status.json']));
+  assert.deepEqual(env.permissionReads, ['roles', 'member', env.layout.channelIds.support, env.layout.channelIds.updates]);
+  assert.equal(first.permissions.cached || second.permissions.cached, true);
+  assert.deepEqual(first.permissions.channels.map(row => row.label), ['Support', 'Updates']);
+  for (const row of first.permissions.channels) assert.deepEqual(row.missing, []);
+  const serialized = JSON.stringify(first.permissions);
+  for (const privateValue of ['SECRET', GUILD, BOT, ADMIN, ...Object.values(env.layout.channelIds)]) assert.equal(serialized.includes(privateValue), false);
+  env.time += 30000;
+  await permissionSnapshot(env);
+  assert.equal(env.permissionReads.length, 8);
+  env.time -= 1000;
+  await permissionSnapshot(env);
+  assert.equal(env.permissionReads.length, 12, 'A backward clock change cannot extend the diagnostic cache.');
+});
+
+test('permission diagnostics inspect only known failing features and show a useful empty page when none need checking', async t => {
+  const env = await permissionEnvironment(t);
+  await permissionFailure(env, 'applications-status.json', { code: 'SECRET_ARBITRARY_ERROR' });
+  const snapshot = await permissionSnapshot(env);
+  assert.equal(snapshot.permissions.state, 'not_needed');
+  assert.deepEqual(env.permissionReads, []);
+  const payload = buildHealthDashboard({ snapshot, nonce: 'a'.repeat(24), page: 'permissions' });
+  validateV2(payload);
+  assert.match(payloadText(payload), /No permission failures are currently reported/);
+  assert.doesNotMatch(payloadText(payload), /SECRET/);
+});
+
+test('guard permission scope distinguishes setup from moderation while legacy or unknown scope stays explicitly partial', async t => {
+  for (const scope of ['setup', 'moderation', undefined, 'SECRET_SCOPE']) {
+    const env = await permissionEnvironment(t);
+    await permissionFailure(env, 'server-guard-status.json', { permissionScope: scope });
+    env.rolePermissions = new PermissionsBitField();
+    const snapshot = await permissionSnapshot(env);
+    const checks = snapshot.permissions;
+    if (scope === 'moderation') {
+      assert.deepEqual(checks.guild.missing, ['Moderate Members']);
+      assert.equal(checks.incompleteScope, false);
+    } else {
+      assert.equal(checks.guild.missing.includes('Manage Channels'), true);
+      assert.equal(checks.guild.missing.includes('Moderate Members'), false);
+      assert.equal(checks.incompleteScope, scope !== 'setup');
+    }
+    assert.deepEqual(checks.channels, []);
+    const payload = buildHealthDashboard({ snapshot, nonce: 'a'.repeat(24), page: 'permissions' });
+    validateV2(payload);
+    assert.equal(payloadText(payload).includes('Guard check is partial'), checks.incompleteScope);
+    assert.doesNotMatch(payloadText(payload), /SECRET_SCOPE/);
+  }
+});
+
+test('permission diagnostics fail inconclusively for unavailable, private or mismatched sources instead of guessing missing rights', async t => {
+  for (const kind of ['member', 'role', 'missing', 'private', 'foreign', 'error']) {
+    const env = await permissionEnvironment(t);
+    await permissionFailure(env, 'game-stats-status.json');
+    const source = env.sources.get(env.layout.channelIds.updates);
+    if (kind === 'member') env.memberOverride = { id: OTHER, guild: env.guild };
+    if (kind === 'role') env.freshRoles.set('800000000000000002', { id: '800000000000000002', guild: { id: OTHER_GUILD }, permissions: new PermissionsBitField() });
+    if (kind === 'missing') env.sources.delete(source.id);
+    if (kind === 'private') source.permissionsFor = () => new PermissionsBitField();
+    if (kind === 'foreign') source.guildId = OTHER_GUILD;
+    if (kind === 'error') env.channelError = new Error('SECRET_RAW_DISCORD_ERROR');
+    const snapshot = await permissionSnapshot(env);
+    assert.equal(snapshot.permissions.channels[0].state, 'unavailable', kind);
+    assert.deepEqual(snapshot.permissions.channels[0].missing, [], kind);
+    const payload = buildHealthDashboard({ snapshot, nonce: 'a'.repeat(24), page: 'permissions' });
+    validateV2(payload);
+    assert.match(payloadText(payload), /Unable to verify/, kind);
+    assert.doesNotMatch(payloadText(payload), /Missing:|SECRET/, kind);
+  }
+});
+
+test('permission read deadline stops later requests and preserves a bounded unavailable result', async t => {
+  const env = await permissionEnvironment(t);
+  await permissionFailure(env, 'support-desk-status.json');
+  let release;
+  env.permissionGuard = async stage => {
+    if (stage === 'roles') await new Promise(resolve => { release = resolve; });
+  };
+  const keepAlive = setInterval(() => {}, 20);
+  let snapshot;
+  try { snapshot = await permissionSnapshot(env, { permissionTimeoutMs: 15 }); }
+  finally { clearInterval(keepAlive); }
+  assert.equal(snapshot.permissions.state, 'unavailable');
+  assert.deepEqual(env.permissionReads, ['roles']);
+  release();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(env.permissionReads, ['roles'], 'A late roles response must not start more reads after the deadline.');
+  const retry = await permissionSnapshot(env);
+  assert.equal(retry.permissions.cached, true);
+  assert.deepEqual(env.permissionReads, ['roles']);
+});
+
+test('permission page authorization and source checks run before fresh permission reads', async t => {
+  for (const kind of ['actor', 'message', 'expired', 'revoked']) {
+    const env = await permissionEnvironment(t);
+    await permissionFailure(env, 'support-desk-status.json');
+    await dashboard(env);
+    const view = await readView(env);
+    const event = refresh(env, view, { customId: PERMISSIONS_PREFIX + view.nonce });
+    if (kind === 'actor') event.user = { id: OTHER, bot: false };
+    if (kind === 'message') event.message = { ...event.message, id: '600000000000000099' };
+    if (kind === 'expired') env.time += 16 * 60000;
+    if (kind === 'revoked') { env.guild.ownerId = OTHER; event.memberPermissions = new PermissionsBitField(); }
+    await handle(env, event);
+    assert.deepEqual(env.permissionReads, [], kind);
+    assert.equal(event.calls.some(call => call.action === 'edit'), false, kind);
+  }
+});
+
+test('old refresh-only private views upgrade within their original binding and permission details fit worst-case SDK limits', async t => {
+  const env = await permissionEnvironment(t);
+  await writeStatuses(env, { status: 'pending', code: 'MISSING_PERMISSIONS' });
+  await dashboard(env);
+  const view = await readView(env);
+  delete view.page;
+  await fs.writeFile(path.join(env.dir, 'server-health', 'views', ADMIN + '.json'), JSON.stringify(view));
+  const oldMessage = env.messages.get(view.messageId);
+  for (const component of oldMessage.components) if (component.type === ComponentType.ActionRow) component.components = component.components.slice(0, 1);
+  const migrated = refresh(env, view);
+  await handle(env, migrated);
+  assert.equal(migrated.replyMessage.id, oldMessage.id);
+  assert.equal((await readView(env)).page, 'overview');
+  assert.deepEqual(env.permissionReads, []);
+  env.rolePermissions = new PermissionsBitField();
+  env.publicPermissions = new PermissionsBitField();
+  const snapshot = await permissionSnapshot(env);
+  assert.equal(snapshot.permissions.features.length, STATUS_FILES.length);
+  assert.equal(snapshot.permissions.channels.length, 8);
+  assert.equal(env.permissionReads.length, 10, 'At most one roles read, one bot member read and eight deduplicated public sources.');
+  const payload = buildHealthDashboard({ snapshot, nonce: view.nonce, page: 'permissions' });
+  validateV2(payload);
+  assert.ok(payloadText(payload).length < 3000);
 });

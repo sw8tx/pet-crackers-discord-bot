@@ -9,10 +9,11 @@ const {
   loadLayout, getPublicChannel, isOwnedMessage, findOwnedMessage, fetchOwnedMessage, ensurePublicPanel,
 } = require('./community-core.cjs');
 const { readEmojiIds } = require('./community-theme.cjs');
+const { historyAction, openCommunityHistory, handleCommunityHistoryInteraction } = require('./community-history.cjs');
 const {
   GIVEAWAY_VERSION: VERSION, GIVEAWAY_IDS: IDS, GIVEAWAY_LIMITS: LIMITS,
   buildGiveawayPanel, buildGiveawayModal, giveawayCardIds, buildGiveawayCard,
-  buildGiveawayHelp, buildActiveGiveaways, buildGiveawayStatus,
+  buildGiveawayHelp, buildGiveawayStatus, buildGiveawayHistory,
 } = require('./giveaway-content.cjs');
 
 const PANEL_IDS = [IDS.create, IDS.active, IDS.help];
@@ -165,11 +166,16 @@ async function releaseActive(dir, client, id) {
     if (state.active[id]) { delete state.active[id]; await writeJson(indexPath(dir), state); }
   });
 }
-async function panelSource(dir, interaction) {
-  const context = await bound(interaction.client, dir);
+async function panelBinding(client, dir) {
+  const context = await bound(client, dir);
   const panel = await readJson(path.join(dir, 'giveaways-panel.json'), 32768);
   if (!panel || panel.schema !== 1 || panel.guildId !== context.state.guildId || panel.channelId !== context.state.channelId ||
-      !snowflake(panel.messageId) || panel.messageId !== interaction.message?.id || interaction.guildId !== context.state.guildId ||
+      !snowflake(panel.messageId)) throw problem('FORM_INVALID');
+  return { ...context, panel };
+}
+async function panelSource(dir, interaction) {
+  const context = await panelBinding(interaction.client, dir);
+  if (context.panel.messageId !== interaction.message?.id || interaction.guildId !== context.state.guildId ||
       interaction.channelId !== context.state.channelId || !isOwnedMessage(interaction.message, context.botId, PANEL_IDS)) throw problem('FORM_INVALID');
   return context;
 }
@@ -414,15 +420,43 @@ async function cancelGiveaway(dir, interaction, formId, options) {
     await answer(interaction, 'The giveaway was cancelled with your public reason. Nobody was drawn.', record);
   });
 }
-async function showActive(dir, interaction, options) {
-  const { state } = await panelSource(dir, interaction);
-  const records = [];
-  for (const id of Object.keys(state.active)) {
-    const record = await readRecord(dir, id, state);
-    if (!record.unavailable && record.status === 'open' && record.endsAt > now(options)) records.push(record);
-  }
-  records.sort((a, b) => a.endsAt - b.endsAt);
-  await editPrivate(interaction, buildActiveGiveaways(records));
+function giveawayHistory(interaction, options) {
+  const dir = dataDirectory(options);
+  return { ...options, dataDir: dir, feature: 'giveaways', pageSize: 5, initialFilter: 'active',
+    filters: [{ value: 'active', label: 'Active Giveaways', description: 'Open, preparing and drawing giveaways.' },
+      { value: 'results', label: 'Saved Results', description: 'Completed draws and cancellations.' }],
+    async bind() {
+      const context = await panelBinding(interaction.client, dir);
+      return { guildId: context.state.guildId, channelId: context.state.channelId, botId: context.botId,
+        sourceMessageId: context.panel.messageId, sourceIds: PANEL_IDS, context };
+    },
+    async list({ filter, binding }) {
+      const { state } = binding.context;
+      const unfinished = new Set();
+      for (const id of Object.keys(state.active)) {
+        const record = await readRecord(dir, id, state);
+        if (!record.unavailable && record.status === 'open') {
+          unfinished.add(id);
+        }
+      }
+      return Object.entries(state.records).filter(([id]) => filter === 'active' ? unfinished.has(id) : !unfinished.has(id))
+        .sort((a, b) => b[1].createdAt - a[1].createdAt || b[0].localeCompare(a[0])).map(([id]) => id);
+    },
+    async render({ ids, filter, binding }) {
+      const { state, guild } = binding.context;
+      const { channel, botId } = await getPublicChannel(interaction.client, dir, 'giveaways');
+      const records = [];
+      for (const id of ids) {
+        const record = await readRecord(dir, id, state);
+        let historyAvailability = record.unavailable ? 'unavailable' : record.messageId ? 'visible' : 'pending';
+        if (historyAvailability === 'visible') {
+          try { await fetchOwnedMessage(channel, record.messageId, botId, giveawayCardIds(id)); }
+          catch (error) { if (error?.code === 'MESSAGE_UNAVAILABLE') historyAvailability = 'unavailable'; else throw error; }
+        }
+        records.push({ ...record, historyAvailability, historyDrawingPending: record.status === 'open' && record.endsAt <= now(options) });
+      }
+      return buildGiveawayHistory({ records, filter, emojiIds: await readEmojiIds(dir, guild) });
+    } };
 }
 async function editPrivate(interaction, payload) { payload.flags = MessageFlags.IsComponentsV2; await interaction.editReply(payload); }
 async function answer(interaction, text, record) {
@@ -482,6 +516,7 @@ function route(interaction) {
   return null;
 }
 async function handleGiveawayInteraction(interaction, options = {}) {
+  if (historyAction('giveaways', interaction)) return handleCommunityHistoryInteraction(interaction, giveawayHistory(interaction, options));
   const selected = route(interaction);
   if (!selected || ![interaction.id, interaction.guildId, interaction.channelId, interaction.user?.id, interaction.client?.user?.id].every(snowflake) ||
       interaction.replied || interaction.deferred) return false;
@@ -490,6 +525,7 @@ async function handleGiveawayInteraction(interaction, options = {}) {
   try {
     const dir = dataDirectory(options);
     if (interaction.user.bot) throw problem('ACTION_FORBIDDEN');
+    if (selected.action === IDS.active) return openCommunityHistory(interaction, giveawayHistory(interaction, options));
     if (selected.action === IDS.create || selected.action === 'cancel') {
       const kind = selected.action === IDS.create ? 'create' : 'cancel';
       const form = await openForm(dir, interaction, kind, options, kind === 'cancel' ? selected.id : null);
@@ -508,8 +544,7 @@ async function handleGiveawayInteraction(interaction, options = {}) {
       }
       const ack = await acknowledgement;
       if (!ack.ok) throw ack.error;
-      if (selected.action === IDS.active) await showActive(dir, interaction, options);
-      else if (selected.action === IDS.help) {
+      if (selected.action === IDS.help) {
         const { guild } = await panelSource(dir, interaction);
         await editPrivate(interaction, buildGiveawayHelp({ emojiIds: await readEmojiIds(dir, guild) }));
       }

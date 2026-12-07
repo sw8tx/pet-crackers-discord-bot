@@ -80,7 +80,7 @@ function canUseTicket(interaction, report, guild) {
 }
 function freshWorkflow() {
   return { schema: 1, stage: 'open', assigneeId: null, lastNote: null, history: [],
-    revision: 0, renderedRevision: null, uiVersion: null };
+    revision: 0, renderedRevision: null, uiVersion: null, lastActionId: null };
 }
 function workflow(report) {
   if (report.workflow === undefined) report.workflow = freshWorkflow();
@@ -95,6 +95,7 @@ function validateWorkflow(value) {
       (value.assigneeId !== null && !snowflake(value.assigneeId)) ||
       !Array.isArray(value.history) || value.history.length > MAX_HISTORY ||
       !Number.isSafeInteger(value.revision) || value.revision < 0 ||
+      (value.lastActionId !== undefined && value.lastActionId !== null && !snowflake(value.lastActionId)) ||
       (value.renderedRevision !== null && (!Number.isSafeInteger(value.renderedRevision) || value.renderedRevision < 0 || value.renderedRevision > value.revision)) ||
       (value.uiVersion !== null && (typeof value.uiVersion !== 'string' || value.uiVersion.length > 80))) throw problem('STATE_INVALID');
   const ids = new Set();
@@ -193,7 +194,8 @@ function validateState(state) {
     if (!object(state.pendingReopens) || Object.keys(state.pendingReopens).length > 500) throw problem('STATE_INVALID');
     for (const [userId, intent] of Object.entries(state.pendingReopens)) {
       if (!snowflake(userId) || !object(intent) || !nonce(intent.reportNonce) || !nonce(intent.eventId) ||
-          !snowflake(intent.actorId) || state.active[userId] !== intent.reportNonce) throw problem('STATE_INVALID');
+          !snowflake(intent.actorId) || (intent.interactionId !== undefined && !snowflake(intent.interactionId)) ||
+          state.active[userId] !== intent.reportNonce) throw problem('STATE_INVALID');
     }
   }
   return state;
@@ -284,7 +286,7 @@ async function permissions(guild) {
   if (!me || !REQUIRED.every(bit => me.permissions?.has(bit))) throw problem('MISSING_PERMISSIONS');
   return me;
 }
-async function freshChannels(guild, sourceId) {
+async function freshChannels(guild, sourceId, requireSource = true) {
   const fetched = await guild.channels.fetch();
   if (!fetched || typeof fetched.values !== 'function') throw problem('CHANNEL_STATE_UNCERTAIN');
   const all = new Map();
@@ -292,7 +294,7 @@ async function freshChannels(guild, sourceId) {
     if (!channel || !snowflake(channel.id) || channel.guildId !== guild.id || all.has(channel.id)) throw problem('CHANNEL_STATE_UNCERTAIN');
     all.set(channel.id, channel);
   }
-  if (!all.has(sourceId)) throw problem('CHANNEL_STATE_UNCERTAIN');
+  if (requireSource && !all.has(sourceId)) throw problem('CHANNEL_STATE_UNCERTAIN');
   return all;
 }
 function privateOverwrites(guildId, botId, openerId, closed = false) {
@@ -590,7 +592,7 @@ async function refreshSummary(dir, client, report) {
 async function finishClose(dir, client, report, options) {
   const { state, guild } = await bound(dir, client);
   await permissions(guild);
-  const all = await freshChannels(guild, state.channelId);
+  const all = await freshChannels(guild, state.channelId, false);
   privateChannel(all.get(state.categoryId), guild, client.user.id);
   const channel = all.get(report.channelId);
   if (!channel) throw problem('SAVED_CHANNEL_UNAVAILABLE');
@@ -623,7 +625,7 @@ async function finishReopen(dir, client, report, options) {
   const intent = state.pendingReopens?.[report.openerId];
   if (!intent || intent.reportNonce !== report.nonce || state.active[report.openerId] !== report.nonce) throw problem('STATE_INVALID');
   await permissions(guild);
-  const all = await freshChannels(guild, state.channelId);
+  const all = await freshChannels(guild, state.channelId, false);
   privateChannel(all.get(state.categoryId), guild, client.user.id);
   const channel = all.get(report.channelId);
   if (!channel) throw problem('SAVED_CHANNEL_UNAVAILABLE');
@@ -652,88 +654,93 @@ async function finishReopen(dir, client, report, options) {
   });
   return report;
 }
-async function resumeReport(dir, client, id, options) {
-  return lock(dir + ':report:' + id, async () => {
-    const { state, guild } = await bound(dir, client);
-    const report = await reportRecord(dir, id, state);
-    const intent = state.pendingReopens?.[report.openerId];
-    if (intent?.reportNonce === id) {
-      if (report.status === 'closed') {
-        report.status = 'reopening'; report.reopenRequestedBy = intent.actorId; report.transitionId = intent.eventId;
-        await saveReport(dir, report);
-      } else if (report.status === 'open') {
-        await updateState(dir, client, current => {
-          if (current.pendingReopens?.[report.openerId]?.eventId === intent.eventId) delete current.pendingReopens[report.openerId];
-        });
-      } else if (report.status !== 'reopening') throw problem('STATE_INVALID');
+async function resumeReportLocked(dir, client, id, options) {
+  const { state, guild } = await bound(dir, client);
+  const report = await reportRecord(dir, id, state);
+  const intent = state.pendingReopens?.[report.openerId];
+  if (intent?.reportNonce === id) {
+    if (intent.interactionId && (!workflow(report).lastActionId || BigInt(intent.interactionId) > BigInt(workflow(report).lastActionId))) {
+      workflow(report).lastActionId = intent.interactionId;
+      await saveReport(dir, report);
     }
-    if (['closed', 'rejected'].includes(report.status)) {
+    if (report.status === 'closed') {
+      report.status = 'reopening'; report.reopenRequestedBy = intent.actorId; report.transitionId = intent.eventId;
+      await saveReport(dir, report);
+    } else if (report.status === 'open') {
+      await updateState(dir, client, current => {
+        if (current.pendingReopens?.[report.openerId]?.eventId === intent.eventId) delete current.pendingReopens[report.openerId];
+      });
+    } else if (report.status !== 'reopening') throw problem('STATE_INVALID');
+  }
+  if (['closed', 'rejected'].includes(report.status)) {
+    await updateState(dir, client, current => {
+      if (current.active[report.openerId] === id) delete current.active[report.openerId];
+    });
+    if (report.status === 'closed' && options.refreshUi !== false) await refreshSummary(dir, client, report);
+    return report;
+  }
+  if (state.active[report.openerId] !== id) throw problem('STATE_INVALID');
+  if (report.status === 'open') {
+    if (options.refreshUi !== false) await refreshSummary(dir, client, report);
+    return report;
+  }
+  await permissions(guild);
+  if (report.status === 'closing') return finishClose(dir, client, report, options);
+  if (report.status === 'reopening') return finishReopen(dir, client, report, options);
+  // Validate/download all files before creating the private channel.
+  let uploads;
+  try { uploads = await prepareFiles(dir, report, options); }
+  catch (error) {
+    if (!report.channelAttempted && !report.channelId &&
+        ['ATTACHMENT_INVALID', 'ATTACHMENT_TOO_LARGE', 'ATTACHMENT_UNAVAILABLE'].includes(error?.code)) {
+      // No Discord channel has been attempted, so rejecting unusable evidence
+      // cannot orphan an uncertain ticket. Consume the form but release the
+      // user's active slot so a fresh upload can be submitted.
+      report.status = 'rejected';
+      for (const file of report.files) delete file.url;
+      await saveReport(dir, report);
       await updateState(dir, client, current => {
         if (current.active[report.openerId] === id) delete current.active[report.openerId];
       });
-      if (report.status === 'closed' && options.refreshUi !== false) await refreshSummary(dir, client, report);
-      return report;
+      await fs.rm(filesPath(dir, id), { recursive: true, force: true }).catch(() => {});
     }
-    if (state.active[report.openerId] !== id) throw problem('STATE_INVALID');
-    if (report.status === 'open') {
-      if (options.refreshUi !== false) await refreshSummary(dir, client, report);
-      return report;
-    }
-    await permissions(guild);
-    if (report.status === 'closing') return finishClose(dir, client, report, options);
-    if (report.status === 'reopening') return finishReopen(dir, client, report, options);
-    // Validate/download all files before creating the private channel.
-    let uploads;
-    try { uploads = await prepareFiles(dir, report, options); }
-    catch (error) {
-      if (!report.channelAttempted && !report.channelId &&
-          ['ATTACHMENT_INVALID', 'ATTACHMENT_TOO_LARGE', 'ATTACHMENT_UNAVAILABLE'].includes(error?.code)) {
-        // No Discord channel has been attempted, so rejecting unusable evidence
-        // cannot orphan an uncertain ticket. Consume the form but release the
-        // user's active slot so a fresh upload can be submitted.
-        report.status = 'rejected';
-        for (const file of report.files) delete file.url;
+    throw error;
+  }
+  const channel = await ensureTicket(dir, client, report);
+  let message = await existingMessage(channel, report.messageId, client.user.id, id);
+  let sent = false;
+  if (!message) {
+    if (report.messageAttempted) throw problem('MESSAGE_CREATE_UNCERTAIN');
+    report.messageAttempted = true;
+    await saveReport(dir, report);
+    try {
+      message = await channel.send({
+        ...buildBugReportTicket({ report, openerId: report.openerId }),
+        files: uploads, nonce: report.nonce, enforceNonce: true,
+      });
+    } catch (error) {
+      if (definitelyRejected(error)) {
+        report.messageAttempted = false;
         await saveReport(dir, report);
-        await updateState(dir, client, current => {
-          if (current.active[report.openerId] === id) delete current.active[report.openerId];
-        });
-        await fs.rm(filesPath(dir, id), { recursive: true, force: true }).catch(() => {});
       }
       throw error;
     }
-    const channel = await ensureTicket(dir, client, report);
-    let message = await existingMessage(channel, report.messageId, client.user.id, id);
-    let sent = false;
-    if (!message) {
-      if (report.messageAttempted) throw problem('MESSAGE_CREATE_UNCERTAIN');
-      report.messageAttempted = true;
-      await saveReport(dir, report);
-      try {
-        message = await channel.send({
-          ...buildBugReportTicket({ report, openerId: report.openerId }),
-          files: uploads, nonce: report.nonce, enforceNonce: true,
-        });
-      } catch (error) {
-        if (definitelyRejected(error)) {
-          report.messageAttempted = false;
-          await saveReport(dir, report);
-        }
-        throw error;
-      }
-      if (!owned(message, client.user.id, id)) throw problem('MESSAGE_CONFLICT');
-      sent = true;
-    }
-    report.messageId = message.id;
-    await saveReport(dir, report);
-    report.status = 'open';
-    const value = workflow(report);
-    if (sent) { value.renderedRevision = value.revision; value.uiVersion = TICKET_UI_VERSION; }
-    for (const file of report.files) delete file.url;
-    await saveReport(dir, report);
-    await fs.rm(filesPath(dir, id), { recursive: true, force: true }).catch(() => {});
-    if (!sent) await renderSummary(dir, client, report, channel, false);
-    return report;
-  });
+    if (!owned(message, client.user.id, id)) throw problem('MESSAGE_CONFLICT');
+    sent = true;
+  }
+  report.messageId = message.id;
+  await saveReport(dir, report);
+  report.status = 'open';
+  const value = workflow(report);
+  if (sent) { value.renderedRevision = value.revision; value.uiVersion = TICKET_UI_VERSION; }
+  for (const file of report.files) delete file.url;
+  await saveReport(dir, report);
+  await fs.rm(filesPath(dir, id), { recursive: true, force: true }).catch(() => {});
+  if (!sent) await renderSummary(dir, client, report, channel, false);
+  return report;
+}
+async function resumeReport(dir, client, id, options) {
+  return lock(dir + ':report:' + id, () => resumeReportLocked(dir, client, id, options));
 }
 async function provisionPanel(dir, client, options) {
   return lock(dir + ':panel', async () => {
@@ -843,18 +850,26 @@ async function provisionBugReports(client, options = {}) {
   let dir;
   try {
     dir = dataDirectory(options);
-    Object.assign(result, await provisionPanel(dir, client, options));
+    try { Object.assign(result, await provisionPanel(dir, client, options)); }
+    catch (error) { result.code = safeCode(error); }
     const { state } = await bound(dir, client);
+    if (!state) throw problem('LAYOUT_PENDING');
+    result.guildId = state.guildId;
+    result.channelId = state.channelId;
+    result.messageId = state.panel.messageId;
+    // A public panel or source channel can be removed while a previously
+    // authorized private transition is waiting for its final response.
+    // Continue exact private recovery without replacing that public surface.
     for (const id of Object.values(state.active)) {
       try { await resumeReport(dir, client, id, { ...options, refreshUi: false }); }
-      catch (error) { result.code = safeCode(error); }
+      catch (error) { result.code ||= safeCode(error); }
     }
     const migration = await migrateTicketSummaries(dir, client, options);
     result.updated ||= migration.updated;
-    if (migration.code) result.code = migration.code;
+    if (migration.code) result.code ||= migration.code;
     await cleanupActionForms(dir, options);
     if (!result.code) result.status = 'complete';
-  } catch (error) { result.code = safeCode(error); }
+  } catch (error) { result.code ||= safeCode(error); }
   finally {
     if (dir) await saveJson(path.join(dir, 'bug-reports-status.json'), { ...result, updatedAt: new Date().toISOString() }).catch(() => {});
   }
@@ -871,7 +886,9 @@ async function answer(interaction, text, channelId) {
 async function currentReport(dir, client, userId) {
   const { state } = await bound(dir, client);
   const id = state?.active[userId];
-  return id ? reportRecord(dir, id, state) : null;
+  const report = id ? await reportRecord(dir, id, state) : null;
+  if (report && report.openerId !== userId) throw problem('STATE_INVALID');
+  return report;
 }
 async function showCurrent(interaction, report) {
   if (!report) return answer(interaction, 'You do not have an active bug report. Choose Report a Bug to open the form.');
@@ -890,10 +907,7 @@ async function openForm(dir, interaction, options) {
     form = { nonce: randomNonce(), expiresAt: now(options) + FORM_TTL, sourceMessageId: state.panel.messageId };
     state.forms[interaction.user.id] = form;
   });
-  if (active) return showCurrent(interaction, await currentReport(dir, interaction.client, interaction.user.id));
-  // Opening a modal is the initial acknowledgement. No REST reads, downloads or
-  // ticket creation happen before it; only the tiny durable nonce binding above.
-  await interaction.showModal(buildBugReportModal({ nonce: form.nonce }));
+  return { form, current: active ? await currentReport(dir, interaction.client, interaction.user.id) : null };
 }
 async function submitForm(dir, interaction, id, options) {
   const values = {};
@@ -935,27 +949,40 @@ async function submitForm(dir, interaction, id, options) {
   const report = await resumeReport(dir, interaction.client, active, options);
   await showCurrent(interaction, report);
 }
-async function closeReport(dir, interaction, id, options) {
+async function actionRecord(dir, interaction, id, options, administratorOnly = false) {
+  let context = await bound(dir, interaction.client);
+  let report = await reportRecord(dir, id, context.state);
+  verifyTicketInteraction(interaction, report, context.guild);
+  if (administratorOnly && !staff(interaction, context.guild)) throw problem('ACTION_FORBIDDEN');
+  // Settle already-authorized work before deciding whether this is a newer
+  // action. Reopen intent and its ordering watermark share one durable write.
+  if (context.state.pendingReopens?.[report.openerId]?.reportNonce === id || ['closing', 'reopening'].includes(report.status)) {
+    report = await resumeReportLocked(dir, interaction.client, id, { ...options, refreshUi: false });
+    context = await bound(dir, interaction.client);
+  }
+  if (workflow(report).lastActionId && BigInt(interaction.id) <= BigInt(workflow(report).lastActionId)) {
+    await answer(interaction, 'That report action was already handled. Please use its current report buttons.', report.channelId);
+    return null;
+  }
+  return { ...context, report };
+}
+async function closeReport(dir, interaction, id, options, acknowledgement) {
   await lock(dir + ':report:' + id, async () => {
-    const { state, guild } = await bound(dir, interaction.client);
-    const report = await reportRecord(dir, id, state);
-    if (report.guildId !== interaction.guildId || report.channelId !== interaction.channelId ||
-        report.messageId !== interaction.message.id || !owned(interaction.message, interaction.client.user.id, id)) throw problem('FORM_INVALID');
-    if (!canUseTicket(interaction, report, guild)) throw problem('ACTION_FORBIDDEN');
-    if (report.status === 'closed') return answer(interaction, 'This report is already closed.');
-    if (state.active[report.openerId] !== id || !['open', 'closing'].includes(report.status)) throw problem('FORM_INVALID');
-    if (state.pendingReopens?.[report.openerId]?.reportNonce === id) {
-      // Reopening may have completed before its final index cleanup failed.
-      // Settle that intent before a later close can release the active slot.
-      await updateState(dir, interaction.client, current => {
-        if (current.pendingReopens?.[report.openerId]?.reportNonce === id) delete current.pendingReopens[report.openerId];
-      });
+    const ack = await acknowledgement; if (ack) throw ack;
+    const context = await actionRecord(dir, interaction, id, options); if (!context) return;
+    const { state, report } = context;
+    if (!['open', 'closed'].includes(report.status)) throw problem('REPORT_BUSY');
+    const channel = await ticketChannel(dir, interaction.client, report, report.status === 'closed');
+    await existingMessage(channel, report.messageId, interaction.client.user.id, id);
+    if (report.status === 'closed') {
+      workflow(report).lastActionId = interaction.id; await saveReport(dir, report);
+      return answer(interaction, 'This report is already closed.');
     }
-    if (report.status !== 'closing') {
-      report.status = 'closing';
-      report.closeRequestedBy = interaction.user.id;
-      report.transitionId = randomNonce();
-    }
+    if (state.active[report.openerId] !== id) throw problem('FORM_INVALID');
+    report.status = 'closing';
+    report.closeRequestedBy = interaction.user.id;
+    report.transitionId = randomNonce();
+    workflow(report).lastActionId = interaction.id;
     await saveReport(dir, report);
     await finishClose(dir, interaction.client, report, options);
     await answer(interaction, 'Report closed. The private channel has been kept as a read-only archive.', report.channelId);
@@ -995,7 +1022,7 @@ async function openActionForm(dir, interaction, reportId, action, options) {
   // This lock never waits for a report's Discord operations: only a small local
   // nonce file is read/written here, preserving the initial modal deadline.
   await lock(dir + ':action:' + interaction.user.id, () => saveJson(actionPath(dir, interaction.user.id), form));
-  await interaction.showModal(buildBugReportActionModal({ nonce: form.nonce, action }));
+  return form;
 }
 async function submitActionForm(dir, interaction, id, options) {
   const initial = checkActionForm(await readJson(actionPath(dir, interaction.user.id), 4096), interaction, id, options);
@@ -1033,12 +1060,11 @@ async function submitActionForm(dir, interaction, id, options) {
       'Your update is saved in the report and its downloadable history.', report.channelId);
   });
 }
-async function claimReport(dir, interaction, id, options, release = false) {
+async function claimReport(dir, interaction, id, options, release = false, acknowledgement) {
   await lock(dir + ':report:' + id, async () => {
-    const { state, guild } = await bound(dir, interaction.client);
-    const report = await reportRecord(dir, id, state);
-    verifyTicketInteraction(interaction, report, guild);
-    if (!staff(interaction, guild)) throw problem('ACTION_FORBIDDEN');
+    const ack = await acknowledgement; if (ack) throw ack;
+    const context = await actionRecord(dir, interaction, id, options, true); if (!context) return;
+    const { state, report } = context;
     if (report.status !== 'open' || state.active[report.openerId] !== id) throw problem('REPORT_BUSY');
     const channel = await ticketChannel(dir, interaction.client, report, false);
     await existingMessage(channel, report.messageId, interaction.client.user.id, id);
@@ -1047,25 +1073,32 @@ async function claimReport(dir, interaction, id, options, release = false) {
     // Claim and release are directional. A repeated/stale Claim click cannot
     // accidentally release work that this administrator just claimed.
     if ((!release && value.assigneeId === interaction.user.id) || (release && !value.assigneeId)) {
+      value.lastActionId = interaction.id; await saveReport(dir, report);
       if (renderPending(report)) await renderSummary(dir, interaction.client, report, channel, false);
       return answer(interaction, release ? 'This report is already unassigned.' : 'This report is already assigned to you.');
     }
     const claim = !release;
     appendHistory(report, claim ? 'claimed' : 'released', interaction.user.id, options);
     value.assigneeId = claim ? interaction.user.id : null;
+    value.lastActionId = interaction.id;
     if (value.stage !== 'waiting_on_member') value.stage = claim ? 'in_review' : 'open';
     await saveReport(dir, report);
     await renderSummary(dir, interaction.client, report, channel, false);
     await answer(interaction, claim ? 'This report is now assigned to you.' : 'You released this report. Another administrator can claim it.');
   });
 }
-async function reopenReport(dir, interaction, id, options) {
+async function reopenReport(dir, interaction, id, options, acknowledgement) {
   await lock(dir + ':report:' + id, async () => {
-    const { state, guild } = await bound(dir, interaction.client);
-    const report = await reportRecord(dir, id, state);
-    verifyTicketInteraction(interaction, report, guild);
-    if (report.status === 'open') return answer(interaction, 'This report is already open.', report.channelId);
-    if (!['closed', 'reopening'].includes(report.status)) throw problem('REPORT_BUSY');
+    const ack = await acknowledgement; if (ack) throw ack;
+    const context = await actionRecord(dir, interaction, id, options); if (!context) return;
+    const { report } = context;
+    if (report.status === 'open') {
+      const channel = await ticketChannel(dir, interaction.client, report, false);
+      await existingMessage(channel, report.messageId, interaction.client.user.id, id);
+      workflow(report).lastActionId = interaction.id; await saveReport(dir, report);
+      return answer(interaction, 'This report is already open.', report.channelId);
+    }
+    if (report.status !== 'closed') throw problem('REPORT_BUSY');
     if (report.status === 'closed') {
       if (workflow(report).history.length >= MAX_HISTORY - 1) throw problem('HISTORY_LIMIT');
       const channel = await ticketChannel(dir, interaction.client, report, true);
@@ -1075,7 +1108,7 @@ async function reopenReport(dir, interaction, id, options) {
         if (!current.active[report.openerId] && Object.keys(current.active).length >= 500) throw problem('REPORT_LIMIT');
         current.pendingReopens ||= {};
         const saved = current.pendingReopens[report.openerId];
-        const next = saved || { reportNonce: id, actorId: interaction.user.id, eventId: randomNonce() };
+        const next = saved || { reportNonce: id, actorId: interaction.user.id, eventId: randomNonce(), interactionId: interaction.id };
         if (next.reportNonce !== id) throw problem('STATE_INVALID');
         // Intent and the one-active-report reservation share one atomic write.
         current.active[report.openerId] = id;
@@ -1083,6 +1116,7 @@ async function reopenReport(dir, interaction, id, options) {
         return next;
       });
       report.status = 'reopening'; report.reopenRequestedBy = intent.actorId; report.transitionId = intent.eventId;
+      workflow(report).lastActionId = intent.interactionId || interaction.id;
       await saveReport(dir, report);
     }
     await finishReopen(dir, interaction.client, report, options);
@@ -1116,18 +1150,34 @@ async function handleBugReportInteraction(interaction, options = {}) {
   const reportId = ticketRoute ? id.slice(ticketRoute[1].length) : null;
   const panel = interaction?.isButton?.() && PANEL_IDS.has(id);
   if ((!modal && !actionModal && !ticketRoute && !panel) || !snowflake(interaction.guildId) || !snowflake(interaction.channelId) ||
-      !snowflake(interaction.user?.id) || interaction.deferred || interaction.replied ||
+      !snowflake(interaction.id) || !snowflake(interaction.user?.id) || interaction.deferred || interaction.replied ||
       !snowflake(interaction.client?.user?.id)) return false;
   if (actionModal) {
     if (interaction.message?.author?.id !== interaction.client.user.id || interaction.message.webhookId || interaction.message.webhook_id) return false;
   } else if (!owned(interaction.message, interaction.client.user.id, reportId || undefined)) return false;
   let dir;
+  let acknowledgementStarted = false;
+  let acknowledgementConfirmed = false;
+  const acknowledge = async action => {
+    acknowledgementStarted = true;
+    await action();
+    acknowledgementConfirmed = true;
+  };
   try {
     dir = dataDirectory(options);
     const opensModal = id === IDS.report || ['info', 'details'].includes(ticketRoute?.[0]);
     // Every non-modal-opening action acknowledges privately before disk or
     // network I/O; modal opening uses only bounded local reads and nonce writes.
-    if (!opensModal) await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    if (!opensModal) {
+      const acknowledgement = acknowledge(() => interaction.deferReply({ flags: MessageFlags.Ephemeral })).then(() => null, error => error);
+      const action = ticketRoute?.[0];
+      // Reserve per-report ordering immediately, while independent initial ACKs
+      // run. No private mutation starts until its own ACK succeeds.
+      if (action === 'close') { await closeReport(dir, interaction, reportId, options, acknowledgement); return true; }
+      if (action === 'claim' || action === 'release') { await claimReport(dir, interaction, reportId, options, action === 'release', acknowledgement); return true; }
+      if (action === 'reopen') { await reopenReport(dir, interaction, reportId, options, acknowledgement); return true; }
+      const ack = await acknowledgement; if (ack) throw ack;
+    }
     const { state } = await bound(dir, interaction.client);
     if (!state || state.guildId !== interaction.guildId ||
         ((panel || modal) && (state.channelId !== interaction.channelId || state.panel.messageId !== interaction.message.id))) {
@@ -1138,14 +1188,18 @@ async function handleBugReportInteraction(interaction, options = {}) {
     else if (actionModal) await submitActionForm(dir, interaction, id.slice(IDS.actionSubmitPrefix.length), options);
     else if (ticketRoute) {
       const route = ticketRoute[0];
-      if (route === 'close') await closeReport(dir, interaction, reportId, options);
-      else if (route === 'claim') await claimReport(dir, interaction, reportId, options);
-      else if (route === 'release') await claimReport(dir, interaction, reportId, options, true);
-      else if (route === 'reopen') await reopenReport(dir, interaction, reportId, options);
-      else if (route === 'download') await downloadReport(dir, interaction, reportId, options);
-      else await openActionForm(dir, interaction, reportId, route === 'info' ? 'request_info' : 'add_details', options);
+      if (route === 'download') await downloadReport(dir, interaction, reportId, options);
+      else {
+        const action = route === 'info' ? 'request_info' : 'add_details';
+        const form = await openActionForm(dir, interaction, reportId, action, options);
+        await acknowledge(() => interaction.showModal(buildBugReportActionModal({ nonce: form.nonce, action })));
+      }
     }
-    else if (id === IDS.report) await openForm(dir, interaction, options);
+    else if (id === IDS.report) {
+      const { form, current } = await openForm(dir, interaction, options);
+      await acknowledge(() => current ? showCurrent(interaction, current)
+        : interaction.showModal(buildBugReportModal({ nonce: form.nonce })));
+    }
     else if (id === IDS.mine) {
       await showCurrent(interaction, await currentReport(dir, interaction.client, interaction.user.id));
     } else if (id === IDS.tips) {
@@ -1160,6 +1214,7 @@ async function handleBugReportInteraction(interaction, options = {}) {
       } else await interaction.editReply({ content: 'Game will be available soon.', allowedMentions: { parse: [] } });
     }
   } catch (error) {
+    if ((acknowledgementStarted && !acknowledgementConfirmed) || interaction.replied) return true;
     const code = safeCode(error);
     const message = ['FORM_INVALID', 'FORM_EXPIRED'].includes(code) ?
       'This form is invalid, already used, or expired. Please open a fresh form using the report buttons.' :

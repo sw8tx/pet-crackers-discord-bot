@@ -10,6 +10,7 @@ This is the user's NEW bot/update project. Do not edit unrelated old repositorie
 - Bot code is in `bot/`. The installed updater is independent of the versioned bot code.
 - There is no remote terminal/control server and no inbound listening port.
 - On bot-stop/SIGTERM, admit no new work and drain already tracked provisioning, interaction and message tasks before destroying the Discord client. Keep a hard five-second deadline below the installed launcher's seven-second grace period; preserve durable recovery for interrupted work. Contain shutdown errors without logging raw objects.
+- Use monotonic elapsed time for the connection watchdog and in-process log throttles. Wall-clock corrections must not cause premature or indefinitely delayed restarts; persisted deadlines and display timestamps still use wall time.
 - Polling of `latest.json` discovers published updates. A downloaded ZIP alone does not mean the user's installation is active.
 
 ## Publishing a requested bot change
@@ -19,8 +20,9 @@ This is the user's NEW bot/update project. Do not edit unrelated old repositorie
 3. If dependencies changed, regenerate `bot/package-lock.json` with npm. Installation uses `npm ci --ignore-scripts`.
 4. Validate syntax. Run lifecycle tests for updater/lifecycle changes; do not add redundant tests for simple text-only status edits.
 5. Run `node scripts/build-release.cjs <new-unique-version>`, for example `2026.12.07.2`.
-6. Publish the source changes, the NEW immutable `releases/<version>.json`, `bootstrap.json`, and `latest.json` together in one commit to `main`.
-7. Verify the remote `latest.json` hash/version match the published bundle.
+6. Run `npm run release:verify` against the stable release checkout. It must match every current bot source file, the immutable bundle, bootstrap and pointer before publication.
+7. Publish the source changes, the NEW immutable `releases/<version>.json`, `bootstrap.json`, and `latest.json` together in one commit to `main`.
+8. Verify the remote `latest.json` hash/version match the published bundle.
 
 Never reuse a release ID for different contents. Never publish only bot source without updating the release pointer: clients would not receive it. A release must have a valid ready acknowledgement before replacing the local current version. Publishing a release confirms availability, not that an offline/unreachable PC installed it. Report that distinction honestly.
 
@@ -101,6 +103,10 @@ Use the existing saved `support` and `suggestions` channel IDs. `community-core.
 
 Keep core binding/deduplication, real-SDK component and modal serialization, application privacy/review/recovery, XP/cooldown/role recovery and suggestions vote/status tests passing. All feature setup/retry work follows bot-ready and must not change the launcher, token persistence or lifecycle IPC protocol.
 
+Public bot-message ownership continues to reject all webhook messages. Private interaction replies use `isOwnedInteractionReply`, which requires Ephemeral, the exact bot author and control IDs, and permits webhook/application identifiers only when they equal this bot. Actor, source, message, nonce and expiry bindings remain the caller's responsibility. Test real SDK Message objects with application-webhook fields; do not model every interaction reply as an ordinary channel message.
+
+The seven-hour expansion adds `community-history.cjs` for bounded private navigation reached through the existing Giveaway, Codes and My Suggestions controls. Save view-control metadata only, never copies of feature records. Read each page from validated current records, preserve exact code case and persisted giveaway winners, and never redraw or mutate a feature while browsing. Reconcile uncertain edits without making a new message. Keep all existing public control IDs so saved panels remain owned and editable.
+
 ## Expanded server work: roles, protection, live data and V2 systems
 
 The user explicitly requested one hour of work on the server, roles, honeypots, systems, V2, in-game live stats, UI and emojis. This authorizes implementation and normal automatic publication of the following systems within this same Pet Crackers project. Keep the existing launcher and saved token unchanged; publication still does not establish that the user's Windows instance received the release.
@@ -127,6 +133,8 @@ Use cryptographic random selection without replacement and persist winners once 
 
 ### Honeypot and native mention protection
 
+Fresh reviewer authorization is required before a new moderation decision and again before the first timeout/clear write after a queued or recovered intent. Refresh guild ownership, role definitions and that single member. A definite loss of authorization cancels only an unattempted intent; a later role grant must not revive it. Previously attempted writes still reconcile their outcome without reapplying them. The safe status may expose only the fixed `permissionScope` values `setup` or `moderation`, never case contents or actor details.
+
 `server-guard.cjs` and `guard-content.cjs` own `pc:guard:`. Create only the explicitly marked do-not-interact channel and private security-log under an owned Server Safety category. No deceptive rewards or verification bait. The trap uses a 60-second slowmode and prevents attachments, embeds, mass mentions and threads for normal members. Record only fresh human message metadata and links, never content or attachment URLs. Ignore bots/webhooks/system messages/owner/administrators and coalesce repeated member hits for a minute.
 
 A hit is only a private review case. No automatic punishment. Runtime-authorized administrators may dismiss or explicitly request ten minutes of timeout after fresh permissions, target hierarchy and current moderation checks. Save the original absolute expiry and attempted intent before PATCH; do not extend on retry. Only reconcile matching expiry as owned if the bot already attempted the write. Clear only a still-identical timeout owned by that case. Existing staff moderation remains intact.
@@ -148,6 +156,8 @@ During this work the user explicitly confirmed that the Roblox link/Place ID doe
 Fetch playing, visits, favorite count and server capacity about every 120 seconds, with shared manual/automatic cache, bounded response/time and failure backoff. Preserve last successful values, clearly mark them stale and show Unavailable when a field is absent. Other gameplay counters require real Studio integration, which is not present. Read the verified saved configuration for Visit Game in existing rules/bug panels; leave the exact original placeholder when unconfigured. A surviving panel with missing data is not a blank new configuration.
 
 ### Private runtime health
+
+The private view includes an explicit Permission Checks page. The default overview does not run extra Discord permission reads. Check only reported permission failures through fresh roles, the bot's own member and deduplicated saved public channels; share results for 30 seconds and stop further read steps after the six-second deadline. Unknown or inaccessible evidence means Unable to verify. Do not fetch private records, suggest Administrator, mutate permissions or claim that a public-panel check verifies private overwrites or target hierarchy.
 
 `server-health.cjs` and `server-health-content.cjs` own only guild-scoped `/server-status` and `pc:health:`. Use exact registration/recovery without bulk-setting commands, preserve staff edits/deletion, and enforce administrator authorization at runtime. Render only allowlisted bounded feature status projections and a launcher report matching process.pid and process.ppid. Never display PIDs, file paths, raw errors, tokens, private form data or chat logs. Missing/corrupt states and timestamps stay explicit. A bound private Refresh updates the same view for 15 minutes.
 

@@ -62,7 +62,7 @@ function validateState(state, context) {
         !nullableId(record.lastActorId) || !nullableId(record.lastInteractionId) ||
         (record.timeoutUntil !== null && !timestamp(record.timeoutUntil)) ||
         (record.timeoutActorId !== null && !snowflake(record.timeoutActorId)) ||
-        ![null, 'existing_timeout', 'uncertain', 'rejected'].includes(record.notice) ||
+        ![null, 'existing_timeout', 'uncertain', 'rejected', 'reviewer_changed'].includes(record.notice) ||
         !Number.isSafeInteger(record.revision) || record.revision < 0 ||
         (record.renderedRevision !== null && (!Number.isSafeInteger(record.renderedRevision) || record.renderedRevision < 0 || record.renderedRevision > record.revision))) throw problem('STATE_INVALID');
     if (record.action !== null && (!object(record.action) || !['timeout', 'clear'].includes(record.action.kind) ||
@@ -291,6 +291,28 @@ async function renderCase(dir, context, record, log, options) {
   await save(dir, context.state);
 }
 function admin(member, guild) { return member?.id === guild.ownerId || member?.permissions?.has(P.Administrator) === true; }
+async function reviewerFor(context, id) {
+  // Interaction permissions describe the original click, not necessarily the
+  // member at the time a queued or recovered moderation action is performed.
+  // Refresh ownership, roles and this one reviewer; no privileged intent is used.
+  if (!snowflake(id) || typeof context.guild.fetch !== 'function' || typeof context.guild.roles?.fetch !== 'function') throw problem('GUARD_MEMBER_UNAVAILABLE');
+  const guild = await context.guild.fetch();
+  if (guild?.id !== context.guild.id || !snowflake(guild.ownerId)) throw problem('GUARD_MEMBER_UNAVAILABLE');
+  const roles = await context.guild.roles.fetch();
+  if (!roles || typeof roles.entries !== 'function' || !roles.has?.(guild.id)) throw problem('GUARD_MEMBER_UNAVAILABLE');
+  for (const [roleId, role] of roles) {
+    if (!snowflake(roleId) || role?.id !== roleId || typeof role.permissions?.bitfield !== 'bigint' ||
+        role.permissions.bitfield < 0n || (role.guild?.id !== undefined && role.guild.id !== guild.id)) throw problem('GUARD_MEMBER_UNAVAILABLE');
+  }
+  let member;
+  try { member = await memberFor(context, id); }
+  catch (error) {
+    if (error?.code === 10007) throw problem('GUARD_ACTION_FORBIDDEN');
+    throw error;
+  }
+  if (!admin(member, guild)) throw problem('GUARD_ACTION_FORBIDDEN');
+  return member;
+}
 async function memberFor(context, id, moderate = false) {
   const me = moderate ? await context.guild.members.fetchMe({ force: true }) : null;
   const member = await context.guild.members.fetch({ user: id, force: true, cache: false });
@@ -320,6 +342,19 @@ async function resumeAction(dir, context, record, options) {
   if (action.until <= at) {
     record.stage = 'expired'; record.timeoutUntil = action.until; record.timeoutActorId ||= action.actorId;
     record.action = null; record.notice = null; update(record); await save(dir, context.state); return;
+  }
+  if (!action.attempted) {
+    try { await reviewerFor(context, action.actorId); }
+    catch (error) {
+      if (error?.code === 'GUARD_ACTION_FORBIDDEN') {
+        // A definite authorization loss cancels only the not-yet-attempted
+        // intent. A later role grant must not silently revive this request.
+        record.action = null; record.notice = 'reviewer_changed';
+        if (action.kind === 'timeout') record.timeoutAttempted = false;
+        update(record); await save(dir, context.state);
+      }
+      throw error;
+    }
   }
   let member = await memberFor(context, record.userId, true);
   const current = timeoutOf(member);
@@ -361,13 +396,16 @@ async function resumeAction(dir, context, record, options) {
 async function provisionServerGuard(client, options = {}) {
   const dir = dataDirectory(options);
   const result = { status: 'pending', version: VERSION, created: false, updated: false };
+  let checkingSetup = false;
   try {
     await lock(queue(dir), async () => {
       const context = await bound(client, dir, true, options);
       options = { ...options, emojiIds: options.emojiIds ?? await readEmojiIds(dir, context.guild) };
       result.guildId = context.guild.id;
+      checkingSetup = true;
       await ensureChannels(dir, context);
       const channels = await getChannels(context);
+      checkingSetup = false;
       try { result.mentionProtection = await ensureMentionRule(dir, context); }
       catch (error) { result.mentionProtection = 'pending'; result.mentionProtectionCode = safeCode(error, EXTRA_CODES); }
       try { Object.assign(result, await panel(dir, context, channels.trap, options)); }
@@ -385,7 +423,13 @@ async function provisionServerGuard(client, options = {}) {
             if (record.action && record.messageId) await fetchOwnedMessage(channels.log, record.messageId, context.botId, caseIds(id));
             let actionError;
             try { await resumeAction(dir, context, record, options); }
-            catch (error) { actionError = error; }
+            catch (error) {
+              actionError = error;
+              const code = safeCode(error, EXTRA_CODES);
+              if (!result.code && ['MISSING_PERMISSIONS', 'DISCORD_PERMISSION_DENIED'].includes(code)) {
+                result.code = code; result.permissionScope = 'moderation';
+              }
+            }
             await renderCase(dir, context, record, channels.log, options);
             if (actionError) throw actionError;
           }
@@ -395,7 +439,10 @@ async function provisionServerGuard(client, options = {}) {
       await save(dir, context.state);
       if (!result.code) result.status = 'complete';
     });
-  } catch (error) { result.code ||= safeCode(error, EXTRA_CODES); }
+  } catch (error) {
+    result.code ||= safeCode(error, EXTRA_CODES);
+    if (checkingSetup && ['MISSING_PERMISSIONS', 'DISCORD_PERMISSION_DENIED'].includes(result.code)) result.permissionScope = 'setup';
+  }
   await writeJson(path.join(dir, 'server-guard-status.json'), { ...result, updatedAt: new Date(now(options)).toISOString() }).catch(() => {});
   return result;
 }
@@ -449,9 +496,12 @@ async function answer(interaction, value) {
 async function handleGuardInteraction(interaction, options = {}) {
   const id = interaction?.customId;
   if (!interaction?.isButton?.() || typeof id !== 'string' || !id.startsWith('pc:guard:') ||
-      ![interaction.id, interaction.guildId, interaction.channelId, interaction.user?.id].every(snowflake)) return false;
+      ![interaction.id, interaction.guildId, interaction.channelId, interaction.user?.id].every(snowflake) ||
+      interaction.user.bot || interaction.deferred || interaction.replied) return false;
   const dir = dataDirectory(options);
-  const acknowledgement = interaction.deferReply({ flags: MessageFlags.Ephemeral }).then(() => null, error => error);
+  let acknowledgementConfirmed = false;
+  const acknowledgement = interaction.deferReply({ flags: MessageFlags.Ephemeral })
+    .then(() => { acknowledgementConfirmed = true; return null; }, error => error);
   try {
     await lock(queue(dir), async () => {
       const ackError = await acknowledgement;
@@ -474,6 +524,7 @@ async function handleGuardInteraction(interaction, options = {}) {
       await fetchOwnedMessage(channels.log, record.messageId, botId, caseIds(record.nonce));
       if (record.lastInteractionId && BigInt(interaction.id) <= BigInt(record.lastInteractionId)) { await answer(interaction, 'This review action was already handled.'); return; }
       if (record.action) throw problem('GUARD_ACTION_PENDING');
+      await reviewerFor(context, interaction.user.id);
       const at = now(options);
       if (action.name === 'dismiss') {
         if (record.stage !== 'review') throw problem('GUARD_ACTION_ALREADY_USED');
@@ -505,6 +556,7 @@ async function handleGuardInteraction(interaction, options = {}) {
         : action.name === 'timeout' ? 'The fixed ten-minute timeout has been confirmed.' : 'This case’s timeout has been cleared.');
     });
   } catch (error) {
+    if (!acknowledgementConfirmed) return true;
     const code = safeCode(error, EXTRA_CODES);
     const wording = code === 'GUARD_ACTION_FORBIDDEN' ? 'Only server administrators can review safety cases. Owners and administrators cannot be timed out.'
       : code === 'GUARD_EXISTING_TIMEOUT' ? 'A different timeout is active or this case’s timeout has changed. It has not been overwritten or cleared.'

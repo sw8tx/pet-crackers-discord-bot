@@ -160,6 +160,7 @@ function interaction(env, customId, changes = {}) {
       assert.equal(this.deferred, true); assert.equal(Number(payload.flags) & MessageFlags.Ephemeral, 0); validateV2(payload);
       calls.push({ method: 'edit', payload });
       const message = { id: (++env.sequence).toString(), author: { id: BOT }, components: clone(payload.components),
+        webhookId: BOT, applicationId: BOT,
         flags: new MessageFlagsBitField(MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral) };
       this.replyMessage = message; return message;
     },

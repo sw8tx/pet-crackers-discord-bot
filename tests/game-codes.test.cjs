@@ -12,7 +12,7 @@ const {
 const { provisionGameCodes, handleGameCodeInteraction, parseDays } = require('../bot/game-codes.cjs');
 const {
   CODE_IDS: IDS, buildGameCodePanel, buildGameCodeModal, buildGameCodeCard,
-  buildGameCodeGuide, buildActiveGameCodes, buildGameCodeStatus,
+  buildGameCodeGuide, buildActiveGameCodes, buildGameCodeStatus, buildGameCodeHistory,
 } = require('../bot/game-code-content.cjs');
 
 const GUILD_ID = '100000000000000001';
@@ -162,6 +162,18 @@ function interaction(env, customId, changes = {}) {
       assert.equal(this.deferred, true);
       assert.equal(Number(payload.flags || 0) & MessageFlags.Ephemeral, 0);
       calls.push({ action: 'reply', payload }); this.replied = true;
+      const message = Number(this.message?.flags) & MessageFlags.Ephemeral ? this.message : {
+        id: (++env.nextInteraction).toString(), guildId: GUILD_ID, channelId: CHANNEL_ID,
+        author: { id: BOT_ID, bot: true }, webhookId: null,
+        flags: MessageFlags.Ephemeral | MessageFlags.IsComponentsV2,
+        interactionMetadata: { id: this.id, user: { id: this.user.id }, interactedMessageId: this.message.id },
+      };
+      message.components = clone(payload.components); this.replyMessage = message; return message;
+    },
+    async deferUpdate() { calls.push({ action: 'deferUpdate' }); this.deferred = true; },
+    async followUp(payload) {
+      assert.ok(Number(payload.flags) & MessageFlags.Ephemeral);
+      calls.push({ action: 'reply', payload }); this.replied = true;
     },
     ...changes,
   };
@@ -197,6 +209,13 @@ function cardAction(env, record, action, changes = {}) {
   });
 }
 function responseText(event) { return event.calls.filter(call => call.action === 'reply').map(call => messageText(call.payload)).join('\n'); }
+function navigate(env, previous, action, changes = {}) {
+  const message = clone(previous.replyMessage);
+  const customId = message.components.flatMap(component => component.components || [])
+    .find(component => component.custom_id?.endsWith(':' + action)).custom_id;
+  return interaction(env, customId, { message, isButton: () => action !== 'filter',
+    isStringSelectMenu: () => action === 'filter', ...changes });
+}
 
 const DAY = 86400_000;
 async function withdrawForm(env, record, changes = {}) {
@@ -582,11 +601,97 @@ test('periodic work processes at most five records and rotates until all overdue
 test('failed or uncertain initial acknowledgements never publish, withdraw or attempt a second response', async t => {
   const env = await prepared(t);
   const formId = await openForm(env);
-  const fail = async function (payload) { this.calls.push({ action: 'defer', payload }); throw new Error('Unknown ACK outcome'); };
-  const event = submit(env, formId, { deferReply: fail }); await handle(env, event);
-  assert.equal(event.calls.length, 1); assert.equal(Object.keys((await readIndex(env)).records).length, 0);
+  const fail = flag => async function (payload) {
+    this.calls.push({ action: 'defer', payload }); this.deferred = flag;
+    throw new Error('Unknown ACK outcome');
+  };
+  for (const flag of [false, true]) {
+    const event = submit(env, formId, { deferReply: fail(flag) }); await handle(env, event);
+    assert.equal(event.calls.length, 1); assert.equal(Object.keys((await readIndex(env)).records).length, 0);
+  }
   const record = await publish(env); const id = await withdrawForm(env, record);
-  const rejected = withdrawal(env, record, id, { deferReply: fail }); await handle(env, rejected);
-  assert.equal(rejected.calls.length, 1); assert.equal((await readRecord(env, record.nonce)).status, 'listed');
+  for (const flag of [false, true]) {
+    const rejected = withdrawal(env, record, id, { deferReply: fail(flag) }); await handle(env, rejected);
+    assert.equal(rejected.calls.length, 1); assert.equal((await readRecord(env, record.nonce)).status, 'listed');
+  }
+});
+
+test('uncertain add and withdrawal modal responses never attempt a second initial acknowledgement', async t => {
+  const env = await prepared(t);
+  const record = await publish(env);
+  for (const flag of [false, true]) {
+    const fail = async function (modal) {
+      this.calls.push({ action: 'modal', payload: modal.toJSON() }); this.replied = flag;
+      throw new Error('Unknown modal outcome');
+    };
+    for (const event of [interaction(env, IDS.add, { ...admin, showModal: fail }),
+      cardAction(env, record, 'withdraw', { ...admin, showModal: fail })]) {
+      await handle(env, event); assert.equal(event.calls.length, 1);
+      assert.equal((await readRecord(env, record.nonce)).status, 'listed');
+    }
+  }
+  assert.equal(sends(env).length, 2);
+});
+
+test('the private code archive paginates exact original code case without mutating listings', async t => {
+  const env = await prepared(t);
+  const records = [];
+  for (let index = 0; index < 6; index++) {
+    const record = await publish(env, { code: 'Retired_Code_' + index, reward: 'Archived reward ' + index });
+    await withdraw(env, record, { reason: 'Official listing retired ' + index });
+    records.push(await readRecord(env, record.nonce));
+    env.time += 1000;
+  }
+  const originalIndex = await readIndex(env);
+  const mutations = env.guild.mutations.length;
+  const opened = interaction(env, IDS.active);
+  await handle(env, opened);
+  assert.match(responseText(opened), /No active codes are published/);
+  const archive = navigate(env, opened, 'filter', { values: ['archive'] });
+  await handle(env, archive);
+  assert.match(responseText(archive), /Page 1 of 2 · 6 results/);
+  assert.match(responseText(archive), /`Retired_Code_5`/);
+  assert.match(responseText(archive), /Withdrawn/);
+  assert.match(responseText(archive), /Official listing retired 5/);
+  assert.equal(responseText(archive).includes('RETIRED_CODE_5'), false);
+  validateV2(archive.calls.at(-1).payload);
+  const next = navigate(env, archive, 'next');
+  await handle(env, next);
+  assert.match(responseText(next), /Page 2 of 2 · 6 results/);
+  assert.match(responseText(next), /`Retired_Code_0`/);
+  assert.equal(next.replyMessage.id, opened.replyMessage.id);
+  env.guild.channel.messages.cache.delete(records[0].messageId);
+  const refresh = navigate(env, next, 'refresh');
+  await handle(env, refresh);
+  assert.match(responseText(refresh), /Original listing unavailable/);
+  assert.equal(responseText(refresh).includes('Retired_Code_0'), false);
+  assert.equal(responseText(refresh).includes('Archived reward 0'), false);
+  assert.equal(env.guild.mutations.length, mutations);
+  assert.deepEqual(await readIndex(env), originalIndex);
+  for (const record of records) assert.deepEqual(await readRecord(env, record.nonce), record);
+});
+
+test('a passed announced expiry is truthful in the archive before periodic expiry has run', async t => {
+  const env = await prepared(t);
+  const record = await publish(env, { code: 'TimeSensitive', days: '1' });
+  env.time = record.expiresAt;
+  const saved = await readRecord(env, record.nonce);
+  const opened = interaction(env, IDS.active);
+  await handle(env, opened);
+  assert.equal(responseText(opened).includes('TimeSensitive'), false);
+  const archive = navigate(env, opened, 'filter', { values: ['archive'] });
+  await handle(env, archive);
+  assert.match(responseText(archive), /`TimeSensitive`/);
+  assert.match(responseText(archive), /Announced expiry reached/);
+  assert.match(responseText(archive), /does not verify redemption or award rewards/);
+  assert.deepEqual(await readRecord(env, record.nonce), saved);
+  assert.equal(saved.status, 'listed');
+});
+
+test('five worst-case code archive rows remain valid bounded flat V2 content', () => {
+  const record = { nonce: 'b'.repeat(24), guildId: GUILD_ID, channelId: CHANNEL_ID,
+    messageId: '400000000000000001', code: 'MixedCase'.repeat(4), reward: '@everyone **[]**'.repeat(20),
+    status: 'withdrawn', withdrawReason: '@everyone **[]**'.repeat(20), expiresAt: Date.now(), historyAvailability: 'visible' };
+  validateV2(buildGameCodeHistory({ records: Array(5).fill(record), filter: 'archive' }));
 });
 

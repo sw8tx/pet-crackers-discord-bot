@@ -57,6 +57,7 @@ function buildGuardCase(record, { emojiIds = {} } = {}) {
     existing_timeout: 'Another timeout is active. This case will not replace or clear it.',
     uncertain: 'The result is uncertain. The bot is checking the fixed expiry and will not repeat or extend the timeout.',
     rejected: 'Discord rejected the action. Review the current permissions and try again if appropriate.',
+    reviewer_changed: 'The reviewer no longer had administrator access before this action started. Nothing was changed; an administrator can review the case again.',
   }[record.notice]));
   components.push(separator(), new ActionRowBuilder().addComponents(
     button(GUARD_IDS.dismiss + record.nonce, 'Dismiss', ButtonStyle.Secondary, emoji(emojiIds, 'pc_check', '✅'), pending || record.stage !== 'review'),

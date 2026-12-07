@@ -236,7 +236,7 @@ async function environment(t) {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pet-crackers-bugs-'));
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
   const guild = makeGuild();
-  const env = { dataDir, guild, client: makeClient([guild]), time: Date.now(), downloads: [], fileBytes: new Map() };
+  const env = { dataDir, guild, client: makeClient([guild]), time: Date.now(), downloads: [], fileBytes: new Map(), nextInteraction: 700000000000000000n };
   await fs.writeFile(path.join(dataDir, 'server-layout.json'), JSON.stringify({ schema: 1, guildId: GUILD_ID, categoryIds: {}, channelIds: { 'bug-reports': SOURCE_ID }, completedVersion: null }));
   env.fetchImpl = async (url, init = {}) => {
     guild.ioGuard?.();
@@ -273,7 +273,7 @@ function interaction(env, customId, changes = {}) {
   let acknowledge;
   const acknowledged = new Promise(resolve => { acknowledge = resolve; });
   return {
-    client: env.client, guildId: GUILD_ID, guild: env.guild, channelId: SOURCE_ID, channel: env.guild.source,
+    id: (++env.nextInteraction).toString(), client: env.client, guildId: GUILD_ID, guild: env.guild, channelId: SOURCE_ID, channel: env.guild.source,
     user: { id: USER_ID }, memberPermissions: new PermissionsBitField(),
     message: env.guild.source.messages.cache.first(), customId, deferred: false, replied: false, calls, acknowledged,
     isButton: () => true, isModalSubmit: () => false, isFromMessage: () => true,
@@ -370,6 +370,106 @@ function controlIds(payload) {
   for (const component of payload.components || []) walk(component);
   return ids;
 }
+
+test('private report close and reopen preserve evidence after the public source channel has been deleted', async t => {
+  const env = await prepared(t); const evidence = attachment(env);
+  const report = await openTicket(env, { files: [evidence] });
+  const channel = env.guild.channels.cache.get(report.channelId);
+  const summary = channel.messages.cache.get(report.messageId);
+  const downloads = env.downloads.length; const createsBefore = ticketCreates(env).length; const sendsBefore = ticketSends(env).length;
+  env.guild.channels.cache.delete(SOURCE_ID);
+  await handle(env, ticketInteraction(env, report, 'close'));
+  assert.equal((await readReport(env, report.nonce)).status, 'closed');
+  assert.equal(channel.permissionsFor({ id: USER_ID }).has(P.SendMessages), false);
+  await handle(env, ticketInteraction(env, report, 'reopen'));
+  assert.equal((await readReport(env, report.nonce)).status, 'open');
+  assert.equal(channel.permissionsFor({ id: USER_ID }).has(P.SendMessages), true);
+  assert.equal(summary.attachments.size, 1); assert.equal(env.downloads.length, downloads);
+  assert.equal((await run(env)).code, 'SAVED_CHANNEL_UNAVAILABLE');
+  assert.equal(ticketCreates(env).length, createsBefore); assert.equal(ticketSends(env).length, sendsBefore);
+  // Exact private access remains mandatory even when the public source is gone.
+  channel.permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel);
+  const mutationsBefore = env.guild.mutations.length;
+  const claim = ticketInteraction(env, report, 'claim', administrator(OTHER_USER_ID));
+  await handle(env, claim);
+  assert.equal((await readReport(env, report.nonce)).workflow.assigneeId, null);
+  assert.ok(JSON.stringify(claim.calls).includes('could not be completed'));
+  assert.equal(env.guild.mutations.length, mutationsBefore);
+});
+
+test('private report transition recovery runs despite a deleted public panel or source channel', async t => {
+  for (const removed of ['panel', 'channel']) {
+    const env = await prepared(t); const report = await openTicket(env);
+    env.guild.loseChannelEditResponseOnce = true;
+    await handle(env, ticketInteraction(env, report, 'close'));
+    assert.equal((await readReport(env, report.nonce)).status, 'closing');
+    const state = await readState(env);
+    if (removed === 'panel') env.guild.source.messages.cache.delete(state.panel.messageId);
+    else env.guild.channels.cache.delete(SOURCE_ID);
+    const permissionEdits = env.guild.mutations.filter(item => item.method === 'channel.edit').length;
+    const sendsBefore = env.guild.mutations.filter(item => item.method === 'send').length;
+    const result = await run(env);
+    assert.equal(result.code, removed === 'panel' ? 'MESSAGE_UNAVAILABLE' : 'SAVED_CHANNEL_UNAVAILABLE');
+    assert.equal((await readReport(env, report.nonce)).status, 'closed');
+    assert.equal((await readState(env)).active[USER_ID], undefined);
+    assert.equal(env.guild.mutations.filter(item => item.method === 'channel.edit').length, permissionEdits);
+    assert.equal(env.guild.mutations.filter(item => item.method === 'send').length, sendsBefore);
+  }
+});
+
+test('uncertain report and follow-up modal responses never send a second initial ACK', async t => {
+  for (const repliedFlag of [false, true]) {
+    const env = await prepared(t); const before = env.guild.mutations.length;
+    const loseModal = { async showModal(modal) {
+      this.calls.push({ method: 'modal', payload: modal.toJSON() }); this.replied = repliedFlag; throw new Error('Lost modal response');
+    } };
+    const opening = interaction(env, 'pc:bugs:report', loseModal); await handle(env, opening);
+    assert.deepEqual(opening.calls.map(call => call.method), ['modal']); assert.equal(env.guild.mutations.length, before);
+    const id = (await readState(env)).forms[USER_ID].nonce;
+    await handle(env, submit(env, id)); const report = await readReport(env, id); const beforeQuestion = env.guild.mutations.length;
+    const question = ticketInteraction(env, report, 'info', { ...administrator(OTHER_USER_ID), ...loseModal });
+    await handle(env, question); assert.deepEqual(question.calls.map(call => call.method), ['modal']);
+    assert.equal((await readReport(env, id)).workflow.lastNote, null); assert.equal(env.guild.mutations.length, beforeQuestion);
+  }
+});
+
+test('unconfirmed report submission and close ACKs never save a transition or mutate Discord', async t => {
+  for (const deferredFlag of [false, true]) {
+    const env = await prepared(t); const id = await openForm(env); let attempts = 0;
+    const loseAck = { async deferReply() { attempts++; this.deferred = deferredFlag; throw new Error('Lost defer response'); } };
+    const before = env.guild.mutations.length;
+    const submission = submit(env, id, loseAck); await handle(env, submission);
+    assert.equal(attempts, 1); assert.equal(submission.calls.length, 0); assert.equal(env.guild.mutations.length, before);
+    assert.equal((await readState(env)).active[USER_ID], undefined); await assert.rejects(readReport(env, id), { code: 'ENOENT' });
+    await handle(env, submit(env, id)); const report = await readReport(env, id); const beforeClose = env.guild.mutations.length;
+    const close = ticketInteraction(env, report, 'close', loseAck); await handle(env, close);
+    assert.equal(attempts, 2); assert.equal(close.calls.length, 0);
+    assert.equal((await readReport(env, id)).status, 'open'); assert.equal(env.guild.mutations.length, beforeClose);
+  }
+});
+
+test('report validation before an initial modal attempt remains privately answerable', async t => {
+  const env = await prepared(t); const report = await openTicket(env); const before = env.guild.mutations.length;
+  const question = ticketInteraction(env, report, 'info'); await handle(env, question);
+  assert.deepEqual(question.calls.map(call => call.method), ['reply']);
+  assert.ok(JSON.stringify(question.calls).includes('administrator actions')); assert.equal(env.guild.mutations.length, before);
+});
+
+test('an inconsistent active-user binding never reveals another member’s private report link', async t => {
+  const env = await prepared(t); const report = await openTicket(env); const before = env.guild.mutations.length;
+  const state = await readState(env); delete state.active[USER_ID]; state.active[OTHER_USER_ID] = report.nonce;
+  await fs.writeFile(path.join(env.dataDir, 'bug-reports.json'), JSON.stringify(state));
+  for (const action of ['mine', 'report']) {
+    const click = interaction(env, 'pc:bugs:' + action, { user: { id: OTHER_USER_ID } });
+    await handle(env, click);
+    assert.equal(JSON.stringify(click.calls).includes('<#' + report.channelId + '>'), false);
+    assert.ok(JSON.stringify(click.calls).includes('could not be completed'));
+    assert.equal(click.calls.some(call => call.method === 'modal'), false);
+  }
+  assert.equal(env.guild.mutations.length, before);
+  assert.equal((await readReport(env, report.nonce)).openerId, USER_ID);
+  assert.deepEqual((await readState(env)).active, state.active, 'An inconsistent mapping must not be reset or reassigned.');
+});
 
 test('provisions only the saved guild/channel and reconciles a lost panel response without another public post', async t => {
   const env = await environment(t);
@@ -708,6 +808,78 @@ test('only an administrator can claim a report, concurrent claims pick one assig
   assert.equal(summary.attachments.size, 1, 'Workflow edits must retain the original evidence.');
   assert.equal(ticketCreates(env).length, 1);
   assert.equal(ticketSends(env).length, 1, 'Workflow changes update the owned summary in place.');
+});
+
+test('older claim and release interactions cannot undo a later assignment after process restart', async t => {
+  const env = await prepared(t); const report = await openTicket(env);
+  await handle(env, ticketInteraction(env, report, 'claim', administrator(OTHER_USER_ID)));
+  const release = ticketInteraction(env, report, 'release', administrator(OTHER_USER_ID)); await handle(env, release);
+  const reclaim = ticketInteraction(env, report, 'claim', administrator(OTHER_USER_ID)); await handle(env, reclaim);
+  const saved = await readReport(env, report.nonce); const before = env.guild.mutations.length;
+  assert.equal(saved.workflow.lastActionId, reclaim.id);
+  const modulePath = require.resolve('../bot/bug-reports.cjs'); delete require.cache[modulePath];
+  const restarted = require(modulePath).handleBugReportInteraction;
+  await restarted(ticketInteraction(env, report, 'release', { ...administrator(OTHER_USER_ID), id: release.id }), options(env));
+  const final = await readReport(env, report.nonce);
+  assert.equal(final.workflow.assigneeId, OTHER_USER_ID); assert.deepEqual(final.workflow.history, saved.workflow.history);
+  assert.equal(final.workflow.lastActionId, reclaim.id); assert.equal(env.guild.mutations.length, before);
+
+  // A newer explicit Release is also an ordering fence when already unassigned.
+  await handle(env, ticketInteraction(env, report, 'release', administrator(OTHER_USER_ID)));
+  const delayedClaim = ticketInteraction(env, report, 'claim', administrator(OTHER_USER_ID));
+  const alreadyReleased = ticketInteraction(env, report, 'release', administrator(OTHER_USER_ID));
+  await handle(env, alreadyReleased); await handle(env, delayedClaim);
+  assert.equal((await readReport(env, report.nonce)).workflow.assigneeId, null);
+  assert.equal((await readReport(env, report.nonce)).workflow.lastActionId, alreadyReleased.id);
+});
+
+test('older close and reopen events cannot reverse a later report lifecycle decision', async t => {
+  const env = await prepared(t); const report = await openTicket(env);
+  const close = ticketInteraction(env, report, 'close'); await handle(env, close);
+  const reopen = ticketInteraction(env, report, 'reopen'); await handle(env, reopen);
+  await handle(env, ticketInteraction(env, report, 'close', { id: close.id }));
+  assert.equal((await readReport(env, report.nonce)).status, 'open');
+  const lastClose = ticketInteraction(env, report, 'close'); await handle(env, lastClose);
+  const before = env.guild.mutations.length; const saved = await readReport(env, report.nonce);
+  await handle(env, ticketInteraction(env, report, 'reopen', { id: reopen.id }));
+  const final = await readReport(env, report.nonce);
+  assert.equal(final.status, 'closed'); assert.equal(final.workflow.lastActionId, lastClose.id);
+  assert.deepEqual(final.workflow.history, saved.workflow.history); assert.equal(env.guild.mutations.length, before);
+  assert.equal((await readState(env)).active[USER_ID], undefined);
+});
+
+test('report actions preserve admission order while later initial ACKs can finish first', async t => {
+  const env = await prepared(t); const report = await openTicket(env);
+  let releaseAck; const pendingAck = new Promise(resolve => { releaseAck = resolve; }); let started = false;
+  const claim = ticketInteraction(env, report, 'claim', { ...administrator(OTHER_USER_ID), async deferReply(payload) {
+    started = true; await pendingAck; this.deferred = true; this.calls.push({ method: 'defer', payload });
+  } });
+  const claiming = handle(env, claim); assert.equal(started, true);
+  const release = ticketInteraction(env, report, 'release', administrator(OTHER_USER_ID));
+  const releasing = handle(env, release); let timeout;
+  try {
+    assert.equal(await Promise.race([release.acknowledged, new Promise(resolve => { timeout = setTimeout(() => resolve(false), 1000); })]), true);
+    assert.equal((await readReport(env, report.nonce)).workflow.assigneeId, null, 'No action may mutate before its own initial ACK succeeds.');
+  } finally { clearTimeout(timeout); releaseAck(); await Promise.all([claiming, releasing]); }
+  const saved = await readReport(env, report.nonce);
+  assert.equal(saved.workflow.assigneeId, null); assert.equal(saved.workflow.lastActionId, release.id);
+  assert.deepEqual(saved.workflow.history.filter(event => ['claimed', 'released'].includes(event.kind)).map(event => event.kind), ['claimed', 'released']);
+});
+
+test('a persisted reopen reservation restores its interaction ordering before an older close can act', async t => {
+  const env = await prepared(t); const report = await openTicket(env);
+  const close = ticketInteraction(env, report, 'close'); await handle(env, close);
+  const reopen = ticketInteraction(env, report, 'reopen');
+  const state = await readState(env); state.active[USER_ID] = report.nonce;
+  state.pendingReopens = { [USER_ID]: { reportNonce: report.nonce, actorId: USER_ID, eventId: 'd'.repeat(24), interactionId: reopen.id } };
+  await fs.writeFile(path.join(env.dataDir, 'bug-reports.json'), JSON.stringify(state));
+  await handle(env, ticketInteraction(env, report, 'close', { id: close.id }));
+  const saved = await readReport(env, report.nonce);
+  assert.equal(saved.status, 'open'); assert.equal(saved.workflow.lastActionId, reopen.id);
+  assert.equal(saved.workflow.history.filter(event => event.kind === 'closed').length, 1);
+  assert.equal(saved.workflow.history.filter(event => event.kind === 'reopened').length, 1);
+  assert.equal((await readState(env)).pendingReopens[USER_ID], undefined);
+  assert.equal((await readState(env)).active[USER_ID], report.nonce);
 });
 
 test('request-info and member updates use bound one-time modals, show their workflow state, and survive restart', async t => {

@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
-const { PermissionFlagsBits: P, PermissionsBitField, ChannelType, Collection, MessageFlags } = require('../bot/node_modules/discord.js');
+const { PermissionFlagsBits: P, PermissionsBitField, ChannelType, Collection, MessageFlags, Client, Message } = require('../bot/node_modules/discord.js');
 const core = require('../bot/community-core.cjs');
 
 const GUILD = '100000000000000001';
@@ -151,6 +151,39 @@ test('ownership walks section accessories and rejects duplicate custom IDs and w
   delete message.webhookId;
   message.components[1].components.push({ type: 2, custom_id: IDS[1] });
   assert.equal(core.isOwnedMessage(message, BOT, IDS), false);
+});
+
+test('real SDK application-webhook replies are accepted only by the private interaction validator', () => {
+  const client = new Client({ intents: [] });
+  const reply = new Message(client, {
+    id: '400000000000000001', guild_id: GUILD, channel_id: CHANNEL, type: 0,
+    author: { id: BOT, bot: true, username: 'Pet Crackers', discriminator: '0', avatar: null },
+    webhook_id: BOT, application_id: BOT,
+    flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral,
+    components: payload('Private browser').components,
+    interaction_metadata: { id: '500000000000000001', type: 3,
+      user: { id: '600000000000000001', username: 'Member', discriminator: '0', avatar: null },
+      authorizing_integration_owners: { 0: GUILD }, interacted_message_id: '700000000000000001' },
+  });
+  assert.equal(reply.webhookId, BOT); assert.equal(reply.applicationId, BOT);
+  assert.equal(core.isOwnedMessage(reply, BOT, IDS), false, 'Public ownership remains strict.');
+  assert.equal(core.isOwnedInteractionReply(reply, BOT, IDS), true);
+  assert.equal(reply.interactionMetadata.interactedMessageId, '700000000000000001');
+});
+
+test('private interaction ownership rejects foreign webhooks, conflicting aliases and non-private messages', () => {
+  const original = { id: '400000000000000001', author: { id: BOT }, webhookId: BOT, applicationId: BOT,
+    flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral, components: payload('Private').components };
+  for (const changes of [{ webhookId: '500000000000000001' }, { applicationId: '500000000000000001' },
+    { webhook_id: '500000000000000001' }, { application_id: '500000000000000001' },
+    { author: { id: '500000000000000001' } }, { flags: MessageFlags.IsComponentsV2 }, { flags: NaN },
+    { id: 'not-a-message' }]) {
+    assert.equal(core.isOwnedInteractionReply({ ...original, ...changes }, BOT, IDS), false);
+  }
+  assert.equal(core.isOwnedInteractionReply({ ...original, webhookId: null, applicationId: null }, BOT, IDS), true);
+  assert.equal(core.isOwnedInteractionReply(original, BOT, ['pc:unissued']), false);
+  const duplicate = structuredClone(original); duplicate.components[1].components.push(duplicate.components[1].components[0]);
+  assert.equal(core.isOwnedInteractionReply(duplicate, BOT, IDS), false);
 });
 
 test('bounded state reads preserve corrupt files and unknown errors never expose their messages', async t => {

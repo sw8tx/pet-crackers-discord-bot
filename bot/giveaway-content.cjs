@@ -127,9 +127,29 @@ function buildGiveawayStatus(content, record) {
   const url = record && giveawayUrl(record);
   return message([text(content + (url && !record.unavailable ? '\n\n[View giveaway](' + url + ')' : ''))], true);
 }
+function buildGiveawayHistory({ records = [], filter = 'active', emojiIds = {} } = {}) {
+  if (!['active', 'results'].includes(filter) || records.length > 5) throw new TypeError('Invalid giveaway history page.');
+  const rows = records.map(record => {
+    if (record.historyAvailability === 'pending') return '**Publishing is being checked.**\nThis saved giveaway will appear when its original card is confirmed.';
+    if (record.historyAvailability !== 'visible') return '**Original giveaway unavailable.**\nIts removed content is not shown again here.';
+    if (!['open', 'ended', 'cancelled'].includes(record.status)) throw new TypeError('Invalid saved giveaway.');
+    const url = giveawayUrl(record);
+    let detail = record.status === 'open' ? record.historyDrawingPending
+      ? '⏳ Drawing pending · Entries are closed. Waiting for the saved result.'
+      : `🎁 Open · ${record.winnerCount} winner${record.winnerCount === 1 ? '' : 's'} · Ends <t:${Math.floor(record.endsAt / 1000)}:R>`
+      : record.status === 'cancelled' ? '🔒 Cancelled · ' + safeText(record.cancelReason, 160)
+      : record.winners.length ? '🏆 Ended · ' + record.winners.slice(0, 3).map(winner => '<@' + winner + '>').join(' · ')
+        + (record.winners.length > 3 ? ` · +${record.winners.length - 3} more on the card` : '') : '🏆 Ended · No saved entries.';
+    return '**' + safeText(record.prize, 160) + '**\n' + detail + (url ? '\n[Open original giveaway](' + url + ')' : '');
+  });
+  return message([text(`## ${icon(emojiIds, 'pc_gift', '🎁')} ${filter === 'active' ? 'Active Giveaways' : 'Giveaway Results'}`),
+    text(rows.length ? rows.join('\n\n') : filter === 'active' ? 'No giveaways are open or awaiting a draw right now. Choose Saved Results to browse completed giveaways.' : 'No completed giveaways have been saved yet.'),
+    text('-# Only you can see this browser. Results are the saved original draw; browsing never redraws winners or sends messages. Staff arrange prize delivery.')], true);
+}
 
 module.exports = {
   GIVEAWAY_VERSION, GIVEAWAY_IDS, GIVEAWAY_LIMITS,
   buildGiveawayPanel, buildGiveawayModal, giveawayCardIds, buildGiveawayCard,
   buildGiveawayHelp, buildActiveGiveaways, buildGiveawayStatus,
+  buildGiveawayHistory,
 };

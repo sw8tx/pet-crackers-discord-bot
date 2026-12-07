@@ -415,6 +415,48 @@ test('modal opens without network work, submission ACK precedes I/O, and replay 
   assert.equal((await readState(env)).forms[USER_ID], undefined);
 });
 
+test('uncertain application and decline modal responses never issue a second initial ACK', async t => {
+  for (const repliedFlag of [false, true]) {
+    const env = await prepared(t); const before = env.guild.mutations.length;
+    const loseModal = { async showModal(modal) {
+      this.calls.push({ method: 'modal', payload: modal.toJSON() }); this.replied = repliedFlag; throw new Error('Lost modal response');
+    } };
+    const click = interaction(env, 'pc:apply:tester', loseModal);
+    await handle(env, click); assert.deepEqual(click.calls.map(call => call.method), ['modal']);
+    assert.equal(env.guild.mutations.length, before);
+    const id = (await readState(env)).forms[USER_ID].nonce;
+    await handle(env, submit(env, id)); const record = await readRecord(env, id);
+    const beforeDecline = env.guild.mutations.length;
+    const decline = privateInteraction(env, record, 'decline', { ...administrator, ...loseModal });
+    await handle(env, decline); assert.deepEqual(decline.calls.map(call => call.method), ['modal']);
+    assert.equal((await readRecord(env, id)).status, 'pending'); assert.equal(env.guild.mutations.length, beforeDecline);
+  }
+});
+
+test('unconfirmed application submission and approval ACKs never save a decision or mutate Discord', async t => {
+  for (const deferredFlag of [false, true]) {
+    const env = await prepared(t); const id = await openForm(env); let attempts = 0;
+    const loseAck = { async deferReply() { attempts++; this.deferred = deferredFlag; throw new Error('Lost defer response'); } };
+    const before = env.guild.mutations.length;
+    const submission = submit(env, id, 'tester', loseAck); await handle(env, submission);
+    assert.equal(attempts, 1); assert.equal(submission.calls.length, 0); assert.equal(env.guild.mutations.length, before);
+    assert.equal((await readState(env)).active[USER_ID + ':tester'], undefined);
+    await assert.rejects(readRecord(env, id), { code: 'ENOENT' });
+    await handle(env, submit(env, id)); const record = await readRecord(env, id);
+    const beforeApproval = env.guild.mutations.length;
+    const approval = privateInteraction(env, record, 'approve', { ...administrator, ...loseAck });
+    await handle(env, approval); assert.equal(attempts, 2); assert.equal(approval.calls.length, 0);
+    assert.equal((await readRecord(env, id)).status, 'pending'); assert.equal(env.guild.mutations.length, beforeApproval);
+  }
+});
+
+test('application rejection before opening a modal remains privately answerable', async t => {
+  const env = await prepared(t); const record = await application(env); const before = env.guild.mutations.length;
+  const decline = privateInteraction(env, record, 'decline'); await handle(env, decline);
+  assert.deepEqual(decline.calls.map(call => call.method), ['reply']); assert.match(allText(decline), /Only server administrators/);
+  assert.equal(env.guild.mutations.length, before);
+});
+
 test('forms reject another user, source, expired nonce and oversize text without posting private data', async t => {
   const env = await prepared(t);
   const id = await openForm(env);
@@ -741,6 +783,58 @@ test('completed decision with a failed index cleanup recovers without another ro
   assert.equal((await run(env)).status, 'complete');
   assert.equal((await readState(env)).active[USER_ID + ':tester'], undefined);
   assert.equal(roleGrants(env).length, 1);
+});
+
+test('verified private applications can be reviewed after the public source channel is deleted without replacing it', async t => {
+  for (const decision of ['approve', 'decline']) {
+    const env = await prepared(t); const record = await application(env);
+    const channel = env.guild.channels.cache.get(record.channelId);
+    const evidence = channel.addMessage({ content: 'Private follow-up evidence' }, USER_ID);
+    const createsBefore = creates(env).length;
+    const sendsBefore = env.guild.mutations.filter(item => item.method === 'send').length;
+    env.guild.channels.cache.delete(SOURCE_ID);
+    if (decision === 'approve') await handle(env, privateInteraction(env, record, 'approve', administrator));
+    else {
+      const click = privateInteraction(env, record, 'decline', administrator); await handle(env, click);
+      const modal = click.calls.find(call => call.method === 'modal').payload;
+      const fields = new ModalSubmitFields([{ type: ComponentType.Label, component: { type: ComponentType.TextInput,
+        customId: 'reason', value: 'Please include a clearer content sample in a future application.' } }]);
+      await handle(env, privateInteraction(env, record, 'unused', { ...administrator, customId: modal.custom_id,
+        isButton: () => false, isModalSubmit: () => true, fields }));
+    }
+    assert.equal((await readRecord(env, record.nonce)).status, decision === 'approve' ? 'approved' : 'declined');
+    assert.equal(channel.permissionsFor({ id: USER_ID }).has(P.SendMessages), false);
+    assert.equal(channel.messages.cache.get(evidence.id), evidence);
+    assert.equal(Object.keys((await readState(env)).active).length, 0);
+    assert.equal(roleGrants(env).length, decision === 'approve' ? 1 : 0);
+    assert.equal((await run(env)).code, 'SAVED_CHANNEL_UNAVAILABLE');
+    assert.equal(creates(env).length, createsBefore);
+    assert.equal(env.guild.mutations.filter(item => item.method === 'send').length, sendsBefore);
+  }
+});
+
+test('lost archive responses recover after public-channel deletion without granting an application role again', async t => {
+  const env = await prepared(t); const record = await application(env);
+  env.guild.loseChannelEditResponseOnce = true;
+  await handle(env, privateInteraction(env, record, 'approve', administrator));
+  assert.equal((await readRecord(env, record.nonce)).status, 'approving');
+  assert.equal(roleGrants(env).length, 1);
+  env.guild.channels.cache.delete(SOURCE_ID);
+  const permissionEdits = env.guild.mutations.filter(item => item.method === 'channel.edit').length;
+  assert.equal((await run(env)).code, 'SAVED_CHANNEL_UNAVAILABLE');
+  assert.equal((await readRecord(env, record.nonce)).status, 'approved');
+  assert.equal(roleGrants(env).length, 1);
+  assert.equal(env.guild.mutations.filter(item => item.method === 'channel.edit').length, permissionEdits);
+});
+
+test('public-source loss never relaxes application privacy or permits a role grant from an exposed ticket', async t => {
+  const env = await prepared(t); const record = await application(env);
+  env.guild.channels.cache.delete(SOURCE_ID);
+  env.guild.channels.cache.get(record.channelId).permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel);
+  const approval = privateInteraction(env, record, 'approve', administrator); await handle(env, approval);
+  assert.match(allText(approval), /PRIVATE_CHANNEL_CONFLICT/);
+  assert.equal((await readRecord(env, record.nonce)).status, 'pending');
+  assert.equal(roleGrants(env).length, 0); assert.equal(roleCreates(env).length, 0);
 });
 
 test('a slow role grant cannot block another member from opening a modal', async t => {

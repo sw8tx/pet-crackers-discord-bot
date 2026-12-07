@@ -2,10 +2,11 @@
 
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { ApplicationCommandManager, ApplicationCommandType, MessageFlags, PermissionFlagsBits: P } = require('discord.js');
-const { dataDirectory, readJson, writeJson, lock, problem, safeCode, snowflake, nonce, object, now, loadLayout, isOwnedMessage } = require('./community-core.cjs');
+const { ApplicationCommandManager, ApplicationCommandType, ChannelType, MessageFlags, PermissionFlagsBits: P } = require('discord.js');
+const { dataDirectory, readJson, writeJson, lock, problem, safeCode, snowflake, nonce, object, now, loadLayout, isOwnedInteractionReply, componentIds } = require('./community-core.cjs');
 const { readEmojiIds } = require('./community-theme.cjs');
-const { HEALTH_VERSION: VERSION, HEALTH_PREFIX: PREFIX, buildHealthDashboard, buildHealthNotice } = require('./server-health-content.cjs');
+const { HEALTH_VERSION: VERSION, HEALTH_PREFIX: PREFIX, HEALTH_PERMISSIONS_PREFIX: PERMISSIONS_PREFIX,
+  HEALTH_OVERVIEW_PREFIX: OVERVIEW_PREFIX, buildHealthDashboard, buildHealthNotice } = require('./server-health-content.cjs');
 
 const COMMAND = Object.freeze({ type: ApplicationCommandType.ChatInput, name: 'server-status',
   description: 'View private Pet Crackers bot and server-system health.', defaultMemberPermissions: P.Administrator,
@@ -22,6 +23,40 @@ const STATUS_FILES = Object.freeze([
 ]);
 const MAX_STATUS_BYTES = 128 * 1024;
 const VIEW_TTL = 15 * 60_000;
+const PERMISSION_CACHE_MS = 30_000;
+const PERMISSION_TIMEOUT_MS = 6000;
+const permissionCache = new WeakMap();
+const PERMISSION_ERRORS = new Set(['MISSING_PERMISSIONS', 'DISCORD_PERMISSION_DENIED', 'AUTOMOD_PERMISSION_DENIED']);
+const PUBLIC_PERMISSIONS = [P.ViewChannel, P.SendMessages, P.ReadMessageHistory];
+const TICKET_PERMISSIONS = [...PUBLIC_PERMISSIONS, P.AttachFiles, P.ManageChannels, P.ManageRoles,
+  P.CreatePublicThreads, P.CreatePrivateThreads, P.SendMessagesInThreads];
+const PERMISSION_LABELS = Object.freeze([
+  [P.ManageRoles, 'Manage Roles'], [P.ManageChannels, 'Manage Channels'], [P.ManageGuild, 'Manage Server'],
+  [P.CreateGuildExpressions, 'Create Expressions'], [P.ViewChannel, 'View Channel'], [P.SendMessages, 'Send Messages'],
+  [P.ReadMessageHistory, 'Read Message History'], [P.AttachFiles, 'Attach Files'], [P.EmbedLinks, 'Embed Links'],
+  [P.ModerateMembers, 'Moderate Members'],
+  [P.MentionEveryone, 'Mention Everyone'], [P.CreatePublicThreads, 'Create Public Threads'],
+  [P.CreatePrivateThreads, 'Create Private Threads'], [P.SendMessagesInThreads, 'Send Messages in Threads'],
+]);
+// These are the capabilities checked by the corresponding feature modules.
+// Only known permission failures activate a profile; healthy features are not
+// scanned, and private ticket/category indexes are never opened here.
+const PERMISSION_PROFILES = Object.freeze({
+  'server-layout-status.json': { guild: [P.ManageChannels, ...PUBLIC_PERMISSIONS] },
+  'emoji-import-status.json': { guild: [P.CreateGuildExpressions] },
+  'level-roles-status.json': { guild: [P.ManageRoles] },
+  'community-panel-status.json': { channel: ['rules', 'Rules'] },
+  'bug-reports-status.json': { guild: TICKET_PERMISSIONS, channel: ['bug-reports', 'Bug Reports'] },
+  'applications-status.json': { guild: TICKET_PERMISSIONS, channel: ['support', 'Support'] },
+  'support-desk-status.json': { guild: TICKET_PERMISSIONS, channel: ['support', 'Support'] },
+  'member-hub-status.json': { guild: [P.ManageRoles], channel: ['welcome', 'Welcome'] },
+  'leveling-status.json': { guild: [P.ManageRoles] },
+  'suggestions-status.json': { channel: ['suggestions', 'Suggestions'] },
+  'giveaways-status.json': { channel: ['giveaways', 'Giveaways'] },
+  'game-stats-status.json': { channel: ['updates', 'Updates'] },
+  'server-guard-status.json': { guild: [...TICKET_PERMISSIONS, P.EmbedLinks, P.MentionEveryone] },
+  'game-codes-status.json': { channel: ['codes', 'Game Codes'] },
+});
 const EXTRA_CODES = ['COMMAND_NAME_CONFLICT', 'SAVED_COMMAND_UNAVAILABLE', 'COMMAND_STATE_UNCERTAIN', 'BOT_BINDING_CONFLICT',
   'ACTION_FORBIDDEN', 'VIEW_INVALID', 'VIEW_EXPIRED'];
 const RUNNER_STATES = new Set(['online', 'offline', 'starting', 'preparing', 'recovering', 'restarting', 'stopping', 'stopped', 'error']);
@@ -71,6 +106,14 @@ function statePath(dir) { return path.join(dir, 'server-health.json'); }
 function viewPath(dir, userId) {
   if (!snowflake(userId)) throw problem('VIEW_INVALID');
   return path.join(dir, 'server-health', 'views', userId + '.json');
+}
+function viewMessageIds(id, page) {
+  return [PREFIX + id, (page === 'permissions' ? OVERVIEW_PREFIX : PERMISSIONS_PREFIX) + id];
+}
+function isHealthMessage(message, botId, id) {
+  // Old refresh-only views remain usable through their existing short expiry.
+  return [[PREFIX + id], viewMessageIds(id, 'overview'), viewMessageIds(id, 'permissions')]
+    .some(ids => isOwnedInteractionReply(message, botId, ids));
 }
 function isoDate(value) {
   if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(value)) return null;
@@ -160,11 +203,11 @@ async function provisionServerHealth(client, options = {}) {
 async function statusProjection(dir, filename, label, guildId) {
   let raw;
   try { raw = await readJson(path.join(dir, filename), MAX_STATUS_BYTES); }
-  catch { return { label, phase: 'unavailable', checkedAt: null, help: 'The last status report could not be read.' }; }
-  if (!raw) return { label, phase: 'waiting', checkedAt: null, help: 'Waiting for the first feature check.' };
+  catch { return { row: { label, phase: 'unavailable', checkedAt: null, help: 'The last status report could not be read.' }, probe: null }; }
+  if (!raw) return { row: { label, phase: 'waiting', checkedAt: null, help: 'Waiting for the first feature check.' }, probe: null };
   if ((raw.guildId !== undefined && raw.guildId !== null && raw.guildId !== guildId) ||
       !['complete', 'pending'].includes(raw.status) || !isoDate(raw.updatedAt)) {
-    return { label, phase: 'unavailable', checkedAt: null, help: 'The status report is invalid or belongs to another server.' };
+    return { row: { label, phase: 'unavailable', checkedAt: null, help: 'The status report is invalid or belongs to another server.' }, probe: null };
   }
   const checkedAt = isoDate(raw.updatedAt);
   const phase = raw.status === 'complete' && !raw.code ? 'ready' : 'attention';
@@ -191,10 +234,115 @@ async function statusProjection(dir, filename, label, guildId) {
     // mention rule also needs attention. Neither status substitutes for the other.
     if (note) row.help = [row.help, note].filter(Boolean).join(' ');
   }
-  return row;
+  let profile = PERMISSION_ERRORS.has(raw.code) ? PERMISSION_PROFILES[filename] : null;
+  const guardFailure = filename === 'server-guard-status.json' && !!profile;
+  const incompleteScope = guardFailure && !['setup', 'moderation'].includes(raw.permissionScope);
+  if (guardFailure && raw.permissionScope === 'moderation') profile = { guild: [P.ModerateMembers] };
+  const mentionCheck = filename === 'server-guard-status.json' && (raw.mentionProtection === 'permission_required' ||
+    (raw.mentionProtection === 'pending' && PERMISSION_ERRORS.has(raw.mentionProtectionCode)));
+  const probe = profile || mentionCheck ? { feature: label, guild: [...new Set([...(profile?.guild || []),
+    ...(mentionCheck ? [P.ManageGuild] : [])])], channel: profile?.channel || null, incompleteScope } : null;
+  return { row, probe };
+}
+function missingPermissions(required, actual) {
+  if (typeof actual?.bitfield !== 'bigint' || actual.bitfield < 0n || typeof actual.has !== 'function') throw problem('STATE_INVALID');
+  const needed = new Set(required);
+  return PERMISSION_LABELS.filter(([bit]) => {
+    if (!needed.has(bit)) return false;
+    const granted = actual.has(bit);
+    if (typeof granted !== 'boolean') throw problem('STATE_INVALID');
+    return !granted;
+  }).map(([, label]) => label);
+}
+function permissionPlan(context, probes) {
+  const guild = [...new Set(probes.flatMap(probe => probe.guild))];
+  const channels = new Map();
+  for (const probe of probes) {
+    if (!probe.channel) continue;
+    const [key, label] = probe.channel;
+    const id = context.layout?.channelIds?.[key];
+    const boundId = snowflake(id) ? id : null;
+    const mapKey = boundId || 'unbound:' + key;
+    const saved = channels.get(mapKey);
+    if (saved) { if (!saved.labels.includes(label)) saved.labels.push(label); }
+    else channels.set(mapKey, { id: boundId, labels: [label] });
+  }
+  return { features: probes.map(probe => probe.feature), guild, channels: [...channels.values()],
+    incompleteScope: probes.some(probe => probe.incompleteScope) };
+}
+function unavailablePermissions(plan, timestamp) {
+  return { state: 'unavailable', features: plan.features, incompleteScope: plan.incompleteScope,
+    checkedAt: new Date(timestamp).toISOString(), cached: false,
+    guild: { state: plan.guild.length ? 'unavailable' : 'not_needed', missing: [] },
+    channels: plan.channels.map(channel => ({ label: channel.labels.join(' / '), state: 'unavailable', missing: [] })) };
+}
+async function checkPermissions(client, context, plan, options) {
+  const timestamp = now(options);
+  const fallback = () => unavailablePermissions(plan, timestamp);
+  const timeoutMs = options.permissionTimeoutMs ?? PERMISSION_TIMEOUT_MS;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > PERMISSION_TIMEOUT_MS) throw problem('STATE_INVALID');
+  let expired = false;
+  let timer;
+  const deadline = new Promise(resolve => {
+    timer = setTimeout(() => { expired = true; resolve(fallback()); }, timeoutMs);
+    timer.unref?.();
+  });
+  const work = (async () => {
+    const { guild } = context;
+    // Both definitions and member membership must be fresh. No member-list
+    // request or privileged intent is required for the bot's own member.
+    const roles = await guild.roles.fetch();
+    if (expired) return fallback();
+    if (!roles || typeof roles.values !== 'function' || typeof roles.has !== 'function' ||
+        !roles.has(guild.id) || !Number.isSafeInteger(roles.size) || roles.size < 1 || roles.size > 1000) return fallback();
+    for (const role of roles.values()) {
+      if (!snowflake(role?.id) || role.guild?.id !== guild.id || typeof role.permissions?.bitfield !== 'bigint' || role.permissions.bitfield < 0n) return fallback();
+    }
+    const me = await guild.members.fetchMe({ force: true });
+    if (expired) return fallback();
+    if (!snowflake(client.user?.id) || me?.id !== client.user.id || me.guild?.id !== guild.id) return fallback();
+    const guildResult = { state: plan.guild.length ? 'verified' : 'not_needed',
+      missing: plan.guild.length ? missingPermissions(plan.guild, me.permissions) : [] };
+    const channels = await Promise.all(plan.channels.map(async source => {
+      const row = { label: source.labels.join(' / '), state: 'unavailable', missing: [] };
+      if (!source.id || expired) return row;
+      try {
+        const channel = await guild.channels.fetch(source.id, { force: true });
+        if (expired || !channel || channel.id !== source.id || channel.guildId !== guild.id ||
+            ![ChannelType.GuildText, ChannelType.GuildAnnouncement].includes(channel.type) ||
+            channel.permissionsFor(guild.roles.everyone)?.has(P.ViewChannel) !== true) return row;
+        row.missing = missingPermissions(PUBLIC_PERMISSIONS, channel.permissionsFor(me));
+        row.state = 'verified';
+      } catch { /* A missing/inaccessible source is not proof of missing permissions. */ }
+      return row;
+    }));
+    return { state: plan.incompleteScope || channels.some(channel => channel.state !== 'verified') ? 'partial' : 'complete',
+      features: plan.features, incompleteScope: plan.incompleteScope,
+      checkedAt: new Date(timestamp).toISOString(), cached: false, guild: guildResult, channels };
+  })().catch(fallback);
+  try { return await Promise.race([work, deadline]); }
+  finally { clearTimeout(timer); }
+}
+async function readPermissionChecks(client, dir, context, probes, options) {
+  const plan = permissionPlan(context, probes);
+  if (!probes.length) return { state: 'not_needed', features: [], checkedAt: null, cached: false,
+    guild: { state: 'not_needed', missing: [] }, channels: [] };
+  const signature = JSON.stringify({ guildId: context.guild.id, botId: client.user?.id,
+    features: plan.features, guild: plan.guild.map(String), channels: plan.channels, incompleteScope: plan.incompleteScope });
+  return lock(dir + ':server-health-permissions', async () => {
+    const timestamp = now(options);
+    const cached = permissionCache.get(context.guild);
+    if (cached?.signature === signature && timestamp >= cached.timestamp && timestamp - cached.timestamp < PERMISSION_CACHE_MS) {
+      return { ...JSON.parse(JSON.stringify(cached.result)), cached: true };
+    }
+    const result = await checkPermissions(client, context, plan, options);
+    permissionCache.set(context.guild, { signature, timestamp, result });
+    return JSON.parse(JSON.stringify(result));
+  });
 }
 async function readHealthSnapshot(client, dir, context, options = {}) {
-  const features = await Promise.all(STATUS_FILES.map(([filename, label]) => statusProjection(dir, filename, label, context.guild.id)));
+  const projections = await Promise.all(STATUS_FILES.map(([filename, label]) => statusProjection(dir, filename, label, context.guild.id)));
+  const features = projections.map(projection => projection.row);
   let runner = null;
   try {
     const raw = await readJson(path.join(dir, 'runner-status.json'), MAX_STATUS_BYTES);
@@ -212,10 +360,12 @@ async function readHealthSnapshot(client, dir, context, options = {}) {
   } catch { /* Missing/unreadable optional launcher metadata stays unavailable. */ }
   const rawPing = client.ws?.ping;
   const rawUptime = client.uptime;
+  const permissions = options.includePermissions === true
+    ? await readPermissionChecks(client, dir, context, projections.map(projection => projection.probe).filter(Boolean), options) : null;
   return { connected: client.isReady?.() === true,
     ping: Number.isFinite(rawPing) && rawPing >= 0 && rawPing <= 600000 ? rawPing : null,
     uptime: Number.isSafeInteger(rawUptime) && rawUptime >= 0 ? rawUptime : null,
-    runner, features, checkedAt: new Date(now(options)).toISOString() };
+    runner, features, ...(permissions ? { permissions } : {}), checkedAt: new Date(now(options)).toISOString() };
 }
 function validateView(view, interaction, context, id, options) {
   if (!object(view) || view.schema !== 1 || view.nonce !== id || !nonce(id) ||
@@ -223,12 +373,13 @@ function validateView(view, interaction, context, id, options) {
       view.guildId !== interaction.guildId || view.channelId !== interaction.channelId ||
       !snowflake(view.messageId) || view.messageId !== interaction.message?.id ||
       !Number.isSafeInteger(view.expiresAt) || !snowflake(view.lastInteractionId) ||
-      !isOwnedMessage(interaction.message, context.botId, [PREFIX + id]) ||
+      !isHealthMessage(interaction.message, context.botId, id) ||
       !(Number(interaction.message.flags?.bitfield ?? interaction.message.flags ?? 0) & MessageFlags.Ephemeral)) throw problem('VIEW_INVALID');
+  if (view.page !== undefined && !['overview', 'permissions'].includes(view.page)) throw problem('VIEW_INVALID');
   if (view.expiresAt <= now(options)) throw problem('VIEW_EXPIRED');
   return view;
 }
-async function showDashboard(dir, interaction, options, acknowledgement, id = null) {
+async function showDashboard(dir, interaction, options, acknowledgement, id = null, page = null) {
   return lock(dir + ':server-health-view:' + interaction.user.id, async () => {
     const ack = await acknowledgement;
     if (!ack.ok) throw ack.error;
@@ -240,21 +391,22 @@ async function showDashboard(dir, interaction, options, acknowledgement, id = nu
       view = validateView(await readJson(viewPath(dir, interaction.user.id), 8192), interaction, context, id, options);
       if (BigInt(interaction.id) <= BigInt(view.lastInteractionId)) throw problem('VIEW_INVALID');
       view.lastInteractionId = interaction.id;
+      view.page = page || view.page || 'overview';
       // Same view/message binding; a successful refresh renews the short window.
       view.expiresAt = now(options) + VIEW_TTL;
     } else {
       if (interaction.commandId !== context.state.commandId) throw problem('COMMAND_NAME_CONFLICT');
       view = { schema: 1, nonce: crypto.randomBytes(12).toString('hex'), userId: interaction.user.id,
         guildId: context.guild.id, botId: context.botId, channelId: interaction.channelId, messageId: null,
-        lastInteractionId: interaction.id, expiresAt: now(options) + VIEW_TTL };
+        lastInteractionId: interaction.id, expiresAt: now(options) + VIEW_TTL, page: 'overview' };
     }
     await writeJson(viewPath(dir, interaction.user.id), view);
     const [snapshot, emojiIds] = await Promise.all([
-      readHealthSnapshot(interaction.client, dir, context, options), readEmojiIds(dir, context.guild),
+      readHealthSnapshot(interaction.client, dir, context, { ...options, includePermissions: view.page === 'permissions' }), readEmojiIds(dir, context.guild),
     ]);
-    const payload = buildHealthDashboard({ snapshot, nonce: view.nonce, emojiIds });
+    const payload = buildHealthDashboard({ snapshot, nonce: view.nonce, emojiIds, page: view.page });
     const reply = await interaction.editReply(payload);
-    if (!isOwnedMessage(reply, context.botId, [PREFIX + view.nonce]) ||
+    if (!isOwnedInteractionReply(reply, context.botId, viewMessageIds(view.nonce, view.page)) ||
         !(Number(reply.flags?.bitfield ?? reply.flags ?? 0) & MessageFlags.Ephemeral) ||
         (view.messageId && reply.id !== view.messageId)) throw problem('VIEW_INVALID');
     view.messageId = reply.id;
@@ -263,24 +415,31 @@ async function showDashboard(dir, interaction, options, acknowledgement, id = nu
 }
 async function handleServerHealthInteraction(interaction, options = {}) {
   const command = interaction?.isChatInputCommand?.() && interaction.commandName === COMMAND.name;
-  const refresh = interaction?.isButton?.() && typeof interaction.customId === 'string' && interaction.customId.startsWith(PREFIX)
-    && nonce(interaction.customId.slice(PREFIX.length));
+  const action = interaction?.isButton?.() && typeof interaction.customId === 'string'
+    ? [[PREFIX, null], [PERMISSIONS_PREFIX, 'permissions'], [OVERVIEW_PREFIX, 'overview']].find(([prefix]) =>
+      interaction.customId.startsWith(prefix) && nonce(interaction.customId.slice(prefix.length))) : null;
+  const refresh = !!action;
   if ((!command && !refresh) || ![interaction.id, interaction.guildId, interaction.channelId, interaction.user?.id].every(snowflake) ||
       interaction.deferred || interaction.replied) return false;
-  const id = refresh ? interaction.customId.slice(PREFIX.length) : null;
-  if (refresh && (!isOwnedMessage(interaction.message, interaction.client.user.id, [PREFIX + id]) ||
+  const id = refresh ? interaction.customId.slice(action[0].length) : null;
+  if (refresh && (!isHealthMessage(interaction.message, interaction.client.user.id, id) ||
+      !componentIds(interaction.message).includes(interaction.customId) ||
       !(Number(interaction.message.flags?.bitfield ?? interaction.message.flags ?? 0) & MessageFlags.Ephemeral))) return false;
+  let acknowledgementStarted = false;
+  let acknowledgementConfirmed = false;
   try {
+    acknowledgementStarted = true;
     const acknowledgement = (refresh ? interaction.deferUpdate() : interaction.deferReply({ flags: MessageFlags.Ephemeral }))
-      .then(() => ({ ok: true }), error => ({ ok: false, error }));
+      .then(() => { acknowledgementConfirmed = true; return { ok: true }; }, error => ({ ok: false, error }));
     // Fail an unauthorized request before opening any status/control file.
     if (!administrator(interaction, interaction.guild) || interaction.user.bot) {
       const ack = await acknowledgement;
       if (!ack.ok) throw ack.error;
       throw problem('ACTION_FORBIDDEN');
     }
-    await showDashboard(dataDirectory(options), interaction, options, acknowledgement, id);
+    await showDashboard(dataDirectory(options), interaction, options, acknowledgement, id, action?.[1] || null);
   } catch (error) {
+    if (acknowledgementStarted && !acknowledgementConfirmed) return true;
     const code = safeCode(error, EXTRA_CODES);
     const text = code === 'ACTION_FORBIDDEN' ? 'Only server administrators can view this dashboard.'
       : ['VIEW_INVALID', 'VIEW_EXPIRED'].includes(code) ? 'This private view is expired or has been replaced. Run /server-status for a new dashboard.'

@@ -12,7 +12,7 @@ const {
 const { provisionSuggestions, handleSuggestionInteraction } = require('../bot/suggestions.cjs');
 const {
   SUGGESTION_IDS: IDS, buildSuggestionPanel, buildSuggestionModal, buildSuggestionCard,
-  buildSuggestionHelp, buildMySuggestions, buildSuggestionStatus,
+  buildSuggestionHelp, buildMySuggestions, buildSuggestionStatus, buildSuggestionHistory,
 } = require('../bot/suggestion-content.cjs');
 
 const GUILD_ID = '100000000000000001';
@@ -159,6 +159,18 @@ function interaction(env, customId, changes = {}) {
       assert.equal(this.deferred, true);
       assert.equal(Number(payload.flags || 0) & MessageFlags.Ephemeral, 0);
       calls.push({ action: 'reply', payload }); this.replied = true;
+      const message = Number(this.message?.flags) & MessageFlags.Ephemeral ? this.message : {
+        id: (++env.nextInteraction).toString(), guildId: GUILD_ID, channelId: CHANNEL_ID,
+        author: { id: BOT_ID, bot: true }, webhookId: null,
+        flags: MessageFlags.Ephemeral | MessageFlags.IsComponentsV2,
+        interactionMetadata: { id: this.id, user: { id: this.user.id }, interactedMessageId: this.message.id },
+      };
+      message.components = clone(payload.components); this.replyMessage = message; return message;
+    },
+    async deferUpdate() { calls.push({ action: 'deferUpdate' }); this.deferred = true; },
+    async followUp(payload) {
+      assert.ok(Number(payload.flags) & MessageFlags.Ephemeral);
+      calls.push({ action: 'reply', payload }); this.replied = true;
     },
     ...changes,
   };
@@ -200,6 +212,74 @@ function statusAction(env, idea, status, changes = {}) {
     values: [status], ...changes });
 }
 function responseText(event) { return event.calls.filter(call => call.action === 'reply').map(call => messageText(call.payload)).join('\n'); }
+function navigate(env, previous, action, changes = {}) {
+  const message = clone(previous.replyMessage);
+  const customId = message.components.flatMap(component => component.components || [])
+    .find(component => component.custom_id?.endsWith(':' + action)).custom_id;
+  return interaction(env, customId, { message, ...changes });
+}
+
+test('My Suggestions pages beyond ten own ideas without exposing other authors or mutating public records', async t => {
+  const env = await prepared(t);
+  const ideas = [];
+  for (let index = 0; index < 11; index++) {
+    const idea = await publish(env, USER_ID, { title: 'Own saved idea ' + index });
+    await handle(env, statusAction(env, idea, 'added'));
+    ideas.push(await readIdea(env, idea.nonce));
+    env.time += 600_001;
+  }
+  await publish(env, OTHER_USER_ID, { title: 'Another member saved idea' });
+  const originalIndex = await readIndex(env);
+  const mutations = env.guild.mutations.length;
+  const first = interaction(env, IDS.mine);
+  await handle(env, first);
+  assert.match(responseText(first), /Page 1 of 3 · 11 results/);
+  assert.match(responseText(first), /Own saved idea 10/);
+  assert.equal(responseText(first).includes('Another member saved idea'), false);
+  validateV2(first.calls.at(-1).payload);
+  const second = navigate(env, first, 'next');
+  await handle(env, second);
+  assert.match(responseText(second), /Page 2 of 3 · 11 results/);
+  assert.match(responseText(second), /Own saved idea 5/);
+  const third = navigate(env, second, 'next');
+  await handle(env, third);
+  assert.match(responseText(third), /Page 3 of 3 · 11 results/);
+  assert.match(responseText(third), /Own saved idea 0/);
+  assert.equal(third.replyMessage.id, first.replyMessage.id);
+  const controls = third.replyMessage.components.flatMap(component => component.components || []);
+  assert.ok(controls.some(component => component.label === 'Next' && component.disabled));
+  assert.equal(controls.some(component => component.type === ComponentType.StringSelect), false);
+  env.guild.channel.messages.cache.delete(ideas[0].messageId);
+  const refresh = navigate(env, third, 'refresh');
+  await handle(env, refresh);
+  assert.match(responseText(refresh), /Original message unavailable/);
+  assert.equal(responseText(refresh).includes('Own saved idea 0'), false);
+  assert.equal(env.guild.mutations.length, mutations);
+  assert.deepEqual(await readIndex(env), originalIndex);
+  for (const idea of ideas) assert.deepEqual(await readIdea(env, idea.nonce), idea);
+});
+
+test('private suggestion navigation rechecks public channel access before showing saved content', async t => {
+  const env = await prepared(t);
+  const idea = await publish(env, USER_ID, { title: 'Visibility-sensitive title' });
+  const first = interaction(env, IDS.mine);
+  await handle(env, first);
+  env.guild.roles.everyone.permissions = new PermissionsBitField([P.SendMessages, P.ReadMessageHistory]);
+  const refresh = navigate(env, first, 'refresh');
+  await handle(env, refresh);
+  assert.equal(refresh.calls[0].action, 'deferUpdate');
+  assert.match(responseText(refresh), /could not be loaded/);
+  assert.equal(responseText(refresh).includes('Visibility-sensitive title'), false);
+  assert.equal(refresh.replyMessage, undefined);
+  assert.deepEqual(await readIdea(env, idea.nonce), idea);
+});
+
+test('five worst-case own-suggestion history rows serialize through the real SDK within V2 limits', () => {
+  const idea = { nonce: 'c'.repeat(24), guildId: GUILD_ID, channelId: CHANNEL_ID,
+    messageId: '400000000000000001', title: '@everyone **[]**'.repeat(20), status: 'planned',
+    statusBy: ADMIN_ID, statusAt: Date.now(), votes: { [USER_ID]: { choice: 'up' } }, historyAvailability: 'visible' };
+  validateV2(buildSuggestionHistory({ ideas: Array(5).fill(idea) }));
+});
 
 test('uncertain initial acknowledgements never trigger a second response or consume a suggestion action', async t => {
   const env = await prepared(t);

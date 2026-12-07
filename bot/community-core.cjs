@@ -4,7 +4,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
-const { ChannelType, PermissionFlagsBits: P } = require('discord.js');
+const { ChannelType, MessageFlags, PermissionFlagsBits: P } = require('discord.js');
 
 const queues = new Map();
 const SAFE_CODES = new Set([
@@ -130,10 +130,26 @@ function expectedSet(expectedIds) {
 function isOwnedMessage(message, botId, expectedIds) {
   const expected = expectedSet(expectedIds);
   if (!message || !snowflake(message.id) || message.author?.id !== botId || message.webhookId || message.webhook_id) return false;
+  return hasExpectedComponents(message, expected);
+}
+function hasExpectedComponents(message, expected) {
   try {
     const ids = componentIds(message);
     return ids.length === expected.size && new Set(ids).size === expected.size && ids.every(id => expected.has(id));
   } catch { return false; }
+}
+function isOwnedInteractionReply(message, botId, expectedIds) {
+  const expected = expectedSet(expectedIds);
+  if (!snowflake(botId) || !message || !snowflake(message.id) || message.author?.id !== botId) return false;
+  const flags = Number(message.flags?.bitfield ?? message.flags ?? 0);
+  if (!Number.isSafeInteger(flags) || !(flags & MessageFlags.Ephemeral)) return false;
+  // Discord sends interaction replies through the application's webhook.
+  // This exception is private-only and accepts exactly this bot/application;
+  // public channel messages retain the stricter no-webhooks ownership rule.
+  for (const id of [message.webhookId, message.webhook_id, message.applicationId, message.application_id]) {
+    if (id !== undefined && id !== null && id !== botId) return false;
+  }
+  return hasExpectedComponents(message, expected);
 }
 async function fetchOwnedMessage(channel, messageId, botId, expectedIds) {
   if (!snowflake(messageId)) throw problem('STATE_INVALID');
@@ -249,5 +265,5 @@ async function ensurePublicPanel(client, options) {
 
 module.exports = {
   dataDirectory, readJson, writeJson, lock, problem, safeCode, snowflake, nonce, object, now,
-  loadLayout, getPublicChannel, componentIds, isOwnedMessage, findOwnedMessage, fetchOwnedMessage, ensurePublicPanel,
+  loadLayout, getPublicChannel, componentIds, isOwnedMessage, isOwnedInteractionReply, findOwnedMessage, fetchOwnedMessage, ensurePublicPanel,
 };

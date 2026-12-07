@@ -34,6 +34,7 @@ function latch() { let release; const promise = new Promise(resolve => { release
 
 function harness(overrides = {}) {
   const trace = []; const calls = []; const logs = []; const intervals = new Map(); const timeouts = new Map();
+  const clock = { wall: Date.parse('2026-12-07T22:00:00Z'), monotonic: 0 };
   let client;
   const process = new EventEmitter();
   process.env = { DISCORD_BOT_TOKEN: 'synthetic.test.token' };
@@ -60,8 +61,13 @@ function harness(overrides = {}) {
     target.set(handle.id, handle); return handle;
   }
   const context = vm.createContext({ process, console: { log: value => logs.push(String(value)), error: value => logs.push(String(value)) },
+    Date: class extends Date {
+      constructor(...args) { super(...(args.length ? args : [clock.wall])); }
+      static now() { return clock.wall; }
+    },
     require(id) {
       if (id === 'discord.js') return { Client, Events, GatewayIntentBits, ActivityType };
+      if (id === 'node:perf_hooks') return { performance: { now: () => clock.monotonic } };
       if (modules[id]) return modules[id];
       throw new Error('Unmocked entrypoint dependency: ' + id);
     },
@@ -69,7 +75,7 @@ function harness(overrides = {}) {
     setTimeout: (callback, delay) => timer(timeouts, callback, delay), clearTimeout: handle => timeouts.delete(handle.id),
   });
   new vm.Script(entrypoint, { filename: 'bot/index.cjs' }).runInContext(context, { timeout: 1000 });
-  return { client, process, trace, calls, logs, intervals, timeouts,
+  return { client, process, trace, calls, logs, intervals, timeouts, clock,
     count: name => calls.filter(call => call.name === name).length,
     ready() { client.ready = true; client.emit(Events.ClientReady, client); },
     fire(handle) { if (intervals.has(handle.id)) { handle.callback(); return true; } return false; },
@@ -238,4 +244,32 @@ test('a failed Discord destroy is contained without raw errors or duplicate proc
   assert.deepEqual(env.trace.filter(item => item.event === 'exit').map(item => item.code), [0]);
   assert.ok(env.logs.every(value => !value.includes('private-destroy-error')));
   assert.equal(env.timeouts.size, 0);
+});
+
+test('a forward system-clock correction does not prematurely restart a reconnecting client', async () => {
+  const env = harness(); env.ready(); await flush();
+  env.client.ready = false; env.client.emit(Events.ShardDisconnect);
+  env.clock.wall += 24 * 60 * 60 * 1000; env.clock.monotonic += 1000;
+  env.firePeriod(15000); await flush();
+  assert.equal(env.trace.some(item => item.event === 'exit'), false);
+  assert.equal(env.trace.filter(item => item.type === 'bot-offline').length, 1);
+});
+
+test('a backward system-clock correction cannot indefinitely suppress the disconnected watchdog', async () => {
+  const env = harness(); env.ready(); await flush();
+  env.client.ready = false; env.client.emit(Events.ShardDisconnect);
+  env.clock.wall -= 24 * 60 * 60 * 1000; env.clock.monotonic += 180001;
+  env.firePeriod(15000); await flush();
+  assert.deepEqual(env.trace.filter(item => item.event === 'exit').map(item => item.code), [1]);
+});
+
+test('safe error-log throttling recovers with elapsed time even when wall-clock time moves backwards', async () => {
+  const env = harness({ handleXpMessage: async () => { throw new Error('private-error'); } });
+  env.client.ready = true;
+  env.client.emit(Events.MessageCreate, { id: '400000000000000001' }); await flush();
+  assert.equal(env.logs.filter(value => value.includes('XP-Verarbeitung')).length, 1);
+  env.clock.wall -= 24 * 60 * 60 * 1000; env.clock.monotonic += 60001;
+  env.client.emit(Events.MessageCreate, { id: '400000000000000002' }); await flush();
+  assert.equal(env.logs.filter(value => value.includes('XP-Verarbeitung')).length, 2);
+  assert.ok(env.logs.every(value => !value.includes('private-error')));
 });
