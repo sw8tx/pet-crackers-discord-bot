@@ -1,0 +1,342 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const { Collection, PermissionsBitField, PermissionFlagsBits: P } = require('../bot/node_modules/discord.js');
+const { LEVEL_ROLES_VERSION, LEVEL_ROLES, provisionLevelRoles } = require('../bot/level-roles.cjs');
+
+const GUILD_ID = '100000000000000001';
+const OTHER_GUILD_ID = '100000000000000002';
+const BOT_ID = '300000000000000001';
+const EXPECTED_LEVELS = [1, 5, 10, 25, 50, 75, 100];
+const EXPECTED_NAMES = EXPECTED_LEVELS.map(level => 'Level ' + level);
+const COLORS = new Map([
+  ['Level 1', 0xA3E5D1], ['Level 5', 0x8DDFF2], ['Level 10', 0x8EB2FF],
+  ['Level 25', 0xB392F0], ['Level 50', 0xD6A0E8], ['Level 75', 0xF3C87A], ['Level 100', 0xF09FAE],
+]);
+
+function makeGuild(id = GUILD_ID) {
+  const authoritative = new Collection();
+  const cache = new Collection();
+  let nextId = 400000000000000000n;
+  const guild = { id, available: true, mutations: [], forbiddenCalls: [], fetchCount: 0 };
+  function forbidden(method) {
+    guild.forbiddenCalls.push(method);
+    throw new Error('Role setup must not call ' + method);
+  }
+  const highest = { id: '300000000000000099', position: 100, comparePositionTo: role => 100 - role.position };
+  const me = {
+    id: BOT_ID, permissions: new PermissionsBitField([P.ManageRoles]),
+    roles: { highest, add: () => forbidden('member.roles.add'), set: () => forbidden('member.roles.set'), remove: () => forbidden('member.roles.remove') },
+  };
+  guild.members = {
+    me, fetchMe: async () => me,
+    addRole: () => forbidden('members.addRole'),
+    fetch: () => forbidden('members.fetch'),
+  };
+  guild.addExisting = (options = {}) => {
+    const color = options.color ?? options.colors?.primaryColor ?? 0;
+    const role = {
+      id: options.id || (++nextId).toString(), guild, name: options.name,
+      permissions: new PermissionsBitField(options.permissions ?? 0n),
+      color, colors: { primaryColor: color, secondaryColor: null, tertiaryColor: null },
+      hoist: options.hoist ?? false, mentionable: options.mentionable ?? false,
+      managed: options.managed ?? false, tags: options.tags ?? null,
+      position: options.position ?? 1, editable: options.editable ?? true,
+      edit: () => forbidden('role.edit'), delete: () => forbidden('role.delete'),
+      setPermissions: () => forbidden('role.setPermissions'), setPosition: () => forbidden('role.setPosition'),
+      setColor: () => forbidden('role.setColor'),
+    };
+    authoritative.set(role.id, role);
+    cache.set(role.id, role);
+    return role;
+  };
+  const everyone = guild.addExisting({ id, name: '@everyone', permissions: P.ViewChannel, position: 0, editable: false });
+  guild.roles = {
+    cache, everyone,
+    async fetch() {
+      guild.fetchCount++;
+      if (guild.fetchError) throw guild.fetchError;
+      if (Object.hasOwn(guild, 'malformedFetch')) return guild.malformedFetch;
+      cache.clear();
+      for (const [roleId, role] of authoritative) cache.set(roleId, role);
+      return new Collection(authoritative);
+    },
+    async create(options) {
+      await guild.beforeMutation?.();
+      assert.ok(EXPECTED_NAMES.includes(options.name), 'Create only the seven requested role names.');
+      assert.equal(new PermissionsBitField(options.permissions).bitfield, 0n, 'Level roles must not grant any permissions.');
+      assert.equal(options.mentionable, false);
+      assert.equal(options.hoist, false);
+      assert.equal(options.colors?.primaryColor, COLORS.get(options.name));
+      assert.equal(options.position, undefined, 'Role setup must not reorder the existing server hierarchy.');
+      guild.mutations.push({ method: 'create', options });
+      if (guild.failNextCreate) {
+        const error = guild.failNextCreate;
+        guild.failNextCreate = null;
+        throw error;
+      }
+      const role = guild.addExisting(options);
+      await guild.afterCreate?.(role);
+      if (guild.loseResponseOnce) {
+        guild.loseResponseOnce = false;
+        cache.delete(role.id);
+        throw Object.assign(new Error('Lost response after Discord created the role.'), { code: 'ECONNRESET' });
+      }
+      return role;
+    },
+    edit: () => forbidden('roles.edit'), delete: () => forbidden('roles.delete'),
+    setPosition: () => forbidden('roles.setPosition'), setPositions: () => forbidden('roles.setPositions'),
+  };
+  guild.authoritative = authoritative;
+  return guild;
+}
+
+function makeClient(guilds) {
+  const client = { user: { id: BOT_ID }, guilds: { cache: new Collection(guilds.map(guild => [guild.id, guild])) } };
+  for (const guild of guilds) guild.client = client;
+  return client;
+}
+async function writeLayout(env, changes = {}) {
+  await fs.writeFile(path.join(env.dataDir, 'server-layout.json'), JSON.stringify({
+    schema: 1, guildId: GUILD_ID, categoryIds: {}, channelIds: {}, completedVersion: null, ...changes,
+  }));
+}
+async function environment(t) {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pet-crackers-level-roles-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const guild = makeGuild();
+  const env = { dataDir, guild, client: makeClient([guild]) };
+  await writeLayout(env);
+  return env;
+}
+const run = env => provisionLevelRoles(env.client, { dataDir: env.dataDir });
+const statePath = env => path.join(env.dataDir, 'level-roles.json');
+const readState = env => fs.readFile(statePath(env), 'utf8').then(JSON.parse);
+const requestedRoles = guild => [...guild.authoritative.values()].filter(role => EXPECTED_NAMES.includes(role.name));
+
+test('creates exactly the seven requested harmless roles and persists their guild binding before creation', async t => {
+  assert.deepEqual(LEVEL_ROLES.map(role => role.level), EXPECTED_LEVELS);
+  assert.deepEqual(LEVEL_ROLES.map(role => role.name), EXPECTED_NAMES);
+  const env = await environment(t);
+  let savedChecks = 0;
+  env.guild.beforeMutation = async () => {
+    const state = await readState(env);
+    assert.equal(state.guildId, GUILD_ID);
+    assert.equal(state.version, LEVEL_ROLES_VERSION);
+    assert.equal(Object.keys(state.roleIds).length, savedChecks, 'Persist each successful role before creating the next one.');
+    savedChecks++;
+  };
+  const result = await run(env);
+  assert.equal(result.status, 'complete');
+  assert.equal(result.created, 7);
+  assert.equal(result.total, 7);
+  assert.equal(savedChecks, 7);
+  assert.deepEqual(env.guild.mutations.map(item => item.options.name), [...EXPECTED_NAMES].reverse());
+  assert.deepEqual(requestedRoles(env.guild).map(role => role.name).sort(), [...EXPECTED_NAMES].sort());
+  assert.ok(requestedRoles(env.guild).every(role => role.permissions.bitfield === 0n && !role.hoist && !role.mentionable));
+  assert.deepEqual(env.guild.forbiddenCalls, []);
+  const state = await readState(env);
+  assert.equal(state.completedVersion, LEVEL_ROLES_VERSION);
+  assert.deepEqual(Object.keys(state.roleIds).sort(), EXPECTED_LEVELS.map(String).sort());
+  assert.equal(new Set(Object.values(state.roleIds)).size, 7);
+  const status = JSON.parse(await fs.readFile(path.join(env.dataDir, 'level-roles-status.json'), 'utf8'));
+  assert.equal(status.status, 'complete');
+});
+
+test('uses only the saved layout guild even while its channel setup is incomplete', async t => {
+  const env = await environment(t);
+  const other = makeGuild(OTHER_GUILD_ID);
+  env.client = makeClient([other, env.guild]);
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal(env.guild.mutations.length, 7);
+  assert.equal(other.mutations.length, 0);
+  assert.equal((await readState(env)).guildId, GUILD_ID);
+});
+
+test('missing layout binding, unavailable saved guild, and missing Manage Roles permission cause no creations', async t => {
+  const env = await environment(t);
+  await fs.rm(path.join(env.dataDir, 'server-layout.json'));
+  assert.equal((await run(env)).code, 'LAYOUT_PENDING');
+  await writeLayout(env, { guildId: OTHER_GUILD_ID });
+  assert.equal((await run(env)).code, 'SAVED_GUILD_UNAVAILABLE');
+  await writeLayout(env);
+  env.guild.members.me.permissions = new PermissionsBitField([P.ManageGuild, P.ManageChannels]);
+  assert.equal((await run(env)).code, 'MISSING_PERMISSIONS');
+  assert.equal(env.guild.mutations.length, 0);
+  assert.deepEqual(env.guild.forbiddenCalls, []);
+});
+
+test('reuses unique harmless exact-name roles unchanged and never touches unrelated roles or members', async t => {
+  const env = await environment(t);
+  const originals = EXPECTED_NAMES.map((name, index) => env.guild.addExisting({
+    name, color: 0x112230 + index, hoist: index === 0, mentionable: index === 1,
+  }));
+  const moderator = env.guild.addExisting({ name: 'Moderator', permissions: P.ManageMessages, color: 0xff0000, hoist: true });
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal(env.guild.mutations.length, 0);
+  assert.deepEqual(env.guild.forbiddenCalls, []);
+  const state = await readState(env);
+  for (const [index, role] of originals.entries()) {
+    assert.equal(state.roleIds[String(EXPECTED_LEVELS[index])], role.id);
+    assert.equal(role.color, 0x112230 + index);
+    assert.equal(role.name, EXPECTED_NAMES[index]);
+    assert.equal(role.hoist, index === 0);
+    assert.equal(role.mentionable, index === 1);
+  }
+  assert.equal(moderator.permissions.bitfield, P.ManageMessages);
+  assert.equal(moderator.hoist, true);
+});
+
+test('ambiguous, managed, or privileged names block the whole role plan before any create', async t => {
+  for (const kind of ['ambiguous', 'managed', 'permission']) {
+    const env = await environment(t);
+    const options = { name: 'Level 1' };
+    if (kind === 'managed') options.managed = true;
+    if (kind === 'permission') options.permissions = P.Administrator;
+    const existing = env.guild.addExisting(options);
+    if (kind === 'ambiguous') env.guild.addExisting({ name: existing.name });
+    const result = await run(env);
+    assert.equal(result.status, 'pending', kind);
+    assert.equal(result.code, 'ROLE_NAME_CONFLICT', kind);
+    assert.equal(env.guild.mutations.length, 0, 'Even a conflict at the final planned role must prevent earlier creates.');
+    assert.equal(env.guild.authoritative.get(existing.id), existing);
+    assert.deepEqual(env.guild.forbiddenCalls, []);
+  }
+});
+
+test('a lost role-create response is reconciled from fresh server roles without duplicating that role', async t => {
+  const env = await environment(t);
+  env.guild.loseResponseOnce = true;
+  assert.equal((await run(env)).status, 'pending');
+  assert.equal(requestedRoles(env.guild).length, 1);
+  assert.equal([...env.guild.roles.cache.values()].filter(role => EXPECTED_NAMES.includes(role.name)).length, 0);
+  const lostRole = requestedRoles(env.guild)[0];
+  env.client = makeClient([env.guild]);
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal(env.guild.mutations.length, 7);
+  assert.equal(requestedRoles(env.guild).length, 7);
+  assert.equal((await readState(env)).roleIds['100'], lostRole.id);
+  assert.ok(env.guild.fetchCount >= 2);
+});
+
+test('an interrupted partial setup resumes from saved IDs and creates only the remaining roles', async t => {
+  const env = await environment(t);
+  let created = 0;
+  env.guild.afterCreate = async () => {
+    if (++created === 2) env.guild.failNextCreate = Object.assign(new Error('Discord unavailable.'), { status: 503 });
+  };
+  assert.equal((await run(env)).status, 'pending');
+  const partial = await readState(env);
+  assert.equal(Object.keys(partial.roleIds).length, 2);
+  assert.equal(partial.completedVersion, null);
+  env.guild.afterCreate = null;
+  env.client = makeClient([env.guild]);
+  assert.equal((await run(env)).status, 'complete');
+  const final = await readState(env);
+  for (const [level, id] of Object.entries(partial.roleIds)) assert.equal(final.roleIds[level], id);
+  assert.equal(requestedRoles(env.guild).length, 7);
+  assert.equal(env.guild.mutations.length, 8, 'One rejected POST may be retried; successful roles must not be duplicated.');
+});
+
+test('a newly conflicting name discovered after one create stops later creates', async t => {
+  const env = await environment(t);
+  env.guild.afterCreate = async () => {
+    env.guild.addExisting({ name: 'Level 1', permissions: P.ManageRoles });
+    env.guild.afterCreate = null;
+  };
+  const result = await run(env);
+  assert.equal(result.status, 'pending');
+  assert.equal(result.code, 'ROLE_NAME_CONFLICT');
+  assert.equal(env.guild.mutations.length, 1);
+  assert.equal(Object.keys((await readState(env)).roleIds).length, 1);
+});
+
+test('a missing or renamed saved role is never replaced during an unfinished setup', async t => {
+  for (const kind of ['missing', 'renamed']) {
+    const env = await environment(t);
+    const savedRole = env.guild.addExisting({ name: kind === 'renamed' ? 'Renamed by owner' : 'Level 100' });
+    const saved = JSON.stringify({ schema: 1, version: LEVEL_ROLES_VERSION, guildId: GUILD_ID, roleIds: { '100': savedRole.id }, completedVersion: null });
+    await fs.writeFile(statePath(env), saved);
+    if (kind === 'missing') env.guild.authoritative.delete(savedRole.id);
+    assert.equal((await run(env)).status, 'pending');
+    assert.equal(env.guild.mutations.length, 0);
+    assert.equal(await fs.readFile(statePath(env), 'utf8'), saved);
+  }
+});
+
+test('malformed, incomplete-completed, or unreadable saved state is preserved without role changes', async t => {
+  for (const source of ['{broken', 'null', '[]', JSON.stringify({ schema: 1, version: LEVEL_ROLES_VERSION, guildId: GUILD_ID, roleIds: {}, completedVersion: LEVEL_ROLES_VERSION })]) {
+    const env = await environment(t);
+    await fs.writeFile(statePath(env), source);
+    assert.equal((await run(env)).code, 'STATE_INVALID');
+    assert.equal(await fs.readFile(statePath(env), 'utf8'), source);
+    assert.equal(env.guild.mutations.length, 0);
+  }
+  const env = await environment(t);
+  await fs.mkdir(statePath(env));
+  assert.equal((await run(env)).code, 'STATE_INVALID');
+  assert.ok((await fs.stat(statePath(env))).isDirectory());
+  assert.equal(env.guild.mutations.length, 0);
+});
+
+test('conflicting guild bindings and duplicate saved IDs cannot reset or redirect role setup', async t => {
+  for (const kind of ['guild', 'duplicate-id']) {
+    const env = await environment(t);
+    const saved = JSON.stringify({
+      schema: 1, version: LEVEL_ROLES_VERSION, guildId: kind === 'guild' ? OTHER_GUILD_ID : GUILD_ID,
+      roleIds: kind === 'duplicate-id' ? { '1': '400000000000000099', '5': '400000000000000099' } : {}, completedVersion: null,
+    });
+    await fs.writeFile(statePath(env), saved);
+    const result = await run(env);
+    assert.equal(result.code, kind === 'guild' ? 'GUILD_BINDING_CONFLICT' : 'STATE_INVALID');
+    assert.equal(await fs.readFile(statePath(env), 'utf8'), saved);
+    assert.equal(env.guild.mutations.length, 0);
+  }
+  const env = await environment(t);
+  await fs.writeFile(path.join(env.dataDir, 'server-layout.json'), 'null');
+  assert.equal((await run(env)).code, 'STATE_INVALID');
+  assert.equal(await fs.readFile(path.join(env.dataDir, 'server-layout.json'), 'utf8'), 'null');
+  assert.equal(env.guild.mutations.length, 0);
+});
+
+test('failed or incomplete fresh role lists never authorize creation from stale cache', async t => {
+  for (const kind of ['forbidden', 'timeout', 'null', 'bad-entry', 'empty', 'missing-everyone']) {
+    const env = await environment(t);
+    if (kind === 'forbidden') env.guild.fetchError = Object.assign(new Error('Forbidden.'), { status: 403, code: 50013 });
+    if (kind === 'timeout') env.guild.fetchError = Object.assign(new Error('Timeout.'), { code: 'ETIMEDOUT' });
+    if (kind === 'null') env.guild.malformedFetch = null;
+    if (kind === 'bad-entry') env.guild.malformedFetch = new Collection([['invalid', null]]);
+    if (kind === 'empty') env.guild.malformedFetch = new Collection();
+    if (kind === 'missing-everyone') {
+      const role = env.guild.addExisting({ name: 'Level 100' });
+      env.guild.malformedFetch = new Collection([[role.id, role]]);
+    }
+    assert.equal((await run(env)).status, 'pending');
+    assert.equal(env.guild.mutations.length, 0);
+  }
+});
+
+test('completed setup preserves later manual role renames, deletions, colors, and permissions', async t => {
+  const env = await environment(t);
+  assert.equal((await run(env)).status, 'complete');
+  const saved = await readState(env);
+  const renamed = env.guild.authoritative.get(saved.roleIds['1']);
+  renamed.name = 'My renamed milestone';
+  renamed.color = 0x123456;
+  renamed.permissions = new PermissionsBitField([P.ManageMessages]);
+  env.guild.authoritative.delete(saved.roleIds['5']);
+  const fetchCount = env.guild.fetchCount;
+  env.guild.fetchError = new Error('No subsequent role fetch should be needed.');
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal(env.guild.mutations.length, 7);
+  assert.equal(env.guild.fetchCount, fetchCount);
+  assert.equal(renamed.name, 'My renamed milestone');
+  assert.equal(renamed.color, 0x123456);
+  assert.equal(renamed.permissions.bitfield, P.ManageMessages);
+  assert.equal(env.guild.authoritative.has(saved.roleIds['5']), false);
+  assert.deepEqual(env.guild.forbiddenCalls, []);
+});

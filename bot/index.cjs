@@ -10,9 +10,12 @@ if (!token || /\s/.test(token)) {
 const { Client, Events, GatewayIntentBits, ActivityType } = require('discord.js');
 const { provisionServerLayout } = require('./server-layout.cjs');
 const { provisionEmojis } = require('./emoji-import.cjs');
+const { provisionLevelRoles } = require('./level-roles.cjs');
 const { provisionCommunityPanel, handlePanelInteraction } = require('./community-panel.cjs');
 const client = new Client({
-  intents: [GatewayIntentBits.Guilds],
+  // Keep the optional custom-emoji cache current after server-side changes.
+  // Both intents are standard and need no privileged-intent portal toggle.
+  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildExpressions],
   // A lost POST response is reconciled from Discord before our next attempt.
   rest: { retries: 0 },
   presence: {
@@ -30,8 +33,28 @@ let layoutBusy = false;
 let layoutComplete = false;
 let emojisBusy = false;
 let emojisComplete = false;
+let rolesBusy = false;
+let rolesComplete = false;
+let rolesStatus = null;
 let panelBusy = false;
 let panelStatus = null;
+
+async function setupLevelRoles() {
+  if (stopping || rolesBusy || rolesComplete || !client.isReady()) return;
+  rolesBusy = true;
+  try {
+    const result = await provisionLevelRoles(client);
+    rolesComplete = result.status === 'complete';
+    const status = rolesComplete ? 'complete' : result.code;
+    if (status !== rolesStatus) {
+      log(rolesComplete ? 'Sieben Level-Rollen bereit.' : 'Level-Rollen warten: ' + status);
+      rolesStatus = status;
+    }
+  } catch {
+    if (rolesStatus !== 'retry') log('Level-Rollen werden spaeter erneut versucht.');
+    rolesStatus = 'retry';
+  } finally { rolesBusy = false; }
+}
 
 async function setupPanel() {
   if (stopping || panelBusy || !client.isReady()) return;
@@ -95,6 +118,7 @@ function stop(code) {
   clearInterval(watchdog);
   clearInterval(layoutRetry);
   clearInterval(emojiRetry);
+  clearInterval(rolesRetry);
   clearInterval(panelRetry);
   const deadline = setTimeout(() => process.exit(code), 5000);
   deadline.unref();
@@ -107,6 +131,7 @@ client.on(Events.ClientReady, readyClient => {
   // Readiness stays independent of provisioning and Discord's emoji rate limits.
   void setupLayout().then(() => {
     void setupPanel();
+    void setupLevelRoles();
     void setupEmojis();
   });
 });
@@ -137,6 +162,7 @@ const watchdog = setInterval(() => {
 }, 15000);
 const layoutRetry = setInterval(() => { void setupLayout(); }, 60000);
 const emojiRetry = setInterval(() => { void setupEmojis(); }, 60000);
+const rolesRetry = setInterval(() => { void setupLevelRoles(); }, 60000);
 const panelRetry = setInterval(() => { void setupPanel(); }, 60000);
 process.on('SIGINT', () => stop(0));
 process.on('SIGTERM', () => stop(0));

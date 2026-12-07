@@ -5,7 +5,6 @@ const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
 const { ChannelType, PermissionFlagsBits: P, MessageFlags, MessageFlagsBitField } = require('discord.js');
-const { LAYOUT_VERSION } = require('./server-layout.cjs');
 const {
   PANEL_VERSION, CUSTOM_ID_PREFIX, TOPICS, buildWelcomePanel, buildInfoReply,
 } = require('./panel-content.cjs');
@@ -18,6 +17,9 @@ const SAFE_CODES = new Set([
   'DISCORD_PERMISSION_DENIED', 'PANEL_RETRY_PENDING',
 ]);
 const EXPECTED_BUTTONS = new Set(TOPICS.map(topic => CUSTOM_ID_PREFIX + topic));
+// The user explicitly requested this redesigned panel to be posted again. This
+// allowance is fixed to that request; later revisions must not opt in implicitly.
+const REPOST_REVISION = 'pet-crackers-panel-2';
 
 function problem(code) { return Object.assign(new Error(code), { code }); }
 function isObject(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
@@ -64,7 +66,10 @@ function validateLayout(layout) {
   if (layout.schema !== 1 || !isSnowflake(layout.guildId) || !validIdMap(layout.channelIds) ||
       !validIdMap(layout.categoryIds) ||
       (layout.completedVersion !== null && typeof layout.completedVersion !== 'string')) throw problem('STATE_INVALID');
-  if (layout.completedVersion !== LAYOUT_VERSION || !isSnowflake(layout.channelIds.rules)) throw problem('LAYOUT_PENDING');
+  // An unrelated channel collision must not prevent delivery to the already
+  // saved rules channel. Its current type, visibility and permissions are checked
+  // independently below; an absent binding is never guessed from a channel name.
+  if (!isSnowflake(layout.channelIds.rules)) throw problem('LAYOUT_PENDING');
   return layout;
 }
 
@@ -75,6 +80,7 @@ function validateState(state) {
       typeof state.sendAttempted !== 'boolean' ||
       (state.version !== null && (typeof state.version !== 'string' || !/^[a-z0-9-]{1,80}$/.test(state.version))) ||
       (state.renderHash !== null && (typeof state.renderHash !== 'string' || !/^[a-f0-9]{64}$/.test(state.renderHash))) ||
+      (state.repostRevision !== undefined && state.repostRevision !== null && state.repostRevision !== REPOST_REVISION) ||
       (state.messageId === null && (state.version !== null || state.renderHash !== null))) throw problem('STATE_INVALID');
   return state;
 }
@@ -195,6 +201,7 @@ async function provisionCommunityPanel(client, options = {}) {
       state = {
         schema: 1, guildId: guild.id, channelId: channel.id, messageId: null,
         nonce: crypto.randomBytes(12).toString('hex'), sendAttempted: false, version: null, renderHash: null,
+        repostRevision: PANEL_VERSION === REPOST_REVISION ? REPOST_REVISION : null,
       };
       // Persist the target and deduplication nonce before the first send.
       await save();
@@ -202,10 +209,32 @@ async function provisionCommunityPanel(client, options = {}) {
     let message;
     if (state.messageId) {
       try { message = await channel.messages.fetch({ message: state.messageId, force: true, cache: false }); }
-      catch (error) { throw Number(error?.code) === 10008 ? problem('PANEL_MESSAGE_UNAVAILABLE') : error; }
-      // Missing/deleted or repurposed saved panels never trigger a replacement message.
-      if (!message) throw problem('PANEL_MESSAGE_UNAVAILABLE');
-      if (!isOwnedPanel(message, client.user.id)) throw problem('PANEL_MESSAGE_CONFLICT');
+      catch (error) {
+        // Only Discord's definitive Unknown Message response proves deletion.
+        // Permissions, network failures and empty responses are never a reason
+        // to discard the saved ID or create another message.
+        if (Number(error?.code) !== 10008 || (error.status !== undefined && error.status !== 404)) throw error;
+        const mayRepost = PANEL_VERSION === REPOST_REVISION && state.version !== REPOST_REVISION &&
+          state.repostRevision !== REPOST_REVISION;
+        if (!mayRepost) throw problem('PANEL_MESSAGE_UNAVAILABLE');
+        // Recover an already posted owned panel before consuming the one-time
+        // request. An incomplete history read leaves the existing state intact.
+        message = await findExistingPanel(channel, client.user.id);
+        state.repostRevision = REPOST_REVISION;
+        state.messageId = message?.id || null;
+        state.version = null;
+        state.renderHash = null;
+        if (!message) {
+          state.nonce = crypto.randomBytes(12).toString('hex');
+          state.sendAttempted = false;
+        }
+        result.messageId = state.messageId;
+        // Persist the consumed request and a fresh nonce before any new send.
+        // A lost response resumes through the normal null-ID history recovery.
+        await save();
+      }
+      if (!message && state.messageId) throw problem('PANEL_MESSAGE_UNAVAILABLE');
+      if (message && !isOwnedPanel(message, client.user.id)) throw problem('PANEL_MESSAGE_CONFLICT');
     } else {
       message = await findExistingPanel(channel, client.user.id);
       if (message) {
@@ -213,6 +242,13 @@ async function provisionCommunityPanel(client, options = {}) {
         result.messageId = message.id;
         await save();
       }
+    }
+
+    if (PANEL_VERSION === REPOST_REVISION && state.repostRevision !== REPOST_REVISION) {
+      // Reusing/upgrading a still-present panel also fulfills this request. A
+      // later manual deletion must not lead to an endless recreation cycle.
+      state.repostRevision = REPOST_REVISION;
+      await save();
     }
 
     const emojiIds = await readEmojiIds(dataDir, guild);

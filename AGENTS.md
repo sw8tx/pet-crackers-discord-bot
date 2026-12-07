@@ -35,6 +35,14 @@ Updater/PowerShell changes require a launcher update/reinstallation; ordinary bo
 
 `bot/emoji-manifest.json` binds each name to its exact WebP file, byte count and SHA-256 hash. Files under `assets/emotes/pet-crackers-icons-1/` are immutable 128px upload exports of the user's 25 generated icons. Publish these assets and their manifest atomically with the release. Use a new versioned asset directory for changed artwork. Never send the bot token to the asset host. Never delete or overwrite unrelated emojis or silently take over an occupied name. Keep import state and status outside code versions; an already completed import must not undo later manual removals or renames.
 
+## Level roles
+
+The user explicitly listed seven requested roles: `Level 1`, `Level 5`, `Level 10`, `Level 25`, `Level 50`, `Level 75` and `Level 100`. `bot/level-roles.cjs` provisions exactly those roles in the guild already bound by `server-layout.json`. It must not guess a new guild, assign member roles, grant privileges or implement an XP system without a separate request.
+
+Create new roles with zero permissions, `mentionable: false`, `hoist: false`, and the configured single pastel colour. Create missing roles in descending level order without explicitly reordering existing roles. Reuse an existing role only when its exact name is unique, it is not managed and its permissions are zero. Do not edit unrelated roles or widen access. Preflight conflicts before creating any role. Persist binding and each resulting ID, preserve REST retries0, and fetch authoritative roles to reconcile uncertain sends before another creation attempt.
+
+Keep `level-roles.json` and status outside code versions. Never discard corrupt or conflicting state, recreate missing saved roles, or undo manual changes after completion. Role provisioning must not delay bot-ready or panel delivery. Keep all seven levels in the English Level Perks card and clearly distinguish prepared roles from future automatic leveling and game rewards. Run the focused fake-Discord role provisioning tests before publishing changes to this module.
+
 ## Interactive community panel
 
 The user explicitly requested one public English welcome/rules panel and button replies. `bot/community-panel.cjs` may publish that panel in the existing layout's saved `rules` channel. The layout provisioner's no-message rule still applies to that separate module. Never post this panel to every guild or choose a new channel based only on its name.
@@ -45,4 +53,8 @@ Keep the top-right button accessory, banner, channel references and 3+4 button r
 
 The panel stores its guild/channel/message IDs, stable nonce and render hash outside code versions. Persist binding before sending, preserve REST retries0, use enforceNonce and reconcile authoritative history after uncertain sends. Update only a verified bot-owned panel. Never overwrite another author's messages, infer absence from incomplete history, reset corrupt state, or silently recreate a manually deleted completed panel. Provisioning must not delay bot-ready or depend on a slow emoji import. Serialize panel jobs and recheck pending or newly available emoji content without spamming messages.
 
-Publish the immutable `assets/panels/community-v1/banner.webp` with its referencing release. Keep real SDK serialization and fake-Discord binding, recovery, idempotency and interaction tests passing before publication.
+For `pet-crackers-panel-2`, the user explicitly requested a redesigned panel to be posted in the channel again. This request permits one restoration if Discord definitively reports the saved old message as `10008 / Unknown Message`. Reconcile authoritative history first, persist the consumed `repostRevision` and a fresh nonce before sending, and recover uncertain sends normally. Applying this revision to an existing panel also consumes the request. A later manual deletion must not cause another post; future versions do not inherit restoration permission automatically.
+
+A valid saved rules-channel ID is sufficient even if unrelated layout steps remain pending. Always validate that channel's server, type, public visibility and permissions. Never guess a target when the saved rules binding is missing. Request the standard `GuildExpressions` intent alongside `Guilds` so deleted, renamed or unavailable custom emojis fall back cleanly.
+
+Publish all eight immutable `assets/panels/community-v2/*.webp` images with their referencing release. Do not overwrite the old v1 artwork. Keep real SDK serialization, asset checks and fake-Discord binding, recovery, idempotency and interaction tests passing before publication.

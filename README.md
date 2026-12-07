@@ -33,28 +33,50 @@ Der Bot braucht die Discord-Berechtigung **Ausdrücke erstellen / Create Express
 
 Fortschritt und Ergebnis stehen lokal in `%LOCALAPPDATA%\PetCrackersBot\emoji-import.json` und `emoji-import-status.json`. Die Bilder stammen aus dem festen Projektpfad; der Discord-Token wird dabei nicht an GitHub gesendet.
 
+## Sieben Level-Rollen
+
+Mit dem überarbeiteten Community-Panel legt der Bot im bereits zugeordneten Server sieben Level-Rollen an:
+
+| Rolle | Farbe neuer Rollen |
+| --- | --- |
+| Level 1 | Mint |
+| Level 5 | Cyan |
+| Level 10 | Blau |
+| Level 25 | Violett |
+| Level 50 | Flieder |
+| Level 75 | Gold |
+| Level 100 | Rosé |
+
+Der Bot benötigt dafür **Rollen verwalten / Manage Roles**. Neue Rollen haben keine zusätzlichen Berechtigungen und werden nicht als eigene Gruppen in der Mitgliederliste angezeigt. Vorhandene eindeutige, nicht verwaltete Rollen mit exakt passendem Namen und ohne zusätzliche Berechtigungen werden unverändert weiterverwendet. Mehrdeutige oder ungeeignete Rollen werden nicht überschrieben.
+
+Die Einrichtung speichert die Rollen-IDs in `%LOCALAPPDATA%\PetCrackersBot\level-roles.json`; das Ergebnis steht in `level-roles-status.json`. Nach einer Unterbrechung wird zuerst der aktuelle Rollenbestand abgefragt. Ein abgeschlossener Durchlauf respektiert spätere manuelle Änderungen. Neue Rollen werden vom höchsten zum niedrigsten Level angelegt, ohne vorhandene Rollen aktiv umzusortieren.
+
+Alle sieben Stufen erscheinen im Button **Level Perks**. Die Einrichtung erstellt die Rollen; sie vergibt noch keine XP und weist Mitgliedern noch keine Level-Rollen automatisch zu.
+
 ## Interaktives Community-Panel
 
-Ab Version `2026.12.07.4` richtet der Bot im bereits zugeordneten Kanal **📜・rules** ein englisches Welcome-/Rules-Panel mit echten Discord Components V2 ein. Oben stehen **Welcome to Pet Crackers** und rechts **Visit Game**. Darunter folgen das transparente Pet-Crackers-Mini-Banner, Hinweise mit anklickbaren Kanalverweisen und zwei Reihen mit den sieben Info-Buttons.
+Ab Version `2026.12.07.4` richtet der Bot im bereits zugeordneten Kanal **📜・rules** ein englisches Welcome-/Rules-Panel mit echten Discord Components V2 ein. Die überarbeitete Version `2026.12.07.7` fasst das Panel in einer Karte mit violetter Akzentleiste zusammen und ergänzt die sieben Level-Rollen. Oben stehen **Welcome to Pet Crackers** und rechts **Visit Game**. Darunter folgen das neue Pet-Crackers-Banner, ein kurzer Hinweis zum bevorstehenden Spielstart, übersichtliche Gruppen mit anklickbaren Kanalverweisen und zwei Reihen mit den sieben Info-Buttons. Jede Info-Seite bekommt ein eigenes passendes Mini-Banner.
 
 | Button | Inhalt |
 | --- | --- |
 | Visit Game | Antwortet genau mit `Game will be available soon.` |
 | Server Rules | Respekt, sichere Inhalte, passende Kanäle, Fairplay, Meldungen und Teamregeln. |
-| Level Perks | Geplante Meilensteine 10, 25, 50 und 100: Hatchling, Pet Explorer, Star Collector und Cracker Legend. |
+| Level Perks | Sieben Stufen: 1, 5, 10, 25, 50, 75 und 100, mit passenden Rollenfarben und geplanten späteren Belohnungen. |
 | Booster Perks | Custom Role auf Anfrage, Priority Support beim Start des Ticketsystems und geplante kosmetische Spielbelohnungen. |
 | Content Creator | Bewerbung per künftigem Content-Creator-Ticket, mit Profilen, Beispielen und kurzer Vorstellung. |
 | Links | TikTok, YouTube und Roblox Group stehen auf `Placeholder`; Game auf `Coming soon`. |
 | Codes | Verweist auf den vorhandenen Codes-Kanal; noch keine aktiven Spielcodes. |
 | Giveaways | Kurze Anleitung zur Teilnahme und zur Abstimmung eigener Giveaways mit dem Team. |
 
-Button-Antworten sind nur für die klickende Person sichtbar. Der Bot nutzt die importierten Pet-Crackers-Icons, sobald sie verfügbar sind; bis dahin passende Unicode-Emojis. Das Panel wird bei Änderungen in derselben Nachricht aktualisiert und bei einem Neustart nicht erneut gepostet. Die Buttons funktionieren auch nach einem Neustart weiter.
+Button-Antworten sind nur für die klickende Person sichtbar. Der Bot nutzt die importierten Pet-Crackers-Icons, sobald sie verfügbar sind; bis dahin passende Unicode-Emojis. Der Standard-Intent `GuildExpressions` hält den Emoji-Bestand aktuell, auch wenn Icons später gelöscht oder umbenannt werden. Dafür ist kein zusätzlicher Schalter im Developer Portal nötig. Das Panel wird bei Änderungen in derselben Nachricht aktualisiert und bei einem Neustart nicht erneut gepostet. Die Buttons funktionieren auch nach einem Neustart weiter.
 
-Das Panel beschreibt die vorgesehenen Level- und Spielbelohnungen. Es vergibt noch keine XP, Rollen oder In-game-Items, eröffnet keine Tickets und startet keine Giveaways. Der Nutzer legt das Ticketsystem später fest.
+Das Panel beschreibt die vorgesehenen Level- und Spielbelohnungen. Der Bot erstellt die sieben Level-Rollen, vergibt jedoch noch keine XP, weist Mitgliedern keine Level-Rollen zu und verteilt keine In-game-Items. Er eröffnet keine Tickets und startet keine Giveaways. Der Nutzer legt das Ticketsystem später fest.
 
-Der Bot benötigt im Regelkanal **Kanal ansehen**, **Nachrichten senden** und **Nachrichtenverlauf lesen**. Er speichert die zugeordnete Server-, Kanal- und Nachrichten-ID in `%LOCALAPPDATA%\PetCrackersBot\community-panel.json`; das Ergebnis steht in `community-panel-status.json`. Fehlende Rechte oder ein unvollständiges Layout werden später erneut geprüft. Eine manuell gelöschte oder anderweitig verwendete gespeicherte Panel-Nachricht wird nicht automatisch neu erstellt.
+Der Bot benötigt im Regelkanal **Kanal ansehen**, **Nachrichten senden** und **Nachrichtenverlauf lesen**. Er speichert die zugeordnete Server-, Kanal- und Nachrichten-ID in `%LOCALAPPDATA%\PetCrackersBot\community-panel.json`; das Ergebnis steht in `community-panel-status.json`. Ein gültig gespeicherter öffentlicher Regelkanal kann bereits verwendet werden, während andere Kanäle noch auf ihre Einrichtung warten. Ohne gespeicherte Regelkanal-ID oder bei fehlenden Rechten wartet das Panel weiter.
 
-Das Banner liegt dauerhaft unter `assets/panels/community-v1/banner.webp`. [Designvorgaben und Exportdaten](assets/panels/community-v1/README.md).
+Für diese ausdrücklich angeforderte Überarbeitung darf der Bot ein gelöschtes älteres Panel einmal wiederherstellen. Dafür muss Discord eindeutig bestätigen, dass die alte Nachricht nicht mehr existiert. Vor dem Senden gleicht der Bot den Verlauf ab; eine bereits vorhandene eigene Panel-Nachricht wird weiterverwendet. Verbindungsfehler, fehlende Rechte oder ein unvollständiger Verlauf lösen keine Ersatznachricht aus. Nach erfolgreicher Anwendung dieser Überarbeitung werden spätere manuelle Löschungen respektiert.
+
+Die acht neuen Bilder liegen dauerhaft unter `assets/panels/community-v2/`. [Designvorgaben und Exportdaten](assets/panels/community-v2/README.md). Die Bilder der ersten Version bleiben unverändert erhalten.
 
 ## Einmal starten
 
@@ -120,4 +142,4 @@ Der Updater prüft Größe, Dateipfade und Hashes, installiert Pakete anhand der
 
 Die automatischen Prüfungen testen den Wechsel zwischen Bot-Versionen, fehlgeschlagene Starts, Rückkehr zur vorherigen Version und abgewiesene Pakete. Windows-PowerShell-Dateien werden zusätzlich auf Windows geprüft. Eine echte Anmeldung bei Discord benötigt den lokal gespeicherten Token und wird nicht in öffentlichen Tests ausgeführt.
 
-Offizielle Dokumentation: [Discord-Aktivitäten](https://docs.discord.com/developers/events/gateway-events#activity-object), [Windows-Tokenverschlüsselung](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/convertfrom-securestring?view=powershell-5.1), [GitHub-Dateizugriff](https://docs.github.com/en/rest/repos/contents).
+Offizielle Dokumentation: [Discord-Aktivitäten](https://docs.discord.com/developers/events/gateway-events#activity-object), [Discord-Gateway-Intents](https://docs.discord.com/developers/events/gateway#list-of-intents), [Windows-Tokenverschlüsselung](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/convertfrom-securestring?view=powershell-5.1), [GitHub-Dateizugriff](https://docs.github.com/en/rest/repos/contents).

@@ -29,7 +29,7 @@ const CHANNELS = {
   'bug-reports': '200000000000000011', welcome: '200000000000000012',
 };
 const EXPECTED_TOPICS = ['visit_game', 'rules', 'levels', 'boosters', 'creator', 'links', 'codes', 'giveaways'];
-const EXPECTED_BANNER = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-v1/banner.webp';
+const EXPECTED_BANNER = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-v2/banner.webp';
 const clone = value => JSON.parse(JSON.stringify(value));
 
 function componentsOf(payload) {
@@ -60,7 +60,8 @@ function validateV2(payload) {
   const ids = components.filter(x => x.custom_id).map(x => x.custom_id);
   assert.equal(new Set(ids).size, ids.length);
   assert.ok(ids.every(id => id.length <= 100));
-  assert.ok(components.filter(x => x.type === ComponentType.TextDisplay).every(x => x.content.length <= 4000));
+  assert.ok(components.filter(x => x.type === ComponentType.TextDisplay).reduce((total, x) => total + x.content.length, 0) <= 4000,
+    'Discord counts all TextDisplay content toward one 4000-character message limit.');
   assert.deepEqual(payload.allowedMentions?.parse, []);
   return components;
 }
@@ -127,9 +128,12 @@ function makeGuild(id = GUILD_ID) {
       if (channel.fetchError) throw channel.fetchError;
       const messageId = typeof options === 'string' ? options : options?.message;
       if (messageId) {
+        if (channel.returnNullForSaved) return null;
         if (!messages.has(messageId)) throw Object.assign(new Error('Unknown Message'), { code: 10008, status: 404 });
         return messages.get(messageId);
       }
+      if (channel.historyError) throw channel.historyError;
+      if (channel.malformedHistory) return { values: () => [null].values() };
       const rows = [...messages.values()].filter(message => !options?.before || BigInt(message.id) < BigInt(options.before));
       rows.sort((a, b) => BigInt(a.id) > BigInt(b.id) ? -1 : 1);
       return new Collection(rows.slice(0, options?.limit || 50).map(message => [message.id, message]));
@@ -171,6 +175,15 @@ async function writeLayout(env, changes = {}) {
 }
 const run = env => provisionCommunityPanel(env.client, { dataDir: env.dataDir });
 const readState = env => fs.readFile(path.join(env.dataDir, 'community-panel.json'), 'utf8').then(JSON.parse);
+
+async function makeLegacyState(env) {
+  assert.equal((await run(env)).status, 'complete');
+  const state = await readState(env);
+  state.version = 'pet-crackers-panel-1';
+  delete state.repostRevision;
+  await fs.writeFile(path.join(env.dataDir, 'community-panel.json'), JSON.stringify(state));
+  return state;
+}
 
 function makeInteraction(env, topic, changes = {}) {
   const message = env.rules.messages.cache.first();
@@ -244,6 +257,16 @@ test('all eight information routes respond privately and unavailable systems sta
   assert.match(textOf(buildInfoReply('giveaways', { channels: CHANNELS })), new RegExp('<#' + CHANNELS.giveaways + '>'));
 });
 
+test('Level Perks names all seven requested roles and clearly marks automatic leveling inactive', () => {
+  const payload = buildInfoReply('levels');
+  validateV2(payload);
+  const content = textOf(payload);
+  const listedLevels = [...content.matchAll(/\bLevel (\d+)\b/g)].map(match => Number(match[1]));
+  assert.deepEqual(listedLevels, [1, 5, 10, 25, 50, 75, 100]);
+  assert.match(content, /XP|level tracking|automatic leveling/i);
+  assert.match(content, /not active|not live|not enabled|not available|coming soon/i);
+});
+
 test('the panel uses imported custom emoji IDs and still builds correctly without them', () => {
   const emojiIds = { pc_paw: '500000000000000001', pc_book: '500000000000000002', pc_gift: '500000000000000003' };
   const custom = buildWelcomePanel({ channels: CHANNELS, emojiIds });
@@ -314,9 +337,42 @@ test('new imported emoji IDs update only the saved owned panel and preserve unre
   assert.equal(env.rules.messages.cache.get(foreign.id), foreign);
 });
 
-test('incomplete layout, missing permission and a private rules channel cause no message mutations', async t => {
+test('deleted, renamed and unavailable custom emojis fall back cleanly without creating a second panel', async t => {
   const env = await environment(t);
-  await writeLayout(env, { completedVersion: null });
+  const emojiIds = { pc_paw: '500000000000000001', pc_book: '500000000000000002', pc_gift: '500000000000000003' };
+  for (const [name, id] of Object.entries(emojiIds)) env.guild.emojis.cache.set(id, { id, name, available: true, animated: false, managed: false });
+  await fs.writeFile(path.join(env.dataDir, 'emoji-import.json'), JSON.stringify({
+    schema: 1, guildId: GUILD_ID, items: Object.fromEntries(Object.entries(emojiIds).map(([name, id]) => [name, { id }])),
+  }));
+  assert.equal((await run(env)).status, 'complete');
+  const ownedId = (await readState(env)).messageId;
+  for (const id of Object.values(emojiIds)) assert.ok(JSON.stringify(env.rules.messages.cache.get(ownedId).components).includes(id));
+  env.guild.emojis.cache.delete(emojiIds.pc_paw);
+  env.guild.emojis.cache.get(emojiIds.pc_book).name = 'renamed_book';
+  env.guild.emojis.cache.get(emojiIds.pc_gift).available = false;
+  assert.equal((await run(env)).status, 'complete');
+  const current = env.rules.messages.cache.get(ownedId);
+  for (const id of Object.values(emojiIds)) assert.equal(JSON.stringify(current.components).includes(id), false);
+  assert.equal(env.guild.mutations.filter(x => x.method === 'send').length, 1);
+  const interaction = makeInteraction(env, 'rules');
+  assert.equal(await handlePanelInteraction(interaction, { dataDir: env.dataDir }), true);
+  validateV2(interaction.calls.at(-1).payload);
+  for (const id of Object.values(emojiIds)) assert.equal(JSON.stringify(interaction.calls.at(-1).payload).includes(id), false);
+});
+
+test('a saved public rules channel is usable while unrelated channel setup remains incomplete', async t => {
+  const env = await environment(t);
+  await writeLayout(env, { completedVersion: null, channelIds: { rules: CHANNELS.rules } });
+  assert.equal((await run(env)).status, 'complete');
+  assert.deepEqual(env.guild.mutations.map(x => [x.method, x.channelId]), [['send', CHANNELS.rules]]);
+  const interaction = makeInteraction(env, 'rules');
+  assert.equal(await handlePanelInteraction(interaction, { dataDir: env.dataDir }), true);
+  assert.deepEqual(interaction.calls.map(x => x.method), ['defer', 'edit']);
+});
+
+test('a missing rules binding, missing permission and a private rules channel cause no message mutations', async t => {
+  const env = await environment(t);
+  await writeLayout(env, { completedVersion: null, channelIds: {} });
   assert.equal((await run(env)).status, 'pending');
   await writeLayout(env);
   env.guild.members.me.permissions = new PermissionsBitField([P.ViewChannel, P.ReadMessageHistory]);
@@ -348,7 +404,7 @@ test('invalid panel state and conflicting saved guild bindings are never reset t
   assert.equal(env.guild.mutations.length, mutations);
 });
 
-test('a deleted completed panel or failed history lookup is not blindly reposted', async t => {
+test('a deleted current-revision panel or failed history lookup is not blindly reposted', async t => {
   const env = await environment(t);
   assert.equal((await run(env)).status, 'complete');
   env.rules.messages.cache.clear();
@@ -358,6 +414,89 @@ test('a deleted completed panel or failed history lookup is not blindly reposted
   fresh.rules.fetchError = Object.assign(new Error('Permission denied'), { status: 403, code: 50013 });
   assert.equal((await run(fresh)).status, 'pending');
   assert.equal(fresh.guild.mutations.length, 0);
+});
+
+test('the explicit redesign restores one definitively deleted legacy panel and never loops after later deletion', async t => {
+  const env = await environment(t);
+  const legacy = await makeLegacyState(env);
+  env.rules.messages.cache.delete(legacy.messageId);
+  env.guild.beforeMutation = async () => {
+    const saved = await readState(env);
+    assert.equal(saved.repostRevision, PANEL_VERSION, 'The single recreation allowance is consumed before sending.');
+    assert.notEqual(saved.nonce, legacy.nonce, 'The deliberately new message uses a fresh nonce.');
+  };
+  const result = await run(env);
+  assert.equal(result.status, 'complete');
+  const replacement = await readState(env);
+  assert.notEqual(replacement.messageId, legacy.messageId);
+  assert.equal(replacement.repostRevision, PANEL_VERSION);
+  assert.equal(env.rules.messages.cache.size, 1);
+  assert.equal(env.guild.mutations.filter(x => x.method === 'send').length, 2);
+  assert.equal((await run(env)).status, 'complete');
+  env.rules.messages.cache.clear();
+  assert.equal((await run(env)).code, 'PANEL_MESSAGE_UNAVAILABLE');
+  assert.equal(env.guild.mutations.filter(x => x.method === 'send').length, 2);
+});
+
+test('a lost response during the one-time legacy recreation is recovered without another send', async t => {
+  const env = await environment(t);
+  const legacy = await makeLegacyState(env);
+  env.rules.messages.cache.delete(legacy.messageId);
+  env.rules.loseResponseOnce = true;
+  assert.equal((await run(env)).status, 'pending');
+  const attempted = await readState(env);
+  assert.equal(attempted.messageId, null);
+  assert.equal(attempted.repostRevision, PANEL_VERSION);
+  assert.notEqual(attempted.nonce, legacy.nonce);
+  assert.equal(env.rules.messages.cache.size, 1);
+  env.client = makeClient([env.guild]);
+  assert.equal((await run(env)).status, 'complete');
+  const restored = await readState(env);
+  assert.equal(restored.messageId, env.rules.messages.cache.first().id);
+  assert.equal(restored.nonce, attempted.nonce);
+  assert.equal(env.guild.mutations.filter(x => x.method === 'send').length, 2);
+});
+
+test('a recoverable existing panel is adopted before considering a replacement for a deleted legacy ID', async t => {
+  const env = await environment(t);
+  const legacy = await makeLegacyState(env);
+  env.rules.messages.cache.delete(legacy.messageId);
+  const recovered = env.rules.addMessage(buildWelcomePanel({ channels: CHANNELS }));
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal((await readState(env)).messageId, recovered.id);
+  assert.equal((await readState(env)).repostRevision, PANEL_VERSION);
+  assert.equal(env.guild.mutations.filter(x => x.method === 'send').length, 1);
+});
+
+test('permission errors, contradictory deletion responses, timeouts, and a null saved-message response do not authorize legacy recreation', async t => {
+  for (const kind of ['forbidden', 'contradictory', 'timeout', 'null']) {
+    const env = await environment(t);
+    await makeLegacyState(env);
+    const filename = path.join(env.dataDir, 'community-panel.json');
+    const saved = await fs.readFile(filename, 'utf8');
+    if (kind === 'forbidden') env.rules.fetchError = Object.assign(new Error('Forbidden'), { status: 403, code: 50013 });
+    if (kind === 'contradictory') env.rules.fetchError = Object.assign(new Error('Uncertain response'), { status: 403, code: 10008 });
+    if (kind === 'timeout') env.rules.fetchError = Object.assign(new Error('Timeout'), { code: 'ETIMEDOUT' });
+    if (kind === 'null') env.rules.returnNullForSaved = true;
+    assert.equal((await run(env)).status, 'pending');
+    assert.equal(env.guild.mutations.length, 1);
+    assert.equal(await fs.readFile(filename, 'utf8'), saved, 'Uncertain reads must not reset or consume the saved state.');
+  }
+});
+
+test('failed or malformed history after an unknown legacy message never causes a replacement', async t => {
+  for (const kind of ['forbidden', 'malformed']) {
+    const env = await environment(t);
+    const legacy = await makeLegacyState(env);
+    env.rules.messages.cache.delete(legacy.messageId);
+    const filename = path.join(env.dataDir, 'community-panel.json');
+    const saved = await fs.readFile(filename, 'utf8');
+    if (kind === 'forbidden') env.rules.historyError = Object.assign(new Error('Forbidden'), { status: 403, code: 50013 });
+    if (kind === 'malformed') env.rules.malformedHistory = true;
+    assert.equal((await run(env)).status, 'pending');
+    assert.equal(env.guild.mutations.length, 1);
+    assert.equal(await fs.readFile(filename, 'utf8'), saved);
+  }
 });
 
 test('two recoverable owned panels are ambiguous and cannot trigger another post or edit', async t => {
@@ -392,6 +531,9 @@ test('foreign messages, guilds, channels and unknown button IDs receive no respo
     { guildId: OTHER_GUILD_ID }, { channelId: CHANNELS.general },
     { message: { ...ownMessage, author: { id: OTHER_USER_ID } } },
     { message: { ...ownMessage, id: '400000000000000099' } },
+    { message: { ...ownMessage, webhookId: '600000000000000001' } },
+    { message: { ...ownMessage, components: [{}] } },
+    { client: { ...env.client, user: null } },
     { isButton: () => false },
   ];
   for (const change of cases) {
