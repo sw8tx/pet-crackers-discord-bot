@@ -1,0 +1,26 @@
+# Pet Crackers Discord bot
+
+This is the user's NEW bot/update project. Do not edit unrelated old repositories.
+
+## Runtime and credentials
+
+- The Windows installer starts the launcher under the current Windows user.
+- The Discord bot token stays DPAPI-encrypted in `%LOCALAPPDATA%\PetCrackersBot\secrets\discord-token.dpapi`.
+- Credentials must never enter this public repository, release bundles, logs, network update requests, or npm's environment.
+- Bot code is in `bot/`. The installed updater is independent of the versioned bot code.
+- There is no remote terminal/control server and no inbound listening port.
+- Polling of `latest.json` discovers published updates. A downloaded ZIP alone does not mean the user's installation is active.
+
+## Publishing a requested bot change
+
+1. Change the appropriate source under `bot/`.
+2. Keep the bot's `bot-ready`, `bot-offline`, and `bot-stop` IPC protocol intact.
+3. If dependencies changed, regenerate `bot/package-lock.json` with npm. Installation uses `npm ci --ignore-scripts`.
+4. Validate syntax. Run lifecycle tests for updater/lifecycle changes; do not add redundant tests for simple text-only status edits.
+5. Run `node scripts/build-release.cjs <new-unique-version>`, for example `2026.12.07.2`.
+6. Publish the source changes, the NEW immutable `releases/<version>.json`, `bootstrap.json`, and `latest.json` together in one commit to `main`.
+7. Verify the remote `latest.json` hash/version match the published bundle.
+
+Never reuse a release ID for different contents. Never publish only bot source without updating the release pointer: clients would not receive it. A release must have a valid ready acknowledgement before replacing the local current version. Publishing a release confirms availability, not that an offline/unreachable PC installed it. Report that distinction honestly.
+
+Updater/PowerShell changes require a launcher update/reinstallation; ordinary bot changes update automatically. Keep installation and credential state outside the code directory. Do not remove the user's saved token during reinstall or rollback.

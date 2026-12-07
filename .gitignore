@@ -1,0 +1,14 @@
+node_modules/
+.env
+.env.*
+*.dpapi
+*.log
+*.zip
+.token*
+secrets/
+versions/
+current.json
+runner-status.json
+updater.lock
+stop-request.json
+test-output/

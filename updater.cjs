@@ -1,0 +1,615 @@
+'use strict';
+
+const fs = require('node:fs/promises');
+const fsSync = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const crypto = require('node:crypto');
+const { spawn, fork } = require('node:child_process');
+
+const POINTER_URL = 'https://api.github.com/repos/sw8tx/pet-crackers-discord-bot/contents/latest.json?ref=main';
+const RELEASE_ROOT = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/';
+const MAX_BUNDLE_BYTES = 2 * 1024 * 1024;
+const MAX_POINTER_BYTES = 16 * 1024;
+const HASH_RE = /^[a-f0-9]{64}$/;
+const VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const SAFE_PART_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
+
+function failure(code) {
+  const error = new Error(code);
+  error.code = code;
+  return error;
+}
+function sha256(bytes) { return crypto.createHash('sha256').update(bytes).digest('hex'); }
+function parseJson(bytes, code) {
+  try { return JSON.parse(Buffer.isBuffer(bytes) ? bytes.toString('utf8') : bytes); }
+  catch { throw failure(code); }
+}
+function validatePointer(value) {
+  if (!value || value.schema !== 1 || typeof value.version !== 'string' ||
+      !VERSION_RE.test(value.version) || !HASH_RE.test(value.sha256 || '') ||
+      value.bundlePath !== 'releases/' + value.version + '.json' ||
+      !Number.isSafeInteger(value.bytes) || value.bytes < 1 || value.bytes > MAX_BUNDLE_BYTES) {
+    throw failure('INVALID_POINTER');
+  }
+  return value;
+}
+function validateBundle(value) {
+  if (!value || value.schema !== 1 || typeof value.version !== 'string' ||
+      !VERSION_RE.test(value.version) || value.entryPoint !== 'index.cjs' ||
+      !Array.isArray(value.files) || value.files.length < 3 || value.files.length > 100) {
+    throw failure('INVALID_BUNDLE');
+  }
+  const seen = new Set();
+  let total = 0;
+  for (const file of value.files) {
+    if (!file || typeof file.path !== 'string' || typeof file.content !== 'string' ||
+        !HASH_RE.test(file.sha256 || '') || file.path.length > 240) throw failure('INVALID_BUNDLE');
+    const parts = file.path.split('/');
+    if (parts.some(part => !SAFE_PART_RE.test(part) || part === '.' || part === '..' || part.endsWith('.') ||
+        /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(part) ||
+        ['node_modules', 'secrets', 'versions'].includes(part.toLowerCase())) ||
+        file.path.includes('\\') || !/\.(cjs|mjs|js|json|txt|md)$/i.test(file.path) ||
+        ['release.json', 'installed.json', 'current.json', 'runner-status.json'].includes(file.path.toLowerCase()) ||
+        seen.has(file.path.toLowerCase())) throw failure('INVALID_BUNDLE');
+    seen.add(file.path.toLowerCase());
+    const bytes = Buffer.from(file.content, 'utf8');
+    total += bytes.length;
+    if (bytes.length > MAX_BUNDLE_BYTES || total > MAX_BUNDLE_BYTES ||
+        sha256(bytes) !== file.sha256) throw failure('INVALID_BUNDLE');
+  }
+  for (const name of ['index.cjs', 'package.json', 'package-lock.json']) {
+    if (!value.files.some(file => file.path === name)) throw failure('INVALID_BUNDLE');
+  }
+  const packageJson = parseJson(value.files.find(file => file.path === 'package.json').content, 'INVALID_BUNDLE');
+  const lock = parseJson(value.files.find(file => file.path === 'package-lock.json').content, 'INVALID_BUNDLE');
+  if (!packageJson || typeof packageJson !== 'object' || !lock || typeof lock !== 'object' ||
+      ![1, 2, 3].includes(lock.lockfileVersion)) throw failure('INVALID_BUNDLE');
+  return value;
+}
+function cleanEnvironment(source = process.env) {
+  const result = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (key.toUpperCase() !== 'DISCORD_BOT_TOKEN' && value !== undefined) result[key] = value;
+  }
+  return result;
+}
+async function atomicJson(filename, value) {
+  await fs.mkdir(path.dirname(filename), { recursive: true });
+  const temporary = filename + '.' + process.pid + '.' + crypto.randomBytes(6).toString('hex') + '.tmp';
+  try {
+    await fs.writeFile(temporary, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
+    for (let attempt = 0; ; attempt++) {
+      try { await fs.rename(temporary, filename); break; }
+      catch (error) {
+        if (!['EPERM', 'EBUSY', 'EACCES'].includes(error.code) || attempt >= 4) throw error;
+        await new Promise(resolve => setTimeout(resolve, 25 * 2 ** attempt));
+      }
+    }
+  } finally { await fs.unlink(temporary).catch(() => {}); }
+}
+async function readJsonFile(filename, maxBytes = 32768) {
+  const stat = await fs.stat(filename);
+  if (!stat.isFile() || stat.size > maxBytes) throw failure('INVALID_LOCAL_STATE');
+  return parseJson(await fs.readFile(filename), 'INVALID_LOCAL_STATE');
+}
+function isProcessAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return error.code === 'EPERM'; }
+}
+async function readBounded(response, maxBytes) {
+  const declared = Number(response.headers?.get?.('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) throw failure('DOWNLOAD_TOO_LARGE');
+  if (!response.body?.getReader) {
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (bytes.length > maxBytes) throw failure('DOWNLOAD_TOO_LARGE');
+    return bytes;
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    while (true) {
+      const part = await reader.read();
+      if (part.done) break;
+      size += part.value.byteLength;
+      if (size > maxBytes) throw failure('DOWNLOAD_TOO_LARGE');
+      chunks.push(Buffer.from(part.value));
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw error;
+  } finally { reader.releaseLock(); }
+  return Buffer.concat(chunks, size);
+}
+function command(commandPath, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const child = spawn(commandPath, args, {
+      cwd: options.cwd,
+      env: options.env,
+      windowsHide: true,
+      stdio: 'ignore',
+      shell: false,
+    });
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      options.signal?.removeEventListener('abort', abort);
+      if (error) reject(error); else resolve();
+    };
+    const abort = () => { child.kill('SIGTERM'); finish(failure('OPERATION_ABORTED')); };
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM');
+      finish(failure(options.errorCode || 'COMMAND_FAILED'));
+    }, options.timeoutMs || 120000);
+    child.once('error', () => finish(failure(options.errorCode || 'COMMAND_FAILED')));
+    child.once('close', code => finish(code === 0 ? null : failure(options.errorCode || 'COMMAND_FAILED')));
+    options.signal?.addEventListener('abort', abort, { once: true });
+    if (options.signal?.aborted) abort();
+  });
+}
+async function defaultInstall(directory, options) {
+  const args = ['ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund'];
+  if (process.platform === 'win32') {
+    const npmCli = path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
+    if (!fsSync.existsSync(npmCli)) throw failure('NPM_NOT_FOUND');
+    return command(process.execPath, [npmCli, ...args], { ...options, cwd: directory, errorCode: 'INSTALL_FAILED' });
+  }
+  return command('npm', args, { ...options, cwd: directory, errorCode: 'INSTALL_FAILED' });
+}
+function defaultDataDir() {
+  const parent = process.env.LOCALAPPDATA || path.join(os.homedir(), '.local', 'share');
+  return process.env.PET_CRACKERS_DATA_DIR || path.join(parent, 'PetCrackersBot');
+}
+
+class BotUpdater {
+  constructor(options = {}) {
+    this.dataDir = path.resolve(options.dataDir || defaultDataDir());
+    this.bootstrapPath = path.resolve(options.bootstrapPath || path.join(__dirname, 'bootstrap.json'));
+    this.token = options.token === undefined ? (process.env.DISCORD_BOT_TOKEN || '').trim() : options.token;
+    this.baseEnvironment = cleanEnvironment(options.environment || process.env);
+    this.fetchImpl = options.fetchImpl || globalThis.fetch;
+    this.install = options.install || defaultInstall;
+    this.writeCurrent = options.writeCurrent || (value => atomicJson(path.join(this.dataDir, 'current.json'), value));
+    this.forkImpl = options.forkImpl || fork;
+    this.logger = options.logger || (message => console.log('[Pet Crackers] ' + message));
+    this.pollMs = options.pollMs || 180000;
+    this.readyTimeoutMs = options.readyTimeoutMs || 60000;
+    this.stopTimeoutMs = options.stopTimeoutMs || 7000;
+    this.crashBaseMs = options.crashBaseMs || 5000;
+    this.crashMaxMs = options.crashMaxMs || 60000;
+    this.stopPollMs = options.stopPollMs || 1000;
+    this.startedAt = new Date().toISOString();
+    this.abortController = new AbortController();
+    this.current = null;
+    this.record = null;
+    this.blocked = new Set();
+    this.stopping = false;
+    this.transitioning = false;
+    this.crashCount = 0;
+    this.checkFailures = 0;
+    this.statusWrites = Promise.resolve();
+    this.status = {
+      schema: 1, state: 'starting', pid: process.pid, botPid: null, version: null,
+      targetVersion: null, discordConnected: false, updatedAt: this.startedAt,
+      lastCheckAt: null, nextCheckAt: null, lastError: null,
+    };
+  }
+  log(message) {
+    // All callers pass fixed lifecycle messages; bot stdout/stderr is not forwarded.
+    this.logger(message);
+  }
+  setStatus(update) {
+    Object.assign(this.status, update, { updatedAt: new Date().toISOString() });
+    const snapshot = { ...this.status };
+    this.statusWrites = this.statusWrites
+      .catch(() => {})
+      .then(() => atomicJson(path.join(this.dataDir, 'runner-status.json'), snapshot))
+      .catch(() => { this.log('Statusdatei konnte nicht geschrieben werden.'); });
+    return this.statusWrites;
+  }
+  settledState() {
+    return this.record && !this.record.exited && this.record.connected ? 'online' : 'offline';
+  }
+  async acquireLock() {
+    await fs.mkdir(path.join(this.dataDir, 'versions'), { recursive: true });
+    this.lockNonce = crypto.randomBytes(16).toString('hex');
+    const filename = path.join(this.dataDir, 'updater.lock');
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const handle = await fs.open(filename, 'wx', 0o600);
+        await handle.writeFile(JSON.stringify({ pid: process.pid, startedAt: this.startedAt, nonce: this.lockNonce }));
+        await handle.close();
+        this.hasLock = true;
+        return;
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw failure('LOCK_FAILED');
+        let previous;
+        try { previous = await readJsonFile(filename, 4096); }
+        catch { throw failure('LOCK_INVALID'); }
+        if (isProcessAlive(previous.pid)) throw failure('ALREADY_RUNNING');
+        await fs.unlink(filename).catch(() => {});
+      }
+    }
+    throw failure('LOCK_FAILED');
+  }
+  async releaseLock() {
+    if (!this.hasLock) return;
+    const filename = path.join(this.dataDir, 'updater.lock');
+    try {
+      const lock = await readJsonFile(filename, 4096);
+      if (lock.pid === process.pid && lock.nonce === this.lockNonce) await fs.unlink(filename);
+    } catch {}
+    this.hasLock = false;
+  }
+  async loadBlocked() {
+    try {
+      const value = await readJsonFile(path.join(this.dataDir, 'blocked-releases.json'));
+      if (Array.isArray(value.sha256)) this.blocked = new Set(value.sha256.filter(hash => HASH_RE.test(hash)).slice(-20));
+    } catch {}
+  }
+  async blockRelease(hash) {
+    if (!HASH_RE.test(hash)) return;
+    this.blocked.add(hash);
+    this.blocked = new Set([...this.blocked].slice(-20));
+    await atomicJson(path.join(this.dataDir, 'blocked-releases.json'), { schema: 1, sha256: [...this.blocked] });
+  }
+  async fetchBytes(url, maxBytes) {
+    const releasePath = url.startsWith(RELEASE_ROOT) ? url.slice(RELEASE_ROOT.length) : '';
+    if (url !== POINTER_URL && !/^releases\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.json$/.test(releasePath)) throw failure('UNSAFE_DOWNLOAD_URL');
+    const response = await this.fetchImpl(url, {
+      method: 'GET', redirect: 'error',
+      headers: { Accept: 'application/vnd.github.raw+json', 'User-Agent': 'PetCrackersBot-Updater/1' },
+      signal: AbortSignal.any([this.abortController.signal, AbortSignal.timeout(20000)]),
+    });
+    if (response.url && response.url !== url) throw failure('UNSAFE_DOWNLOAD_URL');
+    if (!response.ok) throw failure(response.status === 403 || response.status === 429 ? 'UPDATE_RATE_LIMITED' : 'UPDATE_UNAVAILABLE');
+    return readBounded(response, maxBytes);
+  }
+  async verifyInstalled(hash) {
+    if (!HASH_RE.test(hash)) throw failure('INVALID_LOCAL_STATE');
+    const directory = path.join(this.dataDir, 'versions', hash);
+    const bytes = await fs.readFile(path.join(directory, 'release.json'));
+    if (bytes.length > MAX_BUNDLE_BYTES || sha256(bytes) !== hash) throw failure('INVALID_LOCAL_STATE');
+    const bundle = validateBundle(parseJson(bytes, 'INVALID_BUNDLE'));
+    const installed = await readJsonFile(path.join(directory, 'installed.json'), 4096);
+    if (installed.sha256 !== hash) throw failure('INVALID_LOCAL_STATE');
+    for (const file of bundle.files) {
+      const filename = path.join(directory, ...file.path.split('/'));
+      const stat = await fs.lstat(filename);
+      if (!stat.isFile() || stat.isSymbolicLink() || sha256(await fs.readFile(filename)) !== file.sha256) {
+        throw failure('INVALID_LOCAL_STATE');
+      }
+    }
+    const dependencies = parseJson(bundle.files.find(file => file.path === 'package.json').content, 'INVALID_BUNDLE').dependencies;
+    if (dependencies && Object.keys(dependencies).length && !(await fs.stat(path.join(directory, 'node_modules')).catch(() => null))?.isDirectory()) {
+      throw failure('INVALID_LOCAL_STATE');
+    }
+    return { version: bundle.version, sha256: hash, directory, entryPoint: bundle.entryPoint };
+  }
+  async stageBundle(bytes, pointer = null) {
+    if (bytes.length > MAX_BUNDLE_BYTES) throw failure('INVALID_BUNDLE');
+    const hash = sha256(bytes);
+    if (pointer && (hash !== pointer.sha256 || bytes.length !== pointer.bytes)) throw failure('INVALID_BUNDLE');
+    const bundle = validateBundle(parseJson(bytes, 'INVALID_BUNDLE'));
+    if (pointer && bundle.version !== pointer.version) throw failure('INVALID_BUNDLE');
+    try { return await this.verifyInstalled(hash); } catch {}
+    const directory = path.join(this.dataDir, 'versions', hash);
+    const stage = path.join(this.dataDir, 'versions', 'staging-' + crypto.randomBytes(10).toString('hex'));
+    await fs.mkdir(stage, { recursive: true });
+    try {
+      for (const file of bundle.files) {
+        const filename = path.join(stage, ...file.path.split('/'));
+        await fs.mkdir(path.dirname(filename), { recursive: true });
+        await fs.writeFile(filename, file.content, { encoding: 'utf8', mode: 0o600 });
+      }
+      for (const file of bundle.files.filter(file => /\.(cjs|mjs|js)$/i.test(file.path))) {
+        await command(process.execPath, ['--check', path.join(stage, ...file.path.split('/'))], {
+          cwd: stage, env: this.baseEnvironment, signal: this.abortController.signal,
+          timeoutMs: 20000, errorCode: 'INVALID_BUNDLE',
+        });
+      }
+      if (this.stopping) throw failure('OPERATION_ABORTED');
+      await this.install(stage, { env: { ...this.baseEnvironment }, signal: this.abortController.signal });
+      if (this.stopping) throw failure('OPERATION_ABORTED');
+      await fs.writeFile(path.join(stage, 'release.json'), bytes, { mode: 0o600 });
+      await atomicJson(path.join(stage, 'installed.json'), { schema: 1, sha256: hash, installedAt: new Date().toISOString() });
+      // Only a directory derived from this validated hash is replaced. Never touch secrets.
+      await fs.rm(directory, { recursive: true, force: true });
+      await fs.rename(stage, directory);
+      return { version: bundle.version, sha256: hash, directory, entryPoint: bundle.entryPoint };
+    } finally { await fs.rm(stage, { recursive: true, force: true }).catch(() => {}); }
+  }
+  async loadCurrent() {
+    try {
+      const saved = await readJsonFile(path.join(this.dataDir, 'current.json'), 4096);
+      if (saved.schema !== 1) return null;
+      const release = await this.verifyInstalled(saved.sha256);
+      if (release.version !== saved.version) return null;
+      return release;
+    } catch { return null; }
+  }
+  async launch(release) {
+    if (this.stopping) throw failure('OPERATION_ABORTED');
+    const child = this.forkImpl(path.join(release.directory, release.entryPoint), [], {
+      cwd: release.directory,
+      env: { ...this.baseEnvironment, DISCORD_BOT_TOKEN: this.token },
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    });
+    const record = {
+      child, release, expectedStop: false, exited: false, connected: false,
+      beganAt: Date.now(), exitCode: null,
+    };
+    this.record = record;
+    void this.setStatus({ state: 'starting', botPid: child.pid || null, targetVersion: release.version, discordConnected: false });
+    // Drain output without logging it: a future release cannot accidentally print its token into updater logs.
+    child.stdout?.resume();
+    child.stderr?.resume();
+    record.closed = new Promise(resolve => { record.resolveClosed = resolve; });
+    const ready = new Promise((resolve, reject) => {
+      record.readyResolve = resolve;
+      record.readyReject = reject;
+      record.readyTimer = setTimeout(() => reject(failure('BOT_READY_TIMEOUT')), this.readyTimeoutMs);
+    });
+    child.on('message', message => {
+      if (record.exited || record.expectedStop || this.stopping || this.record !== record) return;
+      if (message?.type === 'bot-ready') {
+        record.connected = true;
+        clearTimeout(record.readyTimer);
+        record.readyResolve();
+        if (!this.transitioning) this.setStatus({ state: 'online', discordConnected: true, botPid: child.pid || null, lastError: null });
+      } else if (message?.type === 'bot-offline') {
+        record.connected = false;
+        this.setStatus({ state: 'offline', discordConnected: false });
+      }
+    });
+    child.once('error', () => record.readyReject(failure('BOT_START_FAILED')));
+    child.once('close', code => {
+      clearTimeout(record.readyTimer);
+      record.exited = true;
+      record.connected = false;
+      record.exitCode = code;
+      record.readyReject(failure(code === 78 ? 'TOKEN_REJECTED' : 'BOT_EXITED'));
+      record.resolveClosed();
+      if (this.record === record && !record.expectedStop && !this.stopping) {
+        this.setStatus({ state: 'offline', botPid: null, discordConnected: false, lastError: code === 78 ? 'TOKEN_REJECTED' : 'BOT_EXITED' });
+        if (!this.transitioning && code !== 78) this.scheduleRecovery(record);
+      }
+    });
+    try {
+      await ready;
+      if (record.exited || this.stopping) throw failure('BOT_EXITED');
+      return record;
+    } catch (error) {
+      await this.stopRecord(record);
+      throw error;
+    }
+  }
+  async stopRecord(record) {
+    if (!record || record.exited) return;
+    record.expectedStop = true;
+    clearTimeout(record.readyTimer);
+    record.readyReject?.(failure('OPERATION_ABORTED'));
+    try {
+      if (record.child.connected) record.child.send({ type: 'bot-stop' }, () => {});
+      else record.child.kill('SIGTERM');
+    } catch { record.child.kill('SIGTERM'); }
+    let timer;
+    await Promise.race([
+      record.closed,
+      new Promise(resolve => { timer = setTimeout(resolve, this.stopTimeoutMs); }),
+    ]);
+    clearTimeout(timer);
+    if (!record.exited) {
+      record.child.kill('SIGKILL');
+      let forcedTimer;
+      await Promise.race([
+        record.closed,
+        new Promise(resolve => { forcedTimer = setTimeout(resolve, 1000); }),
+      ]);
+      clearTimeout(forcedTimer);
+    }
+  }
+  async activate(release, { update = true } = {}) {
+    while (this.transitioning && !this.stopping) await new Promise(resolve => setTimeout(resolve, 25));
+    if (this.stopping) return false;
+    const previous = this.current;
+    this.transitioning = true;
+    clearTimeout(this.recoveryTimer);
+    this.recoveryTimer = null;
+    await this.setStatus({ state: 'restarting', targetVersion: release.version, lastError: null });
+    await this.stopRecord(this.record);
+    try {
+      const record = await this.launch(release);
+      if (this.stopping || record.exited) throw failure('BOT_EXITED');
+      await this.writeCurrent({
+        schema: 1, version: release.version, sha256: release.sha256, activatedAt: new Date().toISOString(),
+      });
+      if (this.stopping) return false;
+      if (record.exited) throw failure('BOT_EXITED');
+      this.current = release;
+      await this.setStatus({
+        state: record.connected ? 'online' : 'offline', version: release.version,
+        targetVersion: null, botPid: record.child.pid || null,
+        discordConnected: record.connected, lastError: null,
+      });
+      this.log('Bot-Version ' + release.version + ' verbunden.');
+      return true;
+    } catch (error) {
+      if (this.stopping) return false;
+      await this.stopRecord(this.record);
+      if (update) await this.blockRelease(release.sha256).catch(() => this.log('Fehlgeschlagene Version konnte nicht dauerhaft markiert werden.'));
+      this.current = previous;
+      await this.setStatus({
+        state: previous && update ? 'rollback' : 'error', targetVersion: null,
+        version: previous?.version || null, botPid: null, discordConnected: false,
+        lastError: error.code === 'TOKEN_REJECTED' ? 'TOKEN_REJECTED' : 'BOT_START_FAILED',
+      });
+      if (previous && update) {
+        let rollbackStateSaved = true;
+        await this.writeCurrent({
+          schema: 1, version: previous.version, sha256: previous.sha256, activatedAt: new Date().toISOString(),
+        }).catch(() => { rollbackStateSaved = false; });
+        this.log('Neue Version konnte nicht starten. Vorherige Version wird wiederhergestellt.');
+        try {
+          const restored = await this.launch(previous);
+          await this.setStatus({
+            state: restored.connected ? 'online' : 'offline', version: previous.version,
+            targetVersion: null, botPid: restored.child.pid || null,
+            discordConnected: restored.connected, lastError: rollbackStateSaved ? 'UPDATE_ROLLED_BACK' : 'STATE_WRITE_FAILED',
+          });
+        } catch { this.scheduleRecovery(null); }
+      } else if (error.code !== 'TOKEN_REJECTED') {
+        this.current = previous || release;
+        this.scheduleRecovery(null);
+      }
+      return false;
+    } finally {
+      this.transitioning = false;
+      if (!this.stopping && this.current && this.record?.exited &&
+          !this.recoveryTimer && this.record.exitCode !== 78) this.scheduleRecovery(this.record);
+    }
+  }
+  scheduleRecovery(record) {
+    if (this.stopping || this.recoveryTimer || !this.current) return;
+    if (record && Date.now() - record.beganAt > 60000) this.crashCount = 0;
+    const delay = Math.min(this.crashBaseMs * 2 ** Math.min(this.crashCount++, 8), this.crashMaxMs);
+    this.setStatus({ state: 'recovering', discordConnected: false, botPid: null });
+    this.recoveryTimer = setTimeout(async () => {
+      this.recoveryTimer = null;
+      if (this.stopping) return;
+      if (this.transitioning) { this.scheduleRecovery(null); return; }
+      this.transitioning = true;
+      try {
+        const ready = await this.launch(this.current);
+        await this.setStatus({
+          state: 'online', version: this.current.version, targetVersion: null,
+          botPid: ready.child.pid || null, discordConnected: true, lastError: null,
+        });
+      } catch (error) {
+        await this.setStatus({ state: 'error', targetVersion: null, botPid: null, discordConnected: false, lastError: error.code === 'TOKEN_REJECTED' ? 'TOKEN_REJECTED' : 'BOT_START_FAILED' });
+        if (error.code !== 'TOKEN_REJECTED') this.scheduleRecovery(null);
+      } finally {
+        this.transitioning = false;
+        if (!this.stopping && this.current && this.record?.exited &&
+            !this.recoveryTimer && this.record.exitCode !== 78) this.scheduleRecovery(this.record);
+      }
+    }, delay);
+  }
+  async checkForUpdate() {
+    if (this.stopping) return { status: 'stopped' };
+    if (this.checkPromise) return this.checkPromise;
+    this.checkPromise = this.performUpdateCheck();
+    try { return await this.checkPromise; }
+    finally { this.checkPromise = null; }
+  }
+  async performUpdateCheck() {
+    let pointer;
+    await this.setStatus({ lastCheckAt: new Date().toISOString() });
+    try {
+      pointer = validatePointer(parseJson(await this.fetchBytes(POINTER_URL, MAX_POINTER_BYTES), 'INVALID_POINTER'));
+      this.checkFailures = 0;
+      if (this.stopping) return { status: 'stopped' };
+      if (pointer.sha256 === this.current?.sha256) return { status: 'unchanged', version: this.current.version };
+      if (this.blocked.has(pointer.sha256)) return { status: 'blocked', version: this.current?.version || null };
+      await this.setStatus({ state: 'preparing', targetVersion: pointer.version, lastError: null });
+      const bytes = await this.fetchBytes(RELEASE_ROOT + pointer.bundlePath, pointer.bytes);
+      const release = await this.stageBundle(bytes, pointer);
+      if (this.stopping) return { status: 'stopped' };
+      const activated = await this.activate(release, { update: true });
+      return { status: activated ? 'updated' : 'rolled-back', version: this.current?.version || null };
+    } catch (error) {
+      if (this.stopping) return { status: 'stopped' };
+      this.checkFailures++;
+      if (pointer && error.code === 'INVALID_BUNDLE') {
+        await this.blockRelease(pointer.sha256).catch(() => this.log('Fehlgeschlagene Version konnte nicht dauerhaft markiert werden.'));
+      }
+      await this.setStatus({
+        state: this.settledState(), targetVersion: null,
+        lastError: ['INVALID_BUNDLE', 'INVALID_POINTER', 'UPDATE_RATE_LIMITED'].includes(error.code) ? error.code : 'UPDATE_CHECK_FAILED',
+      });
+      this.log('Update derzeit nicht verfuegbar. Vorhandene Version bleibt erhalten.');
+      return { status: 'error', version: this.current?.version || null };
+    }
+  }
+  scheduleCheck(delay) {
+    if (this.stopping) return;
+    clearTimeout(this.pollTimer);
+    this.setStatus({ nextCheckAt: new Date(Date.now() + delay).toISOString() });
+    this.pollTimer = setTimeout(async () => {
+      await this.checkForUpdate();
+      const next = Math.min(this.pollMs * 2 ** Math.min(this.checkFailures, 4), 30 * 60 * 1000);
+      this.scheduleCheck(next);
+    }, delay);
+  }
+  async checkStopRequest() {
+    if (this.stopping) return;
+    const filename = path.join(this.dataDir, 'stop-request.json');
+    try {
+      const request = await readJsonFile(filename, 4096);
+      if (request.pid !== process.pid) return;
+      await fs.unlink(filename).catch(() => {});
+      await this.stop();
+    } catch {}
+  }
+  async start({ watch = true } = {}) {
+    if (typeof this.token !== 'string' || !this.token.trim() || /\s/.test(this.token)) throw failure('TOKEN_MISSING');
+    await this.acquireLock();
+    await this.setStatus({ state: 'starting' });
+    this.stopPollTimer = setInterval(() => { void this.checkStopRequest(); }, this.stopPollMs);
+    try {
+      await this.loadBlocked();
+      let release = await this.loadCurrent();
+      if (!release) {
+        const bootstrap = await fs.readFile(this.bootstrapPath);
+        release = await this.stageBundle(bootstrap);
+      }
+      this.current = release;
+      await this.activate(release, { update: false });
+      if (watch && !this.stopping) this.scheduleCheck(0);
+      return this;
+    } catch (error) {
+      await this.setStatus({ state: 'error', lastError: error.code || 'START_FAILED' });
+      await this.stop();
+      throw failure(error.code || 'START_FAILED');
+    }
+  }
+  async stop() {
+    if (this.stopPromise) return this.stopPromise;
+    this.stopPromise = this.performStop();
+    return this.stopPromise;
+  }
+  async performStop() {
+    this.stopping = true;
+    clearTimeout(this.pollTimer);
+    clearTimeout(this.recoveryTimer);
+    clearInterval(this.stopPollTimer);
+    this.abortController.abort();
+    await this.setStatus({ state: 'stopping', nextCheckAt: null });
+    await this.stopRecord(this.record);
+    await this.setStatus({ state: 'stopped', botPid: null, discordConnected: false, targetVersion: null });
+    await this.releaseLock();
+    this.token = '';
+  }
+}
+
+async function main() {
+  const updater = new BotUpdater();
+  process.on('SIGINT', () => { void updater.stop(); });
+  process.on('SIGTERM', () => { void updater.stop(); });
+  try { await updater.start(); }
+  catch (error) {
+    const code = error.code || 'START_FAILED';
+    console.error('[Pet Crackers] Start fehlgeschlagen: ' + code);
+    process.exitCode = code === 'TOKEN_MISSING' || code === 'TOKEN_REJECTED' ? 78 : 1;
+  }
+}
+module.exports = {
+  BotUpdater, validateBundle, validatePointer, sha256, cleanEnvironment,
+  POINTER_URL, RELEASE_ROOT, MAX_BUNDLE_BYTES,
+};
+if (require.main === module) void main();

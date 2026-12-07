@@ -1,2 +1,71 @@
-# pet-crackers-discord-bot
-Pet Crackers Discord bot with automatic updates. Bot tokens stay encrypted on the local computer.
+# Pet Crackers Discord Bot
+
+Status: **🐾 Playing Pet Crackers**
+
+Dieses neue Projekt verbindet den Bot mit einem automatischen Updater. Der Discord-Token wird einmal auf deinem Windows-PC hinterlegt und bleibt bei Code-Updates erhalten. Für Updates ist kein GitHub-Token erforderlich.
+
+## Einmal starten
+
+1. [Aktuelle ZIP herunterladen](https://github.com/sw8tx/pet-crackers-discord-bot/archive/refs/heads/main.zip) und vollständig entpacken.
+2. **START-WINDOWS.bat** ausführen. Node.js ab 22.12 einschließlich npm muss installiert sein.
+3. Ein bereits gespeicherter Token wird übernommen, wenn die alte `.token.dpapi` im gleichen Ordner liegt oder eine eindeutig zuordenbare laufende Vorgängerversion gefunden wird. Andernfalls den offiziellen Discord-Bot-Token einmal verdeckt eingeben.
+
+Die Einrichtung kopiert den Launcher in einen festen Ordner, startet ihn im Hintergrund und legt einen Autostart für dein Windows-Konto an. VS Code und das ursprüngliche Terminal müssen danach nicht geöffnet bleiben. Das Programm startet nach deiner Windows-Anmeldung wieder. Der PC muss eingeschaltet, wach und mit dem Internet verbunden sein.
+
+Die vorhandene Discord-App muss bereits auf dem gewünschten Server installiert sein. Dieses Programm erzeugt keine neue Discord-App und fügt sich nicht selbst einem Server hinzu.
+
+## Danach: Änderungen hier beauftragen
+
+Änderungen werden in diesem Repository veröffentlicht. Der laufende Updater prüft ungefähr alle drei Minuten auf eine neue Version. Download und Vorbereitung erfolgen, während die bisherige Version weiterläuft. Anschließend wird nur dieser Bot neu gestartet.
+
+Der Updater akzeptiert die neue Version erst, nachdem sie ihre Discord-Verbindung bestätigt. Schlägt der Start fehl, startet er die vorherige funktionierende Version wieder. Eine fehlgeschlagene Version wird nicht immer wieder automatisch ausprobiert. Bei Netzwerk- oder GitHub-Problemen bleibt die laufende Version aktiv; Update-Prüfungen werden mit Wartezeit wiederholt.
+
+**Die einmalige Einrichtung auf dem PC ist erforderlich.** Das bloße Herunterladen einer ZIP oder Veröffentlichen eines Updates startet keinen Bot. Die Veröffentlichung kann aus dem Chat geprüft werden; ohne gesonderten Gerätezugang ist der aktuelle Zustand deines PCs hier nicht sichtbar.
+
+## Token und Daten
+
+Der Token liegt verschlüsselt unter:
+
+```text
+%LOCALAPPDATA%\PetCrackersBot\secrets\discord-token.dpapi
+```
+
+Windows DPAPI bindet die Verschlüsselung an dein Windows-Konto. Die Datei bleibt außerhalb der wechselnden Bot-Versionen. Du musst den Token bei normalen Updates und Neustarts nicht erneut eingeben. Ein anderes Windows-Konto, ein anderer Rechner oder ein zurückgesetzter Discord-Token kann eine erneute Einrichtung erfordern.
+
+Token und private Konfiguration gehören niemals in dieses öffentliche Repository. Der Updater sendet den Token nicht an GitHub und reicht ihn nicht an npm weiter. Nur der gestartete Bot-Prozess erhält ihn für die Anmeldung bei Discord.
+
+## Steuerung
+
+- **STATUS-WINDOWS.bat:** aktuellen lokalen Status anzeigen.
+- **STOP-WINDOWS.bat:** den verwalteten Bot beenden. Der Windows-Autostart bleibt bestehen.
+- **TOKEN-AENDERN.bat:** einen zurückgesetzten/neuen Token ausdrücklich ersetzen.
+- **START-WINDOWS.bat:** Einrichtung erneut ausführen beziehungsweise den verwalteten Launcher starten.
+
+Normale Bot-Updates benötigen keine dieser Dateien erneut. Änderungen am installierten Launcher selbst erfordern eine erneute Einrichtung; neue Bot-Funktionen und Statusänderungen werden über die Versionen automatisch verteilt.
+
+## Aufbau für die Entwicklung
+
+- `bot/`: eigentlicher Bot und gesperrte Paketversionen.
+- `updater.cjs`: unabhängiger Hintergrund-Updater und Prozessüberwachung.
+- `bootstrap.json`: vollständige Startversion für eine neue Installation.
+- `releases/`: unveränderliche, mit SHA-256 geprüfte Versionspakete.
+- `latest.json`: aktuell freigegebene Version.
+- `scripts/build-release.cjs`: Versionspaket und Zeiger erzeugen.
+
+Beispiel für eine neue Version:
+
+```sh
+npm run check
+npm test
+node scripts/build-release.cjs 2026.12.07.2
+```
+
+Danach Quellcode, neues Versionspaket, `bootstrap.json` und `latest.json` gemeinsam in einem Commit veröffentlichen. Gleiche Versionsnummern dürfen nicht mit anderen Inhalten überschrieben werden. Details stehen in `AGENTS.md`.
+
+Der Updater prüft Größe, Dateipfade und Hashes, installiert Pakete anhand der Lockdatei ohne Installationsskripte und wartet auf eine echte Ready-Meldung des Bot-Prozesses. Ein Hash prüft die Konsistenz des Pakets; die Quelle wird über HTTPS und den festen GitHub-Repository-Pfad festgelegt.
+
+## Prüfung
+
+Die automatischen Prüfungen testen den Wechsel zwischen Bot-Versionen, fehlgeschlagene Starts, Rückkehr zur vorherigen Version und abgewiesene Pakete. Windows-PowerShell-Dateien werden zusätzlich auf Windows geprüft. Eine echte Anmeldung bei Discord benötigt den lokal gespeicherten Token und wird nicht in öffentlichen Tests ausgeführt.
+
+Offizielle Dokumentation: [Discord-Aktivitäten](https://docs.discord.com/developers/events/gateway-events#activity-object), [Windows-Tokenverschlüsselung](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/convertfrom-securestring?view=powershell-5.1), [GitHub-Dateizugriff](https://docs.github.com/en/rest/repos/contents).
