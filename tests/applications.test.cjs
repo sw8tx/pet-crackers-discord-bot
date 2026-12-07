@@ -236,8 +236,15 @@ function makeClient(guilds) {
 function makeGuild() {
   const guild = makeBaseGuild();
   guild.ownerId = SECOND_ADMIN_ID;
+  guild.administrators = new Set([SECOND_ADMIN_ID]);
+  guild.authorityReads = [];
+  guild.fetch = async () => {
+    guild.ioGuard?.(); guild.authorityReads.push('guild');
+    if (guild.authorityError) throw guild.authorityError;
+    return { id: guild.id, ownerId: guild.currentOwnerId ?? guild.ownerId };
+  };
   const roles = guild.roles.cache;
-  Object.assign(guild.roles.everyone, { name: '@everyone', managed: false, position: 0 });
+  Object.assign(guild.roles.everyone, { name: '@everyone', managed: false, position: 0, guild });
   let nextRole = 500000000000000000n;
   guild.addRole = (name, permissions = 0n, extra = {}) => {
     const role = { id: (++nextRole).toString(), name, permissions: new PermissionsBitField(permissions), managed: false,
@@ -272,9 +279,10 @@ function makeGuild() {
     assert.equal(options.force, true, 'Role grants must be confirmed by an uncached member fetch.');
     assert.equal(options.cache, false);
     const id = options.user;
+    if (guild.unknownMembers?.has(id)) throw Object.assign(new Error('Unknown Member'), { code: 10007, status: 404 });
     if (!members.has(id)) {
       const membership = new Collection();
-      const member = { id, guild, roles: { cache: membership, add: async roleId => {
+      const member = { id, guild, user: { id, bot: false }, roles: { cache: membership, add: async roleId => {
         guild.ioGuard?.();
         await guild.beforeRoleAdd?.();
         assert.equal(typeof roleId, 'string', 'Only a single-role PUT is permitted.');
@@ -293,6 +301,7 @@ function makeGuild() {
       } } };
       members.set(id, member);
     }
+    members.get(id).permissions = new PermissionsBitField(guild.administrators.has(id) ? P.Administrator : 0n);
     return members.get(id);
   };
   guild.memberRecords = members;
@@ -360,6 +369,16 @@ function privateInteraction(env, record, route, changes = {}) {
     message: channel.messages.cache.get(record.messageId), ...changes });
 }
 function allText(interaction) { return interaction.calls.map(call => messageText(call.payload)).join('\n'); }
+async function decisionEvent(env, record, action, changes = {}) {
+  if (action === 'approve') return privateInteraction(env, record, action, { ...administrator, ...changes });
+  const opened = privateInteraction(env, record, 'decline', { ...administrator, ...changes });
+  await handle(env, opened);
+  const modal = opened.calls.find(call => call.method === 'modal').payload;
+  return privateInteraction(env, record, 'unused', { ...administrator, ...changes, customId: modal.custom_id,
+    isButton: () => false, isModalSubmit: () => true,
+    fields: new ModalSubmitFields([{ type: ComponentType.Label, component: { type: ComponentType.TextInput,
+      customId: 'reason', value: 'A new team decision requires current reviewer authority.' } }]) });
+}
 
 test('real SDK application components are flat, bounded, English and use genuine Label modals', () => {
   const panel = buildApplicationPanel();
@@ -609,6 +628,7 @@ test('application grants recheck authoritative channel permissions after the mem
     const fetchMember = env.guild.members.fetch;
     env.guild.members.fetch = async options => {
       const member = await fetchMember(options);
+      if (options.user !== record.userId) return member;
       const roleId = (await readState(env)).roleIds.tester;
       assert.ok(roleId);
       if (failure === 'new-overwrite') channel.permissionOverwrites.cache.set(roleId, {
@@ -641,6 +661,7 @@ test('application grants reject guild privilege and hierarchy changes during mem
     const fetchMember = env.guild.members.fetch;
     env.guild.members.fetch = async options => {
       const member = await fetchMember(options);
+      if (options.user !== record.userId) return member;
       if (change === 'privilege') target.permissions.add(P.Administrator); else target.position = 101;
       return member;
     };
@@ -891,4 +912,93 @@ test('a pre-index record from a failed reservation cannot resurrect after its bo
   assert.notEqual(replacement.nonce, id);
   assert.equal(creates(env).length, 1);
   assert.equal((await readRecord(env, id)).status, 'preparing');
+});
+
+test('new application decisions reject administrator revocation during source reads, unknown members and uncertain authority', async t => {
+  for (const action of ['approve', 'decline']) for (const failure of ['revoked', 'unknown-member', 'uncertain']) {
+    const env = await prepared(t);
+    const record = await application(env);
+    const event = await decisionEvent(env, record, action);
+    const channel = env.guild.channels.cache.get(record.channelId);
+    const fetch = channel.messages.fetch;
+    let sourceRead = false;
+    channel.messages.fetch = async options => {
+      const message = await fetch(options);
+      sourceRead = true;
+      if (failure === 'revoked') {
+        env.guild.currentOwnerId = USER_ID;
+        env.guild.administrators.delete(SECOND_ADMIN_ID);
+      }
+      return message;
+    };
+    if (failure === 'unknown-member') env.guild.unknownMembers = new Set([SECOND_ADMIN_ID]);
+    if (failure === 'uncertain') env.guild.authorityError = Object.assign(new Error('PRIVATE_AUTHORITY_RESPONSE'), { code: 'ECONNRESET' });
+    const mutations = env.guild.mutations.length;
+    env.guild.ioGuard = () => assert.equal(event.deferred, true);
+    await handle(env, event);
+    assert.equal(sourceRead, true);
+    assert.equal(event.memberPermissions.has(P.Administrator), true);
+    assert.equal(event.calls[0].method, 'defer');
+    assert.match(allText(event), failure === 'uncertain' ? /could not be verified/ : /no longer have current server administrator access/);
+    assert.equal(allText(event).includes('PRIVATE_AUTHORITY_RESPONSE'), false);
+    assert.deepEqual(await readRecord(env, record.nonce), record);
+    assert.equal(env.guild.mutations.length, mutations);
+    assert.equal(roleCreates(env).length, 0); assert.equal(roleGrants(env).length, 0);
+  }
+});
+
+test('an application private surface changed during the fresh reviewer lookup cannot acquire a saved decision', async t => {
+  const env = await prepared(t);
+  const record = await application(env);
+  const channel = env.guild.channels.cache.get(record.channelId);
+  const fetchMember = env.guild.members.fetch;
+  env.guild.members.fetch = async options => {
+    const member = await fetchMember(options);
+    if (options.user === SECOND_ADMIN_ID) channel.permissionOverwrites.cache.set(OTHER_USER_ID,
+      { id: OTHER_USER_ID, type: OverwriteType.Member, allow: new PermissionsBitField(P.ViewChannel), deny: new PermissionsBitField() });
+    return member;
+  };
+  const event = privateInteraction(env, record, 'approve', administrator);
+  const mutations = env.guild.mutations.length;
+  await handle(env, event);
+  assert.match(allText(event), /PRIVATE_CHANNEL_CONFLICT/);
+  assert.deepEqual(await readRecord(env, record.nonce), record);
+  assert.equal(env.guild.mutations.length, mutations); assert.equal(roleGrants(env).length, 0);
+});
+
+test('a durably approved application recovers its role delivery after the reviewer loses authority', async t => {
+  const env = await prepared(t);
+  const record = await application(env);
+  env.guild.rejectRoleGrantOnce = Object.assign(new Error('Temporary grant failure'), { status: 503 });
+  await handle(env, privateInteraction(env, record, 'approve', administrator));
+  const pending = await readRecord(env, record.nonce);
+  assert.equal(pending.status, 'approving'); assert.equal(pending.decision.actorId, SECOND_ADMIN_ID);
+  const reads = env.guild.authorityReads.length;
+  env.guild.currentOwnerId = USER_ID; env.guild.administrators.delete(SECOND_ADMIN_ID);
+  env.guild.authorityError = new Error('Already committed approval must not become a new authorization request.');
+  assert.equal((await run(env)).status, 'complete');
+  const saved = await readRecord(env, record.nonce);
+  assert.equal(saved.status, 'approved'); assert.deepEqual(saved.decision, pending.decision);
+  assert.equal(env.guild.authorityReads.length, reads);
+  assert.equal(roleCreates(env).length, 1);
+  assert.equal(env.guild.memberRecords.get(USER_ID).roles.cache.has((await readState(env)).roleIds.tester), true);
+});
+
+test('inconsistent active application slots cannot disclose another user or application kind through Already active', async t => {
+  for (const wrong of ['user', 'kind']) {
+    const env = await prepared(t);
+    const record = await application(env, wrong === 'kind' ? 'creator' : 'tester', wrong === 'user' ? OTHER_USER_ID : USER_ID);
+    const state = await readState(env);
+    delete state.active[record.userId + ':' + record.kind];
+    state.active[USER_ID + ':tester'] = record.nonce;
+    state.latest[USER_ID + ':tester'] = record.nonce;
+    const filename = path.join(env.dataDir, 'applications.json');
+    await fs.writeFile(filename, JSON.stringify(state));
+    const event = interaction(env, 'pc:apply:tester');
+    await handle(env, event);
+    assert.equal(event.calls.some(call => call.method === 'modal'), false);
+    assert.equal(allText(event).includes(record.channelId), false);
+    assert.equal(allText(event).includes('already have an application'), false);
+    assert.deepEqual(await readState(env), state);
+  }
 });

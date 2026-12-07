@@ -6,9 +6,10 @@ const crypto = require('node:crypto');
 const { MessageFlags, PermissionFlagsBits: P } = require('discord.js');
 const {
   dataDirectory, readJson, writeJson, lock, problem, safeCode, snowflake, nonce, object, now,
-  loadLayout, getPublicChannel, isOwnedMessage, findOwnedMessage, fetchOwnedMessage, ensurePublicPanel,
+  loadLayout, getPublicChannel, isOwnedMessage, componentIds, findOwnedMessage, fetchOwnedMessage, ensurePublicPanel,
 } = require('./community-core.cjs');
 const { readEmojiIds } = require('./community-theme.cjs');
+const { assertCurrentAdministrator } = require('./admin-authority.cjs');
 const { historyAction, openCommunityHistory, handleCommunityHistoryInteraction } = require('./community-history.cjs');
 const {
   GIVEAWAY_VERSION: VERSION, GIVEAWAY_IDS: IDS, GIVEAWAY_LIMITS: LIMITS,
@@ -26,7 +27,7 @@ const MAX_RECORDS = 1000;
 const MAX_ENTRIES = 10000;
 const MAX_RECORD_BYTES = 2 * 1024 * 1024;
 const EXTRA_CODES = ['FORM_INVALID', 'FORM_EXPIRED', 'ACTION_FORBIDDEN', 'GIVEAWAY_CLOSED',
-  'GIVEAWAY_LIMIT', 'GIVEAWAY_CAPACITY', 'GIVEAWAY_COOLDOWN', 'DRAW_INVALID'];
+  'GIVEAWAY_LIMIT', 'GIVEAWAY_CAPACITY', 'GIVEAWAY_COOLDOWN', 'DRAW_INVALID', 'ADMIN_REQUIRED', 'ADMIN_STATE_UNCERTAIN'];
 const indexPath = dir => path.join(dir, 'giveaways.json');
 const recordsPath = dir => path.join(dir, 'giveaways', 'items');
 const stateLock = dir => dir + ':giveaways-state';
@@ -184,6 +185,16 @@ function recordSource(record, interaction, botId) {
   if (!record.messageId || record.messageId !== interaction.message?.id || record.guildId !== interaction.guildId ||
       record.channelId !== interaction.channelId || !isOwnedMessage(interaction.message, botId, giveawayCardIds(record.nonce))) throw problem('FORM_INVALID');
 }
+function cancellationRecord(interaction) {
+  // The legacy modal ID contains only its form nonce. Its exact original bot
+  // card also carries the record nonce, so reserve that record's queue before
+  // awaiting the ACK or reading the form. The saved actor/source/form binding
+  // is checked again inside the queue; these controls never authorize an action.
+  const candidates = componentIds(interaction.message).filter(id => id.startsWith(IDS.cancel));
+  if (candidates.length !== 1) return null;
+  const id = candidates[0].slice(IDS.cancel.length);
+  return nonce(id) && isOwnedMessage(interaction.message, interaction.client.user.id, giveawayCardIds(id)) ? id : null;
+}
 function validateForm(form, interaction, id, options) {
   if (!object(form) || form.schema !== 1 || form.nonce !== id || !nonce(id) ||
       !['create', 'cancel'].includes(form.kind) || form.userId !== interaction.user.id || form.guildId !== interaction.guildId ||
@@ -227,11 +238,26 @@ function createFields(interaction) {
 }
 async function createGiveaway(dir, interaction, formId, options) {
   const fields = createFields(interaction);
+  const source = await panelSource(dir, interaction);
+  const initialForm = validateForm(await readJson(formPath(dir, interaction.user.id), 4096), interaction, formId, options);
+  if (initialForm.kind !== 'create') throw problem('FORM_INVALID');
+  const existing = await readJson(recordPath(dir, formId), MAX_RECORD_BYTES);
+  if (existing) {
+    validateRecord(existing, formId, source.state);
+    if (existing.hostId !== interaction.user.id || existing.sourceMessageId !== initialForm.sourceMessageId) throw problem('FORM_INVALID');
+  }
   const { channel, botId } = await getPublicChannel(interaction.client, dir, 'giveaways');
   await fetchOwnedMessage(channel, interaction.message.id, botId, PANEL_IDS);
+  if (!existing) {
+    if (!administrator(interaction, source.guild)) throw problem('ACTION_FORBIDDEN');
+    // Keep remote authority reads outside form/state locks. Opening a new
+    // native modal must not wait behind a previous submission's network call.
+    await assertCurrentAdministrator(source.guild, interaction.user.id);
+    const refreshed = await getPublicChannel(interaction.client, dir, 'giveaways');
+    await fetchOwnedMessage(refreshed.channel, interaction.message.id, botId, PANEL_IDS);
+  }
   const record = await lock(formLock(dir, interaction.user.id), () => lock(stateLock(dir), async () => {
-    const { state, guild } = await panelSource(dir, interaction);
-    if (!administrator(interaction, guild)) throw problem('ACTION_FORBIDDEN');
+    const { state } = await panelSource(dir, interaction);
     const form = validateForm(await readJson(formPath(dir, interaction.user.id), 4096), interaction, formId, options);
     if (form.kind !== 'create') throw problem('FORM_INVALID');
     await reconcileRecords(dir, state);
@@ -240,6 +266,7 @@ async function createGiveaway(dir, interaction, formId, options) {
       record = await readRecord(dir, formId, state);
       if (record.hostId !== interaction.user.id || record.sourceMessageId !== form.sourceMessageId) throw problem('FORM_INVALID');
     } else {
+      if (existing) throw problem('STATE_INVALID');
       if (Object.keys(state.active).length >= MAX_ACTIVE) throw problem('GIVEAWAY_LIMIT');
       if (Object.keys(state.records).length >= MAX_RECORDS) throw problem('GIVEAWAY_CAPACITY');
       if (Object.values(state.records).some(meta => meta.hostId === interaction.user.id && meta.createdAt + CREATE_COOLDOWN > now(options))) throw problem('GIVEAWAY_COOLDOWN');
@@ -362,7 +389,6 @@ async function changeEntry(dir, interaction, id, action, options, acknowledgemen
     if (!state.records[id]) throw problem('FORM_INVALID');
     const record = await readRecord(dir, id, state);
     recordSource(record, interaction, botId);
-    if (action === 'end' && !administrator(interaction, guild)) throw problem('ACTION_FORBIDDEN');
     const { channel } = await getPublicChannel(interaction.client, dir, 'giveaways');
     let message;
     try { message = await fetchOwnedMessage(channel, record.messageId, botId, giveawayCardIds(id)); }
@@ -370,8 +396,16 @@ async function changeEntry(dir, interaction, id, action, options, acknowledgemen
     let response;
     if (record.status !== 'open') response = 'This giveaway is closed. Its saved result will not be drawn again.';
     else if (record.endsAt <= now(options) || action === 'end') {
-      await finishRecord(dir, record, action === 'end' ? interaction.user.id : botId, action === 'end' ? interaction.id : null, options);
-      response = action === 'end' ? 'The giveaway has ended. Its winners are saved.' : 'The entry deadline has passed. The draw has now been completed.';
+      if (action === 'end' && record.endsAt > now(options)) {
+        if (!administrator(interaction, guild)) throw problem('ACTION_FORBIDDEN');
+        await assertCurrentAdministrator(guild, interaction.user.id);
+        const refreshed = await getPublicChannel(interaction.client, dir, 'giveaways');
+        try { message = await fetchOwnedMessage(refreshed.channel, record.messageId, botId, giveawayCardIds(id)); }
+        catch (error) { return markUnavailable(dir, interaction.client, record, error); }
+      }
+      const manual = action === 'end' && record.endsAt > now(options);
+      await finishRecord(dir, record, manual ? interaction.user.id : botId, manual ? interaction.id : null, options);
+      response = manual ? 'The giveaway has ended. Its winners are saved.' : 'The entry deadline has passed. The draw has now been completed.';
     } else {
       const previous = record.entries[interaction.user.id];
       if (previous && BigInt(interaction.id) <= BigInt(previous.interactionId)) response = 'That entry action was already handled. Your saved entry has not changed.';
@@ -391,33 +425,45 @@ async function changeEntry(dir, interaction, id, action, options, acknowledgemen
     await answer(interaction, response, record);
   });
 }
-async function cancelGiveaway(dir, interaction, formId, options) {
-  const raw = await readJson(formPath(dir, interaction.user.id), 4096);
-  const initial = validateForm(raw, interaction, formId, options);
-  if (initial.kind !== 'cancel') throw problem('FORM_INVALID');
-  await lock(recordLock(dir, initial.recordNonce), async () => {
+async function cancelGiveaway(dir, interaction, recordId, formId, options, acknowledgement) {
+  await lock(recordLock(dir, recordId), async () => {
+    const ack = await acknowledgement; if (!ack.ok) throw ack.error;
     const { state, guild, botId } = await bound(interaction.client, dir);
     options = { ...options, emojiIds: await readEmojiIds(dir, guild) };
     const form = validateForm(await readJson(formPath(dir, interaction.user.id), 4096), interaction, formId, options);
-    if (form.kind !== 'cancel' || form.recordNonce !== initial.recordNonce || !state.records[form.recordNonce]) throw problem('FORM_INVALID');
-    if (!administrator(interaction, guild)) throw problem('ACTION_FORBIDDEN');
+    if (form.kind !== 'cancel' || form.recordNonce !== recordId || !state.records[form.recordNonce]) throw problem('FORM_INVALID');
     const record = await readRecord(dir, form.recordNonce, state);
     recordSource(record, interaction, botId);
-    if (record.status !== 'open' || record.endsAt <= now(options)) throw problem('GIVEAWAY_CLOSED');
+    if (record.status !== 'open') throw problem('GIVEAWAY_CLOSED');
     const reason = interaction.fields.getTextInputValue('reason');
     if (typeof reason !== 'string' || !reason.trim() || reason.length > LIMITS.reason) throw problem('FORM_INVALID');
     const { channel } = await getPublicChannel(interaction.client, dir, 'giveaways');
-    const message = await fetchOwnedMessage(channel, record.messageId, botId, giveawayCardIds(record.nonce));
-    await finishRecord(dir, record, interaction.user.id, interaction.id, options, reason.trim());
-    // Consume only this form; another modal opened while Discord was slow stays valid.
+    let message;
+    try { message = await fetchOwnedMessage(channel, record.messageId, botId, giveawayCardIds(record.nonce)); }
+    catch (error) { return markUnavailable(dir, interaction.client, record, error); }
+    if (record.endsAt > now(options)) {
+      if (!administrator(interaction, guild)) throw problem('ACTION_FORBIDDEN');
+      await assertCurrentAdministrator(guild, interaction.user.id);
+      const refreshed = await getPublicChannel(interaction.client, dir, 'giveaways');
+      try { message = await fetchOwnedMessage(refreshed.channel, record.messageId, botId, giveawayCardIds(record.nonce)); }
+      catch (error) { return markUnavailable(dir, interaction.client, record, error); }
+    }
     await lock(formLock(dir, interaction.user.id), async () => {
-      const current = await readJson(formPath(dir, interaction.user.id), 4096);
-      if (current?.nonce === formId) { current.usedAt = now(options); await writeJson(formPath(dir, interaction.user.id), current); }
+      // Recheck the form after remote reads. A new modal supersedes the old
+      // one, and a cancellation must never replace a now-due natural draw.
+      const current = validateForm(await readJson(formPath(dir, interaction.user.id), 4096), interaction, formId, options);
+      if (current.kind !== 'cancel' || current.recordNonce !== recordId) throw problem('FORM_INVALID');
+      if (record.endsAt <= now(options)) await finishRecord(dir, record, botId, null, options);
+      else await finishRecord(dir, record, interaction.user.id, interaction.id, options, reason.trim());
+      current.usedAt = now(options);
+      await writeJson(formPath(dir, interaction.user.id), current);
     });
+    const response = record.status === 'cancelled' ? 'The giveaway was cancelled with your public reason. Nobody was drawn.'
+      : 'The entry deadline has passed. The draw has now been completed; it was not cancelled.';
     try { await renderRecord(dir, record, message, botId, options); }
-    catch { await answer(interaction, 'The cancellation is saved. The public card is still refreshing.', record); return; }
+    catch { await answer(interaction, response + ' The public card is still refreshing.', record); return; }
     await releaseActive(dir, interaction.client, record.nonce);
-    await answer(interaction, 'The giveaway was cancelled with your public reason. Nobody was drawn.', record);
+    await answer(interaction, response, record);
   });
 }
 function giveawayHistory(interaction, options) {
@@ -542,6 +588,13 @@ async function handleGiveawayInteraction(interaction, options = {}) {
         await changeEntry(dir, interaction, selected.id, selected.action, options, acknowledgement);
         return true;
       }
+      if (selected.action === 'form') {
+        const recordId = cancellationRecord(interaction);
+        if (recordId) {
+          await cancelGiveaway(dir, interaction, recordId, selected.id, options, acknowledgement);
+          return true;
+        }
+      }
       const ack = await acknowledgement;
       if (!ack.ok) throw ack.error;
       if (selected.action === IDS.help) {
@@ -551,13 +604,15 @@ async function handleGiveawayInteraction(interaction, options = {}) {
       else if (selected.action === 'form') {
         const form = validateForm(await readJson(formPath(dir, interaction.user.id), 4096), interaction, selected.id, options);
         if (form.kind === 'create') await createGiveaway(dir, interaction, selected.id, options);
-        else await cancelGiveaway(dir, interaction, selected.id, options);
+        else throw problem('FORM_INVALID');
       } else throw problem('FORM_INVALID');
     }
   } catch (error) {
     if (acknowledgementStarted && !acknowledgementConfirmed) return true;
     const code = safeCode(error, EXTRA_CODES);
     const text = code === 'ACTION_FORBIDDEN' ? 'Only server administrators can create or manage giveaways. Bots cannot enter.'
+      : code === 'ADMIN_REQUIRED' ? 'You no longer have current server administrator access. No new giveaway decision was saved.'
+      : code === 'ADMIN_STATE_UNCERTAIN' ? 'Current administrator access could not be verified. No new giveaway decision was saved. Try again from the original card or panel.'
       : ['FORM_INVALID', 'FORM_EXPIRED'].includes(code) ? 'This form is invalid, expired or already used. Use a fresh form. Duration must be 10m–7d, with 1–10 winners.'
       : code === 'GIVEAWAY_CLOSED' ? 'This giveaway is already closed or its entry deadline has passed.'
       : code === 'GIVEAWAY_COOLDOWN' ? 'Please wait one minute between creating giveaways.'

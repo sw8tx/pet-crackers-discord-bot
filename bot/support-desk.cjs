@@ -5,10 +5,15 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { ChannelType, MessageFlags, OverwriteType, PermissionFlagsBits: P } = require('discord.js');
 const { dataDirectory, readJson, writeJson, lock, problem, safeCode, snowflake, nonce, object, now, loadLayout,
-  isOwnedMessage, fetchOwnedMessage, findOwnedMessage, ensurePublicPanel } = require('./community-core.cjs');
+  isOwnedMessage, isOwnedInteractionReply, ensurePublicPanel } = require('./community-core.cjs');
 const { readEmojiIds } = require('./community-theme.cjs');
+const { assertCurrentAdministrator } = require('./admin-authority.cjs');
+const { SUPPORT_TICKET_UI_VERSION, SUPPORT_HISTORY_LIMIT, SUPPORT_RECORD_MAX_BYTES, newSupportWorkflow,
+  ensureSupportWorkflow, validateSupportWorkflow, appendSupportEvent, assertSupportHistoryCapacity,
+  normalizeSupportNote, assertSupportRecordBudget, assertSupportCloseBudget } = require('./support-workflow.cjs');
 const { SUPPORT_VERSION: VERSION, SUPPORT_IDS: IDS, SUPPORT_AREAS: AREAS, SUPPORT_LIMITS: LIMITS,
-  ticketIds, buildSupportPanel, buildSupportModal, buildSupportTicket, buildSupportHelp, buildSupportStatus } = require('./support-content.cjs');
+  ticketIds, historyIds, buildSupportPanel, buildSupportModal, buildSupportActionModal, buildSupportTicket,
+  buildSupportHistory, buildSupportHelp, buildSupportStatus } = require('./support-content.cjs');
 
 const PANEL_IDS = [IDS.select, IDS.mine, IDS.help];
 const FORM_TTL = 15 * 60_000;
@@ -19,7 +24,8 @@ const BOT = READ | WRITE | P.ManageChannels;
 const REQUIRED = [P.ViewChannel, P.ReadMessageHistory, P.SendMessages, P.AttachFiles, P.ManageChannels,
   P.ManageRoles, P.CreatePublicThreads, P.CreatePrivateThreads, P.SendMessagesInThreads];
 const EXTRA_CODES = ['SUPPORT_PENDING', 'SUPPORT_LIMIT', 'SUPPORT_CAPACITY', 'SUPPORT_BUSY', 'SUPPORT_FORM_INVALID', 'SUPPORT_FORM_EXPIRED',
-  'SUPPORT_FORBIDDEN', 'SUPPORT_CLAIM_CONFLICT', 'SUPPORT_CHANNEL_CONFLICT', 'SUPPORT_CREATE_UNCERTAIN'];
+  'SUPPORT_FORBIDDEN', 'SUPPORT_CLAIM_CONFLICT', 'SUPPORT_CHANNEL_CONFLICT', 'SUPPORT_CREATE_UNCERTAIN',
+  'SUPPORT_HISTORY_LIMIT', 'SUPPORT_RECORD_CAPACITY', 'SUPPORT_VIEW_INVALID', 'ADMIN_REQUIRED', 'ADMIN_STATE_UNCERTAIN'];
 const indexPath = dir => path.join(dir, 'support-desk.json');
 const ticketLock = (dir, id) => dir + ':support-ticket:' + id;
 const randomNonce = () => crypto.randomBytes(12).toString('hex');
@@ -37,7 +43,8 @@ function validateState(state) {
       !object(state.pendingReopens) || Object.keys(state.active).length > 500 || Object.keys(state.latest).length > 10000 ||
       Object.keys(state.forms).length > 500 || Object.keys(state.pendingReopens).length > 500 ||
       !Number.isSafeInteger(state.ticketCount) || state.ticketCount < Object.keys(state.latest).length || state.ticketCount > 10000 ||
-      (state.scanAfter !== null && !nonce(state.scanAfter))) throw problem('STATE_INVALID');
+      (state.scanAfter !== null && !nonce(state.scanAfter)) ||
+      (state.migrationAfter !== undefined && state.migrationAfter !== null && !nonce(state.migrationAfter))) throw problem('STATE_INVALID');
   const active = new Set();
   for (const [userId, id] of Object.entries(state.active)) {
     if (!snowflake(userId) || !nonce(id) || active.has(id) || state.latest[userId] !== id) throw problem('STATE_INVALID');
@@ -51,6 +58,24 @@ function validateState(state) {
   for (const [userId, intent] of Object.entries(state.pendingReopens)) {
     if (!snowflake(userId) || !object(intent) || !nonce(intent.nonce) || state.active[userId] !== intent.nonce ||
         !snowflake(intent.actorId) || !snowflake(intent.interactionId) || !timestamp(intent.at)) throw problem('STATE_INVALID');
+  }
+  if (state.actionForms !== undefined) {
+    if (!object(state.actionForms) || Object.keys(state.actionForms).length > 500) throw problem('STATE_INVALID');
+    for (const [userId, form] of Object.entries(state.actionForms)) {
+      if (!object(form) || form.userId !== userId || !snowflake(userId) || !nonce(form.nonce) || !nonce(form.ticketNonce) ||
+          !['request_info', 'add_details'].includes(form.action) || form.guildId !== state.guildId ||
+          !snowflake(form.channelId) || !snowflake(form.messageId) || !timestamp(form.expiresAt)) throw problem('STATE_INVALID');
+    }
+  }
+  if (state.historyViews !== undefined) {
+    if (!object(state.historyViews) || Object.keys(state.historyViews).length > 500) throw problem('STATE_INVALID');
+    for (const [userId, view] of Object.entries(state.historyViews)) {
+      if (!object(view) || view.userId !== userId || !snowflake(userId) || !nonce(view.nonce) || !nonce(view.ticketNonce) ||
+          view.guildId !== state.guildId || !snowflake(view.channelId) || !snowflake(view.sourceMessageId) ||
+          !nullableId(view.messageId) || !nullableId(view.lastActionId) || !timestamp(view.createdAt) || !timestamp(view.expiresAt) ||
+          view.expiresAt - view.createdAt !== FORM_TTL || !Number.isSafeInteger(view.entryCount) || view.entryCount < 0 || view.entryCount > SUPPORT_HISTORY_LIMIT ||
+          !Number.isSafeInteger(view.page) || view.page < 0 || view.page > view.entryCount) throw problem('STATE_INVALID');
+    }
   }
   return state;
 }
@@ -84,10 +109,14 @@ function validateRecord(record, id, state) {
       !Number.isSafeInteger(record.revision) || record.revision < 0 ||
       (record.renderedRevision !== null && (!Number.isSafeInteger(record.renderedRevision) || record.renderedRevision < 0 || record.renderedRevision > record.revision))) throw problem('STATE_INVALID');
   for (const [key, limit] of Object.entries(LIMITS)) if (typeof record[key] !== 'string' || record[key].length > limit || (key !== 'username' && !record[key].trim())) throw problem('STATE_INVALID');
+  if (record.workflow !== undefined) validateSupportWorkflow(record.workflow, record.userId);
   return record;
 }
-async function readRecord(dir, id, state) { return validateRecord(await readJson(recordPath(dir, id), 32768), id, state); }
-async function saveRecord(dir, record) { await writeJson(recordPath(dir, record.nonce), record); }
+async function readRecord(dir, id, state) { return validateRecord(await readJson(recordPath(dir, id), SUPPORT_RECORD_MAX_BYTES), id, state); }
+async function saveRecord(dir, record) {
+  assertSupportRecordBudget(record);
+  await writeJson(recordPath(dir, record.nonce), record);
+}
 async function noOrphans(dir) {
   let directory;
   try { directory = await fs.opendir(path.join(dir, 'support-desk', 'tickets')); if (await directory.read()) throw problem('STATE_INVALID'); }
@@ -101,7 +130,20 @@ function publicSource(interaction, context) {
 }
 function privateSource(interaction, record, botId) {
   if (interaction.guildId !== record.guildId || interaction.channelId !== record.channelId || interaction.message?.id !== record.messageId ||
-      !isOwnedMessage(interaction.message, botId, ticketIds(record.nonce))) throw problem('SUPPORT_FORM_INVALID');
+      !ownedTicket(interaction.message, botId, record.nonce)) throw problem('SUPPORT_FORM_INVALID');
+}
+function ownedTicket(message, botId, id) {
+  return isOwnedMessage(message, botId, ticketIds(id)) || isOwnedMessage(message, botId, ticketIds(id, { legacy: true }));
+}
+async function authorizeTicket(interaction, context, record, administratorOnly = false) {
+  if (!administratorOnly && interaction.user.id === record.userId) return;
+  await assertCurrentAdministrator(context.guild, interaction.user.id);
+  // The authority lookup is a fresh network round trip. Recheck the exact
+  // private surface afterwards instead of reusing its earlier overwrites.
+  const all = await freshChannels(context, false);
+  privateChannel(all.get(context.state.categoryId), context);
+  const channel = ticketChannel(all.get(record.channelId), record, context, record.status === 'closed');
+  await summary(channel, record, context.botId);
 }
 async function permissions(guild) {
   const me = guild.members.me || await guild.members.fetchMe();
@@ -211,11 +253,40 @@ async function ensureTicket(client, dir, record) {
   return channel;
 }
 async function summary(channel, record, botId) {
-  return record.messageId ? fetchOwnedMessage(channel, record.messageId, botId, ticketIds(record.nonce))
-    : record.messageAttempted ? findOwnedMessage(channel, botId, ticketIds(record.nonce)) : null;
+  if (record.messageId) {
+    let message;
+    try { message = await channel.messages.fetch({ message: record.messageId, force: true, cache: false }); }
+    catch (error) {
+      if (Number(error?.code) === 10008 && (error.status === undefined || error.status === 404)) throw problem('MESSAGE_UNAVAILABLE');
+      throw error;
+    }
+    if (!message) throw problem('HISTORY_UNCERTAIN');
+    if (message.id !== record.messageId || !ownedTicket(message, botId, record.nonce)) throw problem('MESSAGE_CONFLICT');
+    return message;
+  }
+  if (!record.messageAttempted) return null;
+  // During upgrade an uncertain old send may have the original four controls.
+  // One complete, bounded scan reconciles both exact owned control sets.
+  const found = new Map(); const seen = new Set(); let before;
+  for (let page = 0; page < 10; page++) {
+    const batch = await channel.messages.fetch({ limit: 100, cache: false, ...(before ? { before } : {}) });
+    if (!batch || typeof batch.values !== 'function') throw problem('HISTORY_UNCERTAIN');
+    const rows = [...batch.values()];
+    if (rows.length > 100 || rows.some(item => !snowflake(item?.id) || seen.has(item.id))) throw problem('HISTORY_UNCERTAIN');
+    for (const item of rows) { seen.add(item.id); if (ownedTicket(item, botId, record.nonce)) found.set(item.id, item); }
+    if (found.size > 1) throw problem('AMBIGUOUS_EXISTING_MESSAGE');
+    if (rows.length < 100) return found.values().next().value || null;
+    const oldest = rows.reduce((id, item) => BigInt(item.id) < BigInt(id) ? item.id : id, rows[0].id);
+    if (before && BigInt(oldest) >= BigInt(before)) throw problem('HISTORY_UNCERTAIN');
+    before = oldest;
+  }
+  throw problem('HISTORY_UNCERTAIN');
 }
 async function render(client, dir, record, channel, options, status = record.status) {
   let message = await summary(channel, record, client.user.id);
+  const legacy = record.workflow === undefined;
+  const workflow = ensureSupportWorkflow(record, now(options));
+  if (legacy) await saveRecord(dir, record);
   const payload = buildSupportTicket({ ...record, status }, options);
   if (!message) {
     if (record.messageAttempted || record.messageId) throw problem('MESSAGE_CREATE_UNCERTAIN');
@@ -229,20 +300,28 @@ async function render(client, dir, record, channel, options, status = record.sta
     record.messageId = message.id;
   } else {
     if (!record.messageId) { record.messageId = message.id; await saveRecord(dir, record); }
-    if (record.renderedRevision !== record.revision || status !== record.status) {
+    if (record.renderedRevision !== record.revision || status !== record.status || workflow.uiVersion !== SUPPORT_TICKET_UI_VERSION) {
       const edited = await message.edit(payload);
       if (edited?.id !== record.messageId || !isOwnedMessage(edited, client.user.id, ticketIds(record.nonce))) throw problem('MESSAGE_CONFLICT');
     }
   }
+  workflow.uiVersion = SUPPORT_TICKET_UI_VERSION;
   record.renderedRevision = record.revision; await saveRecord(dir, record);
 }
 async function finishClose(client, dir, record, options) {
+  // Recovery uses the already saved actor/action. Confirm that its final event
+  // fits before any permission write, without inventing a new close decision.
+  assertSupportCloseBudget(record, now(options));
   const context = await loadTicket(client, dir, record, true);
   await summary(context.channel, record, context.botId);
   if (!context.closed) await context.channel.permissionOverwrites.edit(record.userId, {
     SendMessages: false, AttachFiles: false, CreatePublicThreads: false, CreatePrivateThreads: false, SendMessagesInThreads: false,
   }, { type: OverwriteType.Member, reason: 'Support ticket closed by its opener or a server administrator' });
   if (!(await loadTicket(client, dir, record, true)).closed) throw problem('SUPPORT_CHANNEL_CONFLICT');
+  if (record.lastActorId && record.lastActionId) {
+    appendSupportEvent(record, { id: 'i:' + record.lastActionId, kind: 'closed', actorId: record.lastActorId, at: now(options), text: '' });
+    await saveRecord(dir, record);
+  }
   await render(client, dir, record, context.channel, options, 'closed');
   record.status = 'closed'; await saveRecord(dir, record);
   await updateState(client, dir, state => {
@@ -259,6 +338,8 @@ async function finishReopen(client, dir, record, options) {
     SendMessages: true, AttachFiles: true, CreatePublicThreads: false, CreatePrivateThreads: false, SendMessagesInThreads: false,
   }, { type: OverwriteType.Member, reason: 'Support ticket reopened by its opener or a server administrator' });
   if ((await loadTicket(client, dir, record, true)).closed) throw problem('SUPPORT_CHANNEL_CONFLICT');
+  appendSupportEvent(record, { id: 'i:' + intent.interactionId, kind: 'reopened', actorId: intent.actorId, at: now(options), text: '' });
+  await saveRecord(dir, record);
   await render(client, dir, record, context.channel, options, 'open');
   record.status = 'open'; await saveRecord(dir, record);
   await updateState(client, dir, state => {
@@ -285,7 +366,7 @@ async function resumeLocked(client, dir, record, options) {
   else if (record.status === 'closed') await updateState(client, dir, current => {
     if (current.active[record.userId] === record.nonce) delete current.active[record.userId];
   });
-  else if (record.renderedRevision !== record.revision) {
+  else if (record.renderedRevision !== record.revision || record.workflow?.uiVersion !== SUPPORT_TICKET_UI_VERSION) {
     const context = await loadTicket(client, dir, record); await render(client, dir, record, context.channel, options);
   }
   return record;
@@ -295,6 +376,32 @@ async function resume(client, dir, id, options) {
     const { state } = await bound(client, dir);
     return resumeLocked(client, dir, await readRecord(dir, id, state), options);
   });
+}
+async function migrateTickets(client, dir, options) {
+  const { state } = await bound(client, dir);
+  let names;
+  try { names = await fs.readdir(path.join(dir, 'support-desk', 'tickets')); }
+  catch (error) { if (error.code === 'ENOENT') return; throw problem('STATE_INVALID'); }
+  if (names.length > 10020) throw problem('STATE_INVALID');
+  const ids = names.filter(name => /^[a-f0-9]{24}\.json$/.test(name)).map(name => name.slice(0, -5)).sort();
+  const ordered = [...ids.filter(id => !state.migrationAfter || id > state.migrationAfter), ...ids.filter(id => state.migrationAfter && id <= state.migrationAfter)];
+  let attempts = 0; let firstError;
+  for (const id of ordered.slice(0, 30)) {
+    if (attempts >= 3) break;
+    try {
+      await lock(ticketLock(dir, id), async () => {
+        const context = await bound(client, dir); const record = await readRecord(dir, id, context.state);
+        if (!['open', 'closed'].includes(record.status) || record.workflow?.uiVersion === SUPPORT_TICKET_UI_VERSION) return;
+        attempts++;
+        const target = await loadTicket(client, dir, record, true);
+        if (target.closed !== (record.status === 'closed')) throw problem('SUPPORT_CHANNEL_CONFLICT');
+        await summary(target.channel, record, target.botId);
+        await render(client, dir, record, target.channel, options);
+      });
+    } catch (error) { firstError ||= error; }
+    await updateState(client, dir, current => { current.migrationAfter = id; });
+  }
+  if (firstError) throw firstError;
 }
 async function provisionSupportDesk(client, options = {}) {
   const dir = dataDirectory(options);
@@ -330,7 +437,13 @@ async function provisionSupportDesk(client, options = {}) {
         catch (error) { result.code ||= safeCode(error, EXTRA_CODES); }
         await updateState(client, dir, current => { current.scanAfter = id; });
       }
-      await updateState(client, dir, current => { for (const [userId, form] of Object.entries(current.forms)) if (form.expiresAt <= now(options)) delete current.forms[userId]; });
+      try { await migrateTickets(client, dir, options); }
+      catch (error) { result.code ||= safeCode(error, EXTRA_CODES); }
+      await updateState(client, dir, current => {
+        for (const forms of [current.forms, current.actionForms || {}, current.historyViews || {}]) {
+          for (const [userId, form] of Object.entries(forms)) if (form.expiresAt <= now(options)) delete forms[userId];
+        }
+      });
       if (!result.code) result.status = 'complete';
     } catch (error) { result.code ||= safeCode(error, EXTRA_CODES); }
     await writeJson(path.join(dir, 'support-desk-status.json'), { ...result, updatedAt: new Date(now(options)).toISOString() }).catch(() => {});
@@ -348,7 +461,11 @@ async function openForm(interaction, dir, options) {
   let form; let current;
   await updateState(interaction.client, dir, async (state, context) => {
     publicSource(interaction, context);
-    if (state.active[interaction.user.id]) { current = await readRecord(dir, state.active[interaction.user.id], state); return; }
+    if (state.active[interaction.user.id]) {
+      current = await readRecord(dir, state.active[interaction.user.id], state);
+      if (current.userId !== interaction.user.id) throw problem('STATE_INVALID');
+      return;
+    }
     for (const [userId, saved] of Object.entries(state.forms)) if (saved.expiresAt <= now(options)) delete state.forms[userId];
     if (Object.keys(state.forms).length >= 500 && !state.forms[interaction.user.id]) throw problem('SUPPORT_CAPACITY');
     form = { nonce: randomNonce(), kind, userId: interaction.user.id, guildId: state.guildId, channelId: state.channelId,
@@ -376,7 +493,7 @@ async function submit(interaction, dir, id, options) {
     if (form.expiresAt <= now(options)) throw problem('SUPPORT_FORM_EXPIRED');
     if (state.active[interaction.user.id]) throw problem('SUPPORT_LIMIT');
     if (Object.keys(state.active).length >= 500 || state.ticketCount >= 10000 || (!state.latest[interaction.user.id] && Object.keys(state.latest).length >= 10000)) throw problem('SUPPORT_CAPACITY');
-    const existing = await readJson(recordPath(dir, id), 32768);
+    const existing = await readJson(recordPath(dir, id), SUPPORT_RECORD_MAX_BYTES);
     if (existing) {
       const record = validateRecord(existing, id, state);
       if (record.userId !== interaction.user.id || record.kind !== form.kind || record.status !== 'preparing' ||
@@ -384,7 +501,8 @@ async function submit(interaction, dir, id, options) {
     } else await saveRecord(dir, { schema: 1, version: VERSION, nonce: id, guildId: state.guildId, sourceChannelId: state.channelId,
       sourceMessageId: state.messageId, userId: interaction.user.id, kind: form.kind, ...fields, createdAt: now(options),
       status: 'preparing', channelId: null, messageId: null, channelAttempted: false, messageAttempted: false,
-      assigneeId: null, lastActorId: null, lastActionId: null, revision: 0, renderedRevision: null });
+      assigneeId: null, lastActorId: null, lastActionId: null, revision: 0, renderedRevision: null,
+      workflow: newSupportWorkflow(now(options)) });
     state.active[interaction.user.id] = id; state.latest[interaction.user.id] = id; state.ticketCount++; delete state.forms[interaction.user.id];
   });
   const record = await resume(interaction.client, dir, id, options);
@@ -397,19 +515,23 @@ async function change(interaction, dir, id, action, options, acknowledgement) {
     options = { ...options, emojiIds: options.emojiIds ?? await readEmojiIds(dir, context.guild) };
     let record = await readRecord(dir, id, context.state);
     privateSource(interaction, record, context.botId);
-    const staff = isAdmin(interaction, context.guild);
-    if (['claim', 'release'].includes(action) ? !staff : interaction.user.id !== record.userId && !staff) throw problem('SUPPORT_FORBIDDEN');
-    if (record.lastActionId && BigInt(interaction.id) <= BigInt(record.lastActionId)) { await answer(interaction, 'That ticket action was already handled.', record.channelId); return; }
     // Finish a durable transition before accepting its successor. This also
     // settles a completed reopen reservation before a quick subsequent close.
     if (context.state.pendingReopens[record.userId]?.nonce === id || ['closing', 'reopening'].includes(record.status)) {
       record = await resumeLocked(interaction.client, dir, record, options);
       context = await bound(interaction.client, dir);
     }
+    if (record.lastActionId && BigInt(interaction.id) <= BigInt(record.lastActionId)) {
+      await authorizeTicket(interaction, context, record, ['claim', 'release'].includes(action));
+      await answer(interaction, 'That ticket action was already handled.', record.channelId); return;
+    }
     const target = await loadTicket(interaction.client, dir, record, true);
     await summary(target.channel, record, target.botId);
+    await authorizeTicket(interaction, target, record, ['claim', 'release'].includes(action));
+    ensureSupportWorkflow(record, now(options));
     if (action === 'reopen') {
       if (record.status !== 'closed' || !target.closed) throw problem('SUPPORT_BUSY');
+      assertSupportHistoryCapacity(record, 'reopened');
       await updateState(interaction.client, dir, state => {
         if (state.active[record.userId] && state.active[record.userId] !== id) throw problem('SUPPORT_LIMIT');
         if (!state.active[record.userId] && Object.keys(state.active).length >= 500) throw problem('SUPPORT_CAPACITY');
@@ -421,11 +543,21 @@ async function change(interaction, dir, id, action, options, acknowledgement) {
       if (record.status !== 'open' || target.closed || context.state.active[record.userId] !== id) throw problem('SUPPORT_BUSY');
       if (action === 'claim') {
         if (record.assigneeId && record.assigneeId !== interaction.user.id) throw problem('SUPPORT_CLAIM_CONFLICT');
+        if (record.assigneeId !== interaction.user.id) appendSupportEvent(record,
+          { id: 'i:' + interaction.id, kind: 'claimed', actorId: interaction.user.id, at: now(options), text: '' });
         record.assigneeId = interaction.user.id;
       } else if (action === 'release') {
         if (record.assigneeId !== interaction.user.id) throw problem('SUPPORT_CLAIM_CONFLICT');
+        appendSupportEvent(record, { id: 'i:' + interaction.id, kind: 'released', actorId: interaction.user.id, at: now(options), text: '' });
         record.assigneeId = null;
-      } else record.status = 'closing';
+      } else {
+        assertSupportHistoryCapacity(record, 'closed');
+        // Check a complete projected transition before saving even its intent.
+        // Unexpected record overhead must leave an open ticket unchanged.
+        assertSupportCloseBudget({ ...record, status: 'closing', lastActorId: interaction.user.id,
+          lastActionId: interaction.id, revision: record.revision + 1 }, now(options));
+        record.status = 'closing';
+      }
     }
     record.lastActorId = interaction.user.id; record.lastActionId = interaction.id; record.revision++; await saveRecord(dir, record);
     await resumeLocked(interaction.client, dir, record, options);
@@ -434,23 +566,159 @@ async function change(interaction, dir, id, action, options, acknowledgement) {
       reopen: 'The same private ticket has reopened. You can continue the conversation here.' }[action], record.channelId);
   });
 }
+function actionForm(state, interaction, id, options) {
+  const form = state.actionForms?.[interaction.user.id];
+  if (!form || form.nonce !== id || form.userId !== interaction.user.id || form.guildId !== interaction.guildId ||
+      form.channelId !== interaction.channelId || form.messageId !== interaction.message?.id) throw problem('SUPPORT_FORM_INVALID');
+  if (form.expiresAt <= now(options)) throw problem('SUPPORT_FORM_EXPIRED');
+  return form;
+}
+async function openActionForm(interaction, dir, id, action, options) {
+  let form;
+  await updateState(interaction.client, dir, async (state, context) => {
+    const record = await readRecord(dir, id, state);
+    privateSource(interaction, record, context.botId);
+    const staff = isAdmin(interaction, context.guild);
+    if (action === 'request_info' ? !staff : interaction.user.id !== record.userId && !staff) throw problem('SUPPORT_FORBIDDEN');
+    if (record.status !== 'open' || state.active[record.userId] !== id) throw problem('SUPPORT_BUSY');
+    assertSupportHistoryCapacity(record, action);
+    state.actionForms ||= {};
+    for (const [userId, saved] of Object.entries(state.actionForms)) if (saved.expiresAt <= now(options)) delete state.actionForms[userId];
+    if (Object.keys(state.actionForms).length >= 500 && !state.actionForms[interaction.user.id]) throw problem('SUPPORT_CAPACITY');
+    form = { nonce: randomNonce(), ticketNonce: id, action, userId: interaction.user.id, guildId: record.guildId,
+      channelId: record.channelId, messageId: record.messageId, expiresAt: now(options) + FORM_TTL };
+    state.actionForms[interaction.user.id] = form;
+  });
+  return form;
+}
+async function submitActionForm(interaction, dir, id, options) {
+  const initial = await bound(interaction.client, dir);
+  const initialForm = actionForm(initial.state, interaction, id, options);
+  const text = normalizeSupportNote(interaction.fields.getTextInputValue('note'));
+  await lock(ticketLock(dir, initialForm.ticketNonce), async () => {
+    const context = await bound(interaction.client, dir);
+    const form = actionForm(context.state, interaction, id, options);
+    if (form.ticketNonce !== initialForm.ticketNonce || form.action !== initialForm.action) throw problem('SUPPORT_FORM_INVALID');
+    const record = await readRecord(dir, form.ticketNonce, context.state);
+    privateSource(interaction, record, context.botId);
+    if (record.status !== 'open' || context.state.active[record.userId] !== record.nonce) throw problem('SUPPORT_BUSY');
+    const target = await loadTicket(interaction.client, dir, record);
+    await summary(target.channel, record, target.botId);
+    await authorizeTicket(interaction, target, record, form.action === 'request_info');
+    await updateState(interaction.client, dir, async state => {
+      const current = actionForm(state, interaction, id, options);
+      if (current.ticketNonce !== record.nonce || current.action !== form.action) throw problem('SUPPORT_FORM_INVALID');
+      appendSupportEvent(record, { id: 'f:' + id, kind: form.action, actorId: interaction.user.id, at: now(options), text });
+      // The note is durable before consuming the nonce. Its event ID makes a
+      // retry safe if the following index write fails or the process stops.
+      await saveRecord(dir, record);
+      delete state.actionForms[interaction.user.id];
+    });
+    options = { ...options, emojiIds: options.emojiIds ?? await readEmojiIds(dir, context.guild) };
+    await render(interaction.client, dir, record, target.channel, options);
+    await answer(interaction, form.action === 'request_info'
+      ? 'Your question is saved. The member can reply with Add Details; the full exchange appears in Ticket History.'
+      : 'Your details are saved in this ticket’s activity. You can add screenshots or files directly in the private channel.', record.channelId);
+  });
+}
+function historyView(state, interaction, id, options) {
+  const view = state.historyViews?.[interaction.user.id];
+  if (!view || view.nonce !== id || view.userId !== interaction.user.id || view.guildId !== interaction.guildId ||
+      view.channelId !== interaction.channelId || !view.messageId || view.messageId !== interaction.message?.id ||
+      view.expiresAt <= now(options) || !isOwnedInteractionReply(interaction.message, interaction.client.user.id, historyIds(id))) throw problem('SUPPORT_VIEW_INVALID');
+  return view;
+}
+async function openHistory(interaction, dir, id, options, acknowledgement) {
+  return lock(ticketLock(dir, id), async () => {
+    const ack = await acknowledgement; if (ack) throw ack;
+    const context = await bound(interaction.client, dir);
+    const record = await readRecord(dir, id, context.state);
+    privateSource(interaction, record, context.botId);
+    if (!['open', 'closed'].includes(record.status)) throw problem('SUPPORT_BUSY');
+    const target = await loadTicket(interaction.client, dir, record, true);
+    if (target.closed !== (record.status === 'closed')) throw problem('SUPPORT_CHANNEL_CONFLICT');
+    await summary(target.channel, record, target.botId);
+    await authorizeTicket(interaction, target, record);
+    const legacy = record.workflow === undefined;
+    const workflow = ensureSupportWorkflow(record, now(options));
+    if (legacy) await saveRecord(dir, record);
+    const view = await updateState(interaction.client, dir, state => {
+      state.historyViews ||= {};
+      for (const [userId, saved] of Object.entries(state.historyViews)) if (saved.expiresAt <= now(options)) delete state.historyViews[userId];
+      if (Object.keys(state.historyViews).length >= 500 && !state.historyViews[interaction.user.id]) throw problem('SUPPORT_CAPACITY');
+      const createdAt = now(options);
+      const value = { nonce: randomNonce(), ticketNonce: id, userId: interaction.user.id, guildId: record.guildId,
+        channelId: record.channelId, sourceMessageId: record.messageId, messageId: null, createdAt, expiresAt: createdAt + FORM_TTL,
+        page: 0, entryCount: workflow.history.length, lastActionId: null };
+      state.historyViews[interaction.user.id] = value;
+      return value;
+    });
+    options = { ...options, emojiIds: options.emojiIds ?? await readEmojiIds(dir, context.guild) };
+    const payload = buildSupportHistory(record, view, options); payload.flags = MessageFlags.IsComponentsV2;
+    const reply = await interaction.editReply(payload);
+    if (!isOwnedInteractionReply(reply, context.botId, historyIds(view.nonce)) || reply.channelId !== record.channelId ||
+        (reply.guildId != null && reply.guildId !== record.guildId)) throw problem('SUPPORT_VIEW_INVALID');
+    await updateState(interaction.client, dir, state => {
+      const current = state.historyViews?.[interaction.user.id];
+      if (current?.nonce !== view.nonce) throw problem('SUPPORT_VIEW_INVALID');
+      current.messageId = reply.id;
+    });
+  });
+}
+async function navigateHistory(interaction, dir, id, action, options, acknowledgement) {
+  return lock(dir + ':support-history:' + id, async () => {
+    const ack = await acknowledgement; if (ack) throw ack;
+    const initial = await bound(interaction.client, dir);
+    const initialView = historyView(initial.state, interaction, id, options);
+    return lock(ticketLock(dir, initialView.ticketNonce), async () => {
+      const context = await bound(interaction.client, dir);
+      let view = historyView(context.state, interaction, id, options);
+      if (view.ticketNonce !== initialView.ticketNonce) throw problem('SUPPORT_VIEW_INVALID');
+      const record = await readRecord(dir, view.ticketNonce, context.state);
+      if (record.guildId !== view.guildId || record.channelId !== view.channelId || record.messageId !== view.sourceMessageId) throw problem('SUPPORT_VIEW_INVALID');
+      if (!['open', 'closed'].includes(record.status)) throw problem('SUPPORT_BUSY');
+      const target = await loadTicket(interaction.client, dir, record, true);
+      if (target.closed !== (record.status === 'closed')) throw problem('SUPPORT_CHANNEL_CONFLICT');
+      await summary(target.channel, record, target.botId);
+      await authorizeTicket(interaction, target, record);
+      if (view.entryCount > (record.workflow?.history.length || 0)) throw problem('STATE_INVALID');
+      if (!view.lastActionId || BigInt(interaction.id) > BigInt(view.lastActionId)) {
+        view = await updateState(interaction.client, dir, state => {
+          const current = historyView(state, interaction, id, options);
+          current.page = action === 'first' ? 0 : action === 'last' ? current.entryCount
+            : action === 'next' ? Math.min(current.page + 1, current.entryCount) : Math.max(current.page - 1, 0);
+          current.lastActionId = interaction.id;
+          return current;
+        });
+      }
+      options = { ...options, emojiIds: options.emojiIds ?? await readEmojiIds(dir, context.guild) };
+      const payload = buildSupportHistory(record, view, options); payload.flags = MessageFlags.IsComponentsV2;
+      await interaction.editReply(payload);
+    });
+  });
+}
 async function mine(interaction, dir) {
   const context = await bound(interaction.client, dir); publicSource(interaction, context);
   const id = context.state.active[interaction.user.id] || context.state.latest[interaction.user.id];
   if (!id) { await answer(interaction, 'You have not opened a support ticket yet. Choose an area from the Support Desk menu.'); return; }
   const record = await readRecord(dir, id, context.state);
   if (record.userId !== interaction.user.id) throw problem('STATE_INVALID');
-  await answer(interaction, '**Your support ticket**\nArea: ' + AREAS[record.kind].label + '\nStatus: ' + record.status
-    + (record.status === 'closed' ? '\nUse Reopen in the ticket to continue, provided you have no other active support ticket.' : ''), record.channelId);
+  const status = record.status === 'open' ? (record.workflow?.stage === 'waiting_on_member' ? 'Waiting for member' : 'Waiting for team')
+    : ({ preparing: 'Preparing your private channel', closing: 'Closing', closed: 'Closed', reopening: 'Reopening' })[record.status];
+  const archiveHelp = record.status !== 'closed' ? '' : (record.workflow?.history.length || 0) >= SUPPORT_HISTORY_LIMIT - 1
+    ? '\nThis archive has reached its activity limit. Ticket History remains available; open a new support ticket for further help.'
+    : '\nUse Reopen in the ticket to continue, provided you have no other active support ticket.';
+  await answer(interaction, '**Your support ticket**\nArea: ' + AREAS[record.kind].label + '\nStatus: ' + status
+    + archiveHelp, record.channelId);
 }
 function route(interaction) {
   const id = interaction?.customId;
   if (typeof id !== 'string') return null;
   if (interaction.isStringSelectMenu?.() && id === IDS.select) return { action: 'select', panel: true };
   if (interaction.isButton?.() && [IDS.mine, IDS.help].includes(id)) return { action: id === IDS.mine ? 'mine' : 'help', panel: true };
-  for (const action of ['submit', 'claim', 'release', 'close', 'reopen']) {
-    if ((action === 'submit' ? interaction.isModalSubmit?.() : interaction.isButton?.()) && id.startsWith(IDS[action]) && nonce(id.slice(IDS[action].length))) {
-      return { action, id: id.slice(IDS[action].length), panel: action === 'submit' };
+  for (const action of ['submit', 'note', 'claim', 'release', 'close', 'reopen', 'info', 'details', 'history', 'first', 'previous', 'next', 'last']) {
+    if ((['submit', 'note'].includes(action) ? interaction.isModalSubmit?.() : interaction.isButton?.()) && id.startsWith(IDS[action]) && nonce(id.slice(IDS[action].length))) {
+      return { action, id: id.slice(IDS[action].length), panel: action === 'submit', view: ['first', 'previous', 'next', 'last'].includes(action) };
     }
   }
   return null;
@@ -458,8 +726,12 @@ function route(interaction) {
 async function handleSupportInteraction(interaction, options = {}) {
   const selected = route(interaction);
   if (!selected || ![interaction.id, interaction.guildId, interaction.channelId, interaction.user?.id, interaction.client?.user?.id].every(snowflake) ||
-      interaction.deferred || interaction.replied || interaction.user.bot ||
-      !isOwnedMessage(interaction.message, interaction.client.user.id, selected.panel ? PANEL_IDS : ticketIds(selected.id))) return false;
+      interaction.deferred || interaction.replied || interaction.user.bot) return false;
+  const botId = interaction.client.user.id;
+  if (selected.panel ? !isOwnedMessage(interaction.message, botId, PANEL_IDS)
+    : selected.view ? !isOwnedInteractionReply(interaction.message, botId, historyIds(selected.id))
+      : selected.action === 'note' ? !snowflake(interaction.message?.id) || interaction.message.author?.id !== botId || interaction.message.webhookId || interaction.message.webhook_id
+        : !ownedTicket(interaction.message, botId, selected.id)) return false;
   let acknowledgementStarted = false;
   let acknowledgementConfirmed = false;
   try {
@@ -472,10 +744,28 @@ async function handleSupportInteraction(interaction, options = {}) {
       acknowledgementConfirmed = true;
       return true;
     }
+    if (['info', 'details'].includes(selected.action)) {
+      const form = await openActionForm(interaction, dir, selected.id, selected.action === 'info' ? 'request_info' : 'add_details', options);
+      const modal = buildSupportActionModal(form);
+      acknowledgementStarted = true;
+      await interaction.showModal(modal);
+      acknowledgementConfirmed = true;
+      return true;
+    }
     acknowledgementStarted = true;
-    const acknowledgement = interaction.deferReply({ flags: MessageFlags.Ephemeral }).then(() => {
+    const acknowledgement = (selected.view ? interaction.deferUpdate() : interaction.deferReply({ flags: MessageFlags.Ephemeral })).then(() => {
       acknowledgementConfirmed = true; return null;
     }, error => error);
+    if (selected.view) {
+      await navigateHistory(interaction, dir, selected.id, selected.action, options, acknowledgement); return true;
+    }
+    if (selected.action === 'history') {
+      await openHistory(interaction, dir, selected.id, options, acknowledgement); return true;
+    }
+    if (selected.action === 'note') {
+      const ack = await acknowledgement; if (ack) throw ack;
+      await submitActionForm(interaction, dir, selected.id, options); return true;
+    }
     if (!selected.panel) {
       // Queue mutation order immediately; initial ACKs run independently.
       await change(interaction, dir, selected.id, selected.action, options, acknowledgement); return true;
@@ -495,8 +785,15 @@ async function handleSupportInteraction(interaction, options = {}) {
     const wording = code === 'SUPPORT_LIMIT' ? 'Only one support ticket can be active per person. Use My Ticket and close your current ticket before opening or reopening another.'
       : code === 'SUPPORT_CAPACITY' ? 'The Support Desk has reached its current capacity. Existing tickets are preserved. Please ask a server administrator for help.'
       : code === 'SUPPORT_FORBIDDEN' ? 'Only the ticket opener or an administrator can close or reopen it. Claim controls are for administrators.'
+      : code === 'ADMIN_REQUIRED' ? 'Current server administrator access is required for this action. Only the ticket opener or current administrators can access a private ticket.'
+      : code === 'ADMIN_STATE_UNCERTAIN' ? 'Current administrator access could not be verified. Please try again; this action was not accepted.'
       : code === 'SUPPORT_CLAIM_CONFLICT' ? 'This ticket is claimed by another administrator, or only its current assignee may release it.'
-      : ['SUPPORT_FORM_INVALID', 'SUPPORT_FORM_EXPIRED'].includes(code) ? 'This form is expired, used or no longer matches the original panel. Choose a support area again.'
+      : code === 'SUPPORT_HISTORY_LIMIT' ? 'This ticket’s recorded activity is full. You can still view its history and close an open ticket. Open a new support ticket for further updates.'
+      : code === 'SUPPORT_RECORD_CAPACITY' ? 'This ticket cannot safely save its final update yet. Its recorded activity is preserved. Please ask the team to check this ticket.'
+      : code === 'SUPPORT_VIEW_INVALID' ? 'This private history view expired or could not be verified. Open Ticket History again from the ticket.'
+      : ['SUPPORT_FORM_INVALID', 'SUPPORT_FORM_EXPIRED'].includes(code) ? (selected.panel
+        ? 'This form is expired, used or no longer matches the original panel. Choose a support area again.'
+        : 'This form is expired, used or no longer matches the ticket. Open a fresh form using its current buttons.')
       : code === 'SUPPORT_BUSY' ? 'That action is not available in the ticket’s current state. Its saved transition will be retried automatically.'
       : 'This request could not finish yet. Saved tickets are preserved and checked automatically. Use My Ticket to check progress. (' + code + ')';
     await answer(interaction, wording).catch(() => {});

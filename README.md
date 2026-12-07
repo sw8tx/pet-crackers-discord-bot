@@ -4,6 +4,17 @@ Status: **🐾 Playing Pet Crackers**
 
 Dieses neue Projekt verbindet den Bot mit einem automatischen Updater. Der Discord-Token wird einmal auf deinem Windows-PC hinterlegt und bleibt bei Code-Updates erhalten. Für Updates ist kein GitHub-Token erforderlich.
 
+## Support-Aktivität und nachvollziehbare Team-Entscheidungen · 2026.12.07.16
+
+- **Support-Tickets:** `Request Info` und `Add Details` öffnen kurze private Formulare. Die Übersicht zeigt, ob eine Antwort vom Mitglied oder vom Team aussteht. `Ticket History` enthält die vollständige ursprüngliche Anfrage und jede über die Ticket-Buttons gespeicherte Aktion, seitenweise und nur für berechtigte Personen. Nachrichten und Anhänge bleiben im privaten Kanal erhalten.
+- **Bestehende Tickets:** Ältere Übersichten werden in derselben Nachricht erweitert, auch in geschlossenen Tickets. Frühere, damals nicht gespeicherte Aktionen werden nicht erfunden. Die letzte von 100 Aktivitätspositionen bleibt zum Schließen frei; volle Archive bleiben lesbar.
+- **Vorschläge:** Neue Team-Entscheidungen brauchen eine kurze öffentliche Begründung. `View Review History` zeigt die letzten 50 gespeicherten Entscheidungen mit Person und Zeitpunkt. Ein veraltetes Formular überschreibt keine neuere Entscheidung.
+- **Aktuelle Team-Rechte:** Neue Bewerbungsentscheidungen, private Bug-Exporte, Ticket-Aktionen, Vorschlagsbewertungen, Giveaways und Spielcodes prüfen Administratorrechte erneut. Nach dem Abruf werden auch die betreffende Kanalberechtigung und die ursprüngliche Bot-Nachricht nochmals geprüft. Bereits gespeicherte Entscheidungen behalten ihre Wiederherstellung.
+- **Giveaway-Ablauf:** Ein früher eingereichter Abbruch behält seinen Platz vor späteren Klicks, auch wenn seine Discord-Bestätigung langsamer kommt. Nach der Ablaufzeit erfolgt die gespeicherte reguläre Auslosung; ein verspäteter Abbruch ersetzt sie nicht.
+- **Formulare:** Ein neu geöffnetes Formular bleibt schnell bedienbar, während eine frühere Einreichung auf Rechteprüfungen wartet. Alte, ersetzte oder inzwischen abgelaufene Formulare verändern keinen neuen Vorgang.
+
+Die normale Bot-Erweiterung verwendet weiterhin den vorhandenen Auto-Updater und gespeicherten Token. Für einen späteren Umzug ist ein kleines [Railway-Containerpaket](docs/RAILWAY.md) vorbereitet. Ein Railway-Dienst, ein Token-Transfer oder das Abschalten der Windows-Instanz sind damit noch nicht erfolgt.
+
 ## Bedienung und sichere Wiederherstellung · 2026.12.07.15
 
 - **Giveaways und Codes:** Die vorhandenen Listen öffnen private Ansichten mit Vor/Zurück, Aktualisieren und passenden Filtern. Gespeicherte Auslosungen, abgelaufene Codes und zurückgezogene Einträge bleiben auffindbar. Eine fällige Auslosung zeigt bis zum gespeicherten Ergebnis **Drawing pending**; der Listenaufruf lost nicht erneut aus.

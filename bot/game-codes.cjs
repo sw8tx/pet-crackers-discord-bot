@@ -7,6 +7,7 @@ const { MessageFlags, PermissionFlagsBits: P } = require('discord.js');
 const { dataDirectory, readJson, writeJson, lock, problem, safeCode, snowflake, nonce, object, now,
   loadLayout, getPublicChannel, isOwnedMessage, fetchOwnedMessage, findOwnedMessage, ensurePublicPanel } = require('./community-core.cjs');
 const { readEmojiIds } = require('./community-theme.cjs');
+const { assertCurrentAdministrator } = require('./admin-authority.cjs');
 const { historyAction, openCommunityHistory, handleCommunityHistoryInteraction } = require('./community-history.cjs');
 const { CODE_VERSION: VERSION, CODE_IDS: IDS, CODE_LIMITS: LIMITS, gameCodeCardIds,
   buildGameCodePanel, buildGameCodeModal, buildGameCodeCard, buildGameCodeGuide, buildGameCodeStatus, buildGameCodeHistory } = require('./game-code-content.cjs');
@@ -16,7 +17,8 @@ const FORM_TTL = 15 * 60_000;
 const DAY = 86400_000;
 const MAX_ACTIVE = 25;
 const MAX_RECORDS = 1000;
-const EXTRA_CODES = ['FORM_INVALID', 'FORM_EXPIRED', 'ACTION_FORBIDDEN', 'CODE_DUPLICATE', 'CODE_LIMIT', 'CODE_CAPACITY', 'CODE_CLOSED'];
+const EXTRA_CODES = ['FORM_INVALID', 'FORM_EXPIRED', 'ACTION_FORBIDDEN', 'CODE_DUPLICATE', 'CODE_LIMIT', 'CODE_CAPACITY', 'CODE_CLOSED',
+  'ADMIN_REQUIRED', 'ADMIN_STATE_UNCERTAIN'];
 const indexPath = dir => path.join(dir, 'game-codes.json');
 const recordsPath = dir => path.join(dir, 'game-codes', 'items');
 const stateLock = dir => dir + ':game-codes-state';
@@ -266,13 +268,24 @@ async function resumeRecord(client, dir, id, options) {
 async function addCode(dir, interaction, formId, options) {
   const fields = addFields(interaction);
   const source = await panelSource(dir, interaction);
-  if (!administrator(interaction, source.guild)) throw problem('ACTION_FORBIDDEN');
-  validateForm(await readJson(formPath(dir, interaction.user.id), 4096), interaction, formId, 'add', options);
+  const initialForm = validateForm(await readJson(formPath(dir, interaction.user.id), 4096), interaction, formId, 'add', options);
+  const existing = await readJson(recordPath(dir, formId), 8192);
+  if (existing) {
+    validateRecord(existing, formId, source.state);
+    if (existing.hostId !== interaction.user.id || existing.sourceMessageId !== initialForm.sourceMessageId) throw problem('FORM_INVALID');
+  }
   const { channel, botId } = await getPublicChannel(interaction.client, dir, 'codes');
   await fetchOwnedMessage(channel, interaction.message.id, botId, PANEL_IDS);
+  if (!existing) {
+    if (!administrator(interaction, source.guild)) throw problem('ACTION_FORBIDDEN');
+    // This remote check must not hold the native modal's local form queue.
+    // The form, exact fields and slot limits are revalidated before committing.
+    await assertCurrentAdministrator(source.guild, interaction.user.id);
+    const refreshed = await getPublicChannel(interaction.client, dir, 'codes');
+    await fetchOwnedMessage(refreshed.channel, interaction.message.id, botId, PANEL_IDS);
+  }
   const record = await lock(formLock(dir, interaction.user.id), () => lock(stateLock(dir), async () => {
-    const { state, guild } = await panelSource(dir, interaction);
-    if (!administrator(interaction, guild)) throw problem('ACTION_FORBIDDEN');
+    const { state } = await panelSource(dir, interaction);
     const form = validateForm(await readJson(formPath(dir, interaction.user.id), 4096), interaction, formId, 'add', options);
     await reconcileRecords(dir, state);
     let record;
@@ -281,6 +294,7 @@ async function addCode(dir, interaction, formId, options) {
       if (record.hostId !== interaction.user.id || record.sourceMessageId !== form.sourceMessageId || record.code !== fields.code ||
           record.reward !== fields.reward || record.expiresAt !== (fields.days === null ? null : record.createdAt + fields.days * DAY)) throw problem('FORM_INVALID');
     } else {
+      if (existing) throw problem('STATE_INVALID');
       if (Object.values(state.records).some(meta => meta.codeKey === fields.codeKey)) throw problem('CODE_DUPLICATE');
       if (Object.keys(state.active).length >= MAX_ACTIVE) throw problem('CODE_LIMIT');
       if (Object.keys(state.records).length >= MAX_RECORDS) throw problem('CODE_CAPACITY');
@@ -311,7 +325,6 @@ async function withdrawCode(dir, interaction, recordId, formId, options, acknowl
   return lock(recordLock(dir, recordId), async () => {
     const ack = await acknowledgement; if (!ack.ok) throw ack.error;
     const { state, guild, botId } = await bound(interaction.client, dir);
-    if (!administrator(interaction, guild)) throw problem('ACTION_FORBIDDEN');
     const form = validateForm(await readJson(formPath(dir, interaction.user.id), 4096), interaction, formId, 'withdraw', options, recordId);
     if (!state.records[recordId]) throw problem('FORM_INVALID');
     const record = await readRecord(dir, recordId, state);
@@ -325,11 +338,20 @@ async function withdrawCode(dir, interaction, recordId, formId, options, acknowl
     let message;
     try { message = await fetchOwnedMessage(channel, record.messageId, botId, gameCodeCardIds(recordId)); }
     catch (error) { return unavailable(interaction.client, dir, record, error); }
-    if (record.expiresAt !== null && record.expiresAt <= now(options)) await finishRecord(dir, record, 'expired', options);
-    else await finishRecord(dir, record, 'withdrawn', options, interaction, clean(reason));
+    if (record.expiresAt === null || record.expiresAt > now(options)) {
+      if (!administrator(interaction, guild)) throw problem('ACTION_FORBIDDEN');
+      await assertCurrentAdministrator(guild, interaction.user.id);
+      const refreshed = await getPublicChannel(interaction.client, dir, 'codes');
+      try { message = await fetchOwnedMessage(refreshed.channel, record.messageId, botId, gameCodeCardIds(recordId)); }
+      catch (error) { return unavailable(interaction.client, dir, record, error); }
+    }
     await lock(formLock(dir, interaction.user.id), async () => {
-      const current = await readJson(formPath(dir, interaction.user.id), 4096);
-      if (current?.nonce === formId) { form.usedAt = now(options); await writeJson(formPath(dir, interaction.user.id), form); }
+      // The form can be superseded while a source/authority read is pending.
+      // Preserve the newer form and re-evaluate the absolute expiry at commit.
+      const current = validateForm(await readJson(formPath(dir, interaction.user.id), 4096), interaction, formId, 'withdraw', options, recordId);
+      if (record.expiresAt !== null && record.expiresAt <= now(options)) await finishRecord(dir, record, 'expired', options);
+      else await finishRecord(dir, record, 'withdrawn', options, interaction, clean(reason));
+      current.usedAt = now(options); await writeJson(formPath(dir, interaction.user.id), current);
     });
     try { await renderRecord(dir, record, message, botId, options); }
     catch { await answer(interaction, 'The closed listing is saved. Its public card is still refreshing.', record); return; }
@@ -457,6 +479,8 @@ async function handleGameCodeInteraction(interaction, options = {}) {
     if (acknowledgementStarted && !acknowledgementConfirmed) return true;
     const code = safeCode(error, EXTRA_CODES);
     const wording = code === 'ACTION_FORBIDDEN' ? 'Only server administrators can publish or withdraw game codes.'
+      : code === 'ADMIN_REQUIRED' ? 'You no longer have current server administrator access. No new code listing or withdrawal was saved.'
+      : code === 'ADMIN_STATE_UNCERTAIN' ? 'Current administrator access could not be verified. No new code listing or withdrawal was saved. Try again from the original card or panel.'
       : ['FORM_INVALID', 'FORM_EXPIRED'].includes(code) ? 'This form is invalid, expired or already used. Open a fresh form. Codes use 1–40 letters, numbers, underscores or hyphens; expiry is blank or 1–365 days.'
       : code === 'CODE_DUPLICATE' ? 'That code has already been saved. Code names are matched without letter-case differences, including expired and withdrawn listings.'
       : code === 'CODE_LIMIT' ? 'Twenty-five codes are listed or still finishing. Wait for one to expire or withdraw a listing before adding another.'

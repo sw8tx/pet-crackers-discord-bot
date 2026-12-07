@@ -323,3 +323,60 @@ test('record lists, render output and optional configuration are bounded and err
     await assert.rejects(fs.stat(viewPath(env)), error => error.code === 'ENOENT');
   }
 });
+
+test('typed suggestion-review entities survive restart and bind one exact saved record without scans', async t => {
+  const entity = { type: 'suggestion', id: records(1)[0] };
+  const env = await environment(t, { feature: 'suggestion-reviews', entity });
+  env.binding.entity = entity;
+  const open = await opened(env);
+  assert.deepEqual((await readView(env)).entity, entity);
+  const action = historyAction('suggestion-reviews', navigation(env, open));
+  assert.deepEqual(action.entity, entity);
+  assert.ok(historyControlIds('suggestion-reviews', action.nonce, 'a'.repeat(16), 4999, true, entity)
+    .every(id => id.length <= 100));
+  delete require.cache[require.resolve('../bot/community-history.cjs')];
+  const restarted = require('../bot/community-history.cjs');
+  const next = navigation(env, open);
+  await restarted.handleCommunityHistoryInteraction(next, env.options);
+  assert.equal(next.replyMessage.id, open.replyMessage.id);
+  assert.match(replies(next), /Page 2 of 3/);
+});
+
+test('forged scoped entity, actor or view nonce is rejected before any feature binding or record read', async t => {
+  const entity = { type: 'suggestion', id: records(1)[0] };
+  const env = await environment(t, { feature: 'suggestion-reviews', entity });
+  env.binding.entity = entity;
+  const open = await opened(env);
+  const before = env.calls.length;
+  const otherEntity = { type: 'suggestion', id: records(2)[1] };
+  const changedEntity = navigation(env, open);
+  changedEntity.customId = changedEntity.customId.replace(entity.id, otherEntity.id);
+  await handleCommunityHistoryInteraction(changedEntity, { ...env.options, entity: otherEntity });
+  assert.equal(env.calls.length, before);
+  assert.match(replies(changedEntity), /no longer matches/);
+  const otherActor = navigation(env, open, 'next', { user: { id: OTHER, bot: false } });
+  await navigate(env, otherActor);
+  assert.equal(env.calls.length, before);
+  const changedView = navigation(env, open);
+  const view = await readView(env);
+  changedView.customId = changedView.customId.replace(view.nonce, 'f'.repeat(24));
+  await navigate(env, changedView);
+  assert.equal(env.calls.length, before);
+  assert.deepEqual(await readView(env), view);
+});
+
+test('scoped views accept only suggestion-review entities and require bind to return the same identity', async t => {
+  for (const entity of [null, { type: 'file', id: records(1)[0] }, { type: 'suggestion', id: '../../record' },
+    { type: 'suggestion', id: records(1)[0], path: 'PRIVATE_PATH' }]) {
+    const env = await environment(t, { feature: 'suggestion-reviews', entity });
+    const open = event(env); await openCommunityHistory(open, env.options);
+    assert.deepEqual(env.calls, []); assert.doesNotMatch(replies(open), /PRIVATE_PATH/);
+  }
+  const entity = { type: 'suggestion', id: records(1)[0] };
+  const env = await environment(t, { feature: 'suggestion-reviews', entity });
+  env.binding.entity = { ...entity, id: records(2)[1] };
+  const open = event(env); await openCommunityHistory(open, env.options);
+  assert.equal(env.calls.some(call => call.action === 'list'), false);
+  assert.match(replies(open), /no longer matches/);
+  assert.throws(() => historyControlIds('giveaways', records(1)[0], 'active', 0, true, entity));
+});

@@ -1,0 +1,6 @@
+# Only the standalone launcher and its verified initial release enter the image.
+**
+!Dockerfile
+!.dockerignore
+!updater.cjs
+!bootstrap.json

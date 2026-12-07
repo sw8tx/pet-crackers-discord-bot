@@ -52,6 +52,25 @@ function makeGuild(id = GUILD_ID) {
     members: { me, fetchMe: async () => me, fetch: async userId => ({ id: userId, permissions: new PermissionsBitField() }) },
     emojis: { cache: new Collection() },
   };
+  guild.ownerId = SECOND_ADMIN_ID;
+  everyone.guild = guild;
+  guild.administrators = new Set([OTHER_USER_ID, SECOND_ADMIN_ID]);
+  guild.authorityReads = [];
+  guild.fetch = async () => {
+    guild.ioGuard?.(); guild.authorityReads.push('guild');
+    if (guild.authorityError) throw guild.authorityError;
+    return { id, ownerId: guild.currentOwnerId ?? guild.ownerId };
+  };
+  guild.roles.fetch = async () => {
+    guild.ioGuard?.(); guild.authorityReads.push('roles'); return new Collection(guild.roles.cache);
+  };
+  guild.members.fetch = async options => {
+    guild.ioGuard?.(); guild.authorityReads.push('member');
+    assert.deepEqual(options, { user: options.user, force: true, cache: false });
+    if (guild.unknownMembers?.has(options.user)) throw Object.assign(new Error('Unknown Member'), { code: 10007, status: 404 });
+    return { id: options.user, guild, user: { id: options.user, bot: false },
+      permissions: new PermissionsBitField(guild.administrators.has(options.user) ? P.Administrator : 0n) };
+  };
   function overwrites(raw = []) {
     return new Collection(raw.map(item => [item.id, {
       id: item.id, type: item.type ?? (item.id === id ? 0 : 1),
@@ -1173,4 +1192,151 @@ test('a report at the workflow-history boundary can still close and does not reo
   assert.equal(saved.workflow.history.length, 500);
   assert.equal((await readState(env)).active[USER_ID], undefined);
   assert.equal(env.guild.channels.cache.get(report.channelId).permissionsFor({ id: USER_ID }).has(P.SendMessages), false);
+});
+
+test('new staff report actions recheck administrator rights after source reads before any durable mutation', async t => {
+  for (const route of ['claim', 'release', 'close', 'reopen', 'close_again', 'reopen_again', 'info', 'details']) {
+    const env = await prepared(t);
+    const report = await openTicket(env);
+    const admin = administrator(OTHER_USER_ID);
+    if (route === 'release') await handle(env, ticketInteraction(env, report, 'claim', admin));
+    if (['reopen', 'close_again'].includes(route)) await handle(env, ticketInteraction(env, report, 'close'));
+    let event;
+    if (['info', 'details'].includes(route)) {
+      const modal = await actionModal(env, report, route, admin);
+      event = actionSubmission(env, report, modal, 'This staff note must not be published after revocation.', admin);
+    } else event = ticketInteraction(env, report, route.replace('_again', ''), admin);
+    const before = await readReport(env, report.nonce);
+    const beforeState = await readState(env);
+    const mutations = env.guild.mutations.length;
+    const channel = env.guild.channels.cache.get(report.channelId);
+    const fetch = channel.messages.fetch;
+    let sourceRead = false;
+    channel.messages.fetch = async options => {
+      const message = await fetch(options);
+      sourceRead = true; env.guild.administrators.delete(OTHER_USER_ID);
+      return message;
+    };
+    env.guild.ioGuard = () => assert.equal(event.deferred, true);
+    await handle(env, event);
+    assert.equal(sourceRead, true); assert.equal(event.memberPermissions.has(P.Administrator), true);
+    assert.match(event.calls.map(call => messageText(call.payload)).join('\n'), /no longer have current server administrator access/);
+    assert.deepEqual(await readReport(env, report.nonce), before);
+    assert.deepEqual(await readState(env), beforeState);
+    assert.equal(env.guild.mutations.length, mutations);
+  }
+});
+
+test('administrator revocation while a report action waits in its queue prevents a new staff claim', async t => {
+  const env = await prepared(t);
+  const report = await openTicket(env);
+  const modal = await actionModal(env, report, 'details');
+  let release; let reached;
+  const gate = new Promise(resolve => { release = resolve; });
+  const editing = new Promise(resolve => { reached = resolve; });
+  env.guild.beforeMessageEdit = async () => { reached(); await gate; };
+  const opener = actionSubmission(env, report, modal, 'The opener can still update their own report.');
+  const updating = handle(env, opener);
+  await editing;
+  const claim = ticketInteraction(env, report, 'claim', administrator(OTHER_USER_ID));
+  const claiming = handle(env, claim);
+  assert.equal(claim.calls[0].method, 'defer');
+  env.guild.administrators.delete(OTHER_USER_ID);
+  release(); await Promise.all([updating, claiming]);
+  const saved = await readReport(env, report.nonce);
+  assert.equal(saved.workflow.assigneeId, null);
+  assert.equal(saved.workflow.history.filter(event => event.kind === 'claimed').length, 0);
+  assert.equal(saved.workflow.history.filter(event => event.kind === 'add_details').length, 1);
+  assert.match(claim.calls.map(call => messageText(call.payload)).join('\n'), /no longer have current server administrator access/);
+  assert.deepEqual(env.guild.authorityReads, ['guild', 'roles', 'member']);
+});
+
+test('staff exports fail closed after revocation, unknown-member or uncertain reads, and privacy changes during authority refresh', async t => {
+  for (const failure of ['revoked', 'unknown-member', 'uncertain', 'changed-privacy']) {
+    const env = await prepared(t);
+    const report = await openTicket(env);
+    const before = await readReport(env, report.nonce);
+    const channel = env.guild.channels.cache.get(report.channelId);
+    const event = ticketInteraction(env, report, 'download', administrator(OTHER_USER_ID));
+    if (failure === 'revoked') {
+      const fetch = channel.messages.fetch;
+      channel.messages.fetch = async options => {
+        const message = await fetch(options); env.guild.administrators.delete(OTHER_USER_ID); return message;
+      };
+    } else if (failure === 'unknown-member') env.guild.unknownMembers = new Set([OTHER_USER_ID]);
+    else if (failure === 'uncertain') env.guild.authorityError = Object.assign(new Error('PRIVATE_AUTHORITY_RESPONSE'), { code: 'ECONNRESET' });
+    else {
+      const fetchMember = env.guild.members.fetch;
+      env.guild.members.fetch = async options => {
+        const member = await fetchMember(options);
+        channel.permissionOverwrites.cache.set(SECOND_ADMIN_ID, { id: SECOND_ADMIN_ID, type: OverwriteType.Member,
+          allow: new PermissionsBitField(P.ViewChannel), deny: new PermissionsBitField() });
+        return member;
+      };
+    }
+    const mutations = env.guild.mutations.length;
+    env.guild.ioGuard = () => assert.equal(event.deferred, true);
+    await handle(env, event);
+    assert.equal(event.calls[0].method, 'defer');
+    assert.equal(event.calls.some(call => call.payload.files?.length), false);
+    const text = event.calls.map(call => messageText(call.payload)).join('\n');
+    assert.equal(text.includes(report.title), false); assert.equal(text.includes('PRIVATE_AUTHORITY_RESPONSE'), false);
+    assert.deepEqual(await readReport(env, report.nonce), before);
+    assert.equal(env.guild.mutations.length, mutations);
+  }
+});
+
+test('unknown members and uncertain current authority cannot claim reports or commit staff notes', async t => {
+  for (const action of ['claim', 'info']) for (const failure of ['unknown-member', 'uncertain']) {
+    const env = await prepared(t);
+    const report = await openTicket(env);
+    const admin = administrator(OTHER_USER_ID);
+    const event = action === 'claim' ? ticketInteraction(env, report, action, admin)
+      : actionSubmission(env, report, await actionModal(env, report, 'info', admin), 'A denied information request.', admin);
+    const before = await readReport(env, report.nonce);
+    if (failure === 'unknown-member') env.guild.unknownMembers = new Set([OTHER_USER_ID]);
+    else env.guild.authorityError = new Error('Uncertain current role data');
+    const mutations = env.guild.mutations.length;
+    await handle(env, event);
+    assert.deepEqual(await readReport(env, report.nonce), before);
+    assert.equal(env.guild.mutations.length, mutations);
+    const text = event.calls.map(call => messageText(call.payload)).join('\n');
+    assert.match(text, failure === 'unknown-member' ? /no longer have current server administrator access/ : /could not be verified/);
+  }
+});
+
+test('the opener can update, export, close and reopen their own report without administrator lookups', async t => {
+  const env = await prepared(t);
+  const report = await openTicket(env);
+  env.guild.authorityError = new Error('Opener rights must not depend on administrator role lookups.');
+  const modal = await actionModal(env, report, 'details');
+  await handle(env, actionSubmission(env, report, modal, 'My own report update.'));
+  const downloaded = ticketInteraction(env, report, 'download'); await handle(env, downloaded);
+  assert.ok(downloaded.calls.some(call => call.payload.files?.length));
+  await handle(env, ticketInteraction(env, report, 'close'));
+  assert.equal((await readReport(env, report.nonce)).status, 'closed');
+  await handle(env, ticketInteraction(env, report, 'reopen'));
+  assert.equal((await readReport(env, report.nonce)).status, 'open');
+  assert.deepEqual(env.guild.authorityReads, []);
+});
+
+test('already durable staff close and reopen transitions recover after reviewer authority is lost', async t => {
+  for (const action of ['close', 'reopen']) {
+    const env = await prepared(t);
+    const report = await openTicket(env);
+    if (action === 'reopen') await handle(env, ticketInteraction(env, report, 'close'));
+    env.guild.rejectChannelEditOnce = Object.assign(new Error('Temporary permission write failure'), { status: 503 });
+    await handle(env, ticketInteraction(env, report, action, administrator(OTHER_USER_ID)));
+    const pending = await readReport(env, report.nonce);
+    assert.equal(pending.status, action === 'close' ? 'closing' : 'reopening');
+    const reads = env.guild.authorityReads.length;
+    env.guild.administrators.delete(OTHER_USER_ID);
+    env.guild.authorityError = new Error('A previously committed transition must not be authorized as a new decision.');
+    assert.equal((await run(env)).status, 'complete');
+    const saved = await readReport(env, report.nonce);
+    assert.equal(saved.status, action === 'close' ? 'closed' : 'open');
+    const events = saved.workflow.history.filter(event => event.kind === (action === 'close' ? 'closed' : 'reopened') && event.actorId === OTHER_USER_ID);
+    assert.equal(events.length, 1);
+    assert.equal(env.guild.authorityReads.length, reads);
+  }
 });

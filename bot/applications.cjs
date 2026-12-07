@@ -3,6 +3,7 @@
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { readEmojiIds } = require('./community-theme.cjs');
+const { assertCurrentAdministrator } = require('./admin-authority.cjs');
 const { assertRoleChannelSafety, assertRoleMutationSafety } = require('./role-safety.cjs');
 const fs = require('node:fs/promises');
 const { ChannelType, MessageFlags, OverwriteType, PermissionFlagsBits: P } = require('discord.js');
@@ -27,7 +28,8 @@ const REQUIRED = [P.ViewChannel, P.ReadMessageHistory, P.SendMessages, P.AttachF
 const EXTRA_CODES = ['APPLICATIONS_PENDING', 'FORM_INVALID', 'FORM_EXPIRED', 'APPLICATION_LIMIT',
   'APPLICATION_ALREADY_PENDING', 'ACTION_FORBIDDEN', 'APPLICATION_BUSY', 'CHANNEL_STATE_UNCERTAIN',
   'CHANNEL_CREATE_UNCERTAIN', 'CATEGORY_NAME_CONFLICT', 'CATEGORY_CREATE_UNCERTAIN', 'ROLE_STATE_UNCERTAIN',
-  'ROLE_NAME_CONFLICT', 'ROLE_CREATE_UNCERTAIN', 'SAVED_ROLE_UNAVAILABLE', 'ROLE_HIERARCHY', 'ROLE_ACCESS_CONFLICT', 'ROLE_GRANT_PENDING', 'MEMBER_UNAVAILABLE'];
+  'ROLE_NAME_CONFLICT', 'ROLE_CREATE_UNCERTAIN', 'SAVED_ROLE_UNAVAILABLE', 'ROLE_HIERARCHY', 'ROLE_ACCESS_CONFLICT', 'ROLE_GRANT_PENDING', 'MEMBER_UNAVAILABLE',
+  'ADMIN_REQUIRED', 'ADMIN_STATE_UNCERTAIN'];
 const finalStatus = status => ['approved', 'declined'].includes(status);
 const recordPath = (dir, id) => {
   if (!nonce(id)) throw problem('STATE_INVALID');
@@ -442,7 +444,11 @@ async function openForm(dir, interaction, kind, options, applicationNonce = null
     } else {
       verifyPublic(interaction, state, botId);
       const active = state.active[slot(interaction.user.id, kind)];
-      if (active) { current = await readRecord(dir, active, state); return; }
+      if (active) {
+        const saved = await readRecord(dir, active, state);
+        if (saved.userId !== interaction.user.id || saved.kind !== kind) throw problem('STATE_INVALID');
+        current = saved; return;
+      }
     }
     for (const [userId, saved] of Object.entries(state.forms)) if (saved.expiresAt <= now(options)) delete state.forms[userId];
     if (Object.keys(state.forms).length >= 500 && !state.forms[interaction.user.id]) throw problem('APPLICATION_LIMIT');
@@ -500,11 +506,12 @@ async function approveApplication(dir, interaction, id, options) {
     const { state, guild, botId } = await bound(dir, interaction.client);
     const record = await readRecord(dir, id, state);
     verifyPrivate(interaction, record, botId);
-    if (!isAdmin(interaction, guild)) throw problem('ACTION_FORBIDDEN');
     if (record.status !== 'pending') { existing = record; return; }
+    if (!isAdmin(interaction, guild)) throw problem('ACTION_FORBIDDEN');
     if (state.active[slot(record.userId, record.kind)] !== id) throw problem('STATE_INVALID');
     const { channel } = await loadPrivateChannel(dir, interaction.client, record);
     await summaryMessage(channel, record, botId);
+    await authorizeNewDecision(dir, interaction, record, guild, botId);
     record.status = 'approving';
     record.decision = { action: 'approve', actorId: interaction.user.id, at: now(options), reason: '' };
     await saveRecord(dir, record);
@@ -512,6 +519,13 @@ async function approveApplication(dir, interaction, id, options) {
   if (existing && existing.status !== 'approving') return answer(interaction, 'This application already has a decision in progress or is archived.\n\n' + description(existing));
   const record = await resumeRecord(dir, interaction.client, id, options);
   await answer(interaction, 'Application approved. The matching Discord role has been confirmed and the channel is archived.\n\n' + description(record));
+}
+async function authorizeNewDecision(dir, interaction, record, guild, botId) {
+  await assertCurrentAdministrator(guild, interaction.user.id);
+  // The member lookup is another network wait. Verify the exact private
+  // surface again before saving a new decision based on its content.
+  const { channel } = await loadPrivateChannel(dir, interaction.client, record);
+  await summaryMessage(channel, record, botId);
 }
 async function declineApplication(dir, interaction, id, options) {
   const initial = await bound(dir, interaction.client);
@@ -529,6 +543,7 @@ async function declineApplication(dir, interaction, id, options) {
     if (typeof reason !== 'string' || !reason.trim() || reason.length > LIMITS.reason) throw problem('FORM_INVALID');
     const { channel } = await loadPrivateChannel(dir, interaction.client, record);
     await summaryMessage(channel, record, botId);
+    await authorizeNewDecision(dir, interaction, record, guild, botId);
     record.status = 'declining';
     record.decision = { action: 'decline', actorId: interaction.user.id, at: now(options), reason: reason.trim() };
     await saveRecord(dir, record);
@@ -596,6 +611,8 @@ async function handleApplicationInteraction(interaction, options = {}) {
     const code = safeCode(error, EXTRA_CODES);
     const wording = {
       ACTION_FORBIDDEN: 'Only server administrators can review applications.',
+      ADMIN_REQUIRED: 'You no longer have current server administrator access. No new application decision was saved.',
+      ADMIN_STATE_UNCERTAIN: 'Current administrator access could not be verified. No new application decision was saved. Try again from the original application.',
       FORM_INVALID: 'This form or button no longer matches an active application. Open a fresh form from the application panel.',
       FORM_EXPIRED: 'This form expired. Open a fresh form from the application panel.',
       APPLICATION_ALREADY_PENDING: 'You already have a pending application of this type. Use My Applications to return to it.',

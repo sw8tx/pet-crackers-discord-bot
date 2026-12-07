@@ -52,6 +52,21 @@ function guild(id = GUILD_ID) {
     roles: { everyone }, members: { me, fetchMe: async () => me },
     channels: { cache: new Collection() },
   };
+  everyone.guild = value;
+  value.administrators = new Set([ADMIN_ID, OTHER_USER_ID]);
+  value.authorityReads = [];
+  value.fetch = async () => { value.ioGuard?.(); value.authorityReads.push('guild'); if (value.authorityError) throw value.authorityError; return value; };
+  value.roles.fetch = async () => {
+    value.ioGuard?.(); value.authorityReads.push('roles'); if (value.authorityError) throw value.authorityError;
+    return new Collection([[id, everyone]]);
+  };
+  value.members.fetch = async request => {
+    value.ioGuard?.(); value.authorityReads.push('member'); if (value.authorityError) throw value.authorityError;
+    assert.equal(request.force, true); assert.equal(request.cache, false);
+    await value.beforeAuthorityMember?.(request.user);
+    return { id: request.user, guild: value, user: { id: request.user, bot: false },
+      permissions: new PermissionsBitField(value.administrators.has(request.user) ? P.Administrator : 0n) };
+  };
   let nextMessage = 400000000000000000n;
   value.addChannel = channelId => {
     const messages = new Collection();
@@ -87,6 +102,7 @@ function guild(id = GUILD_ID) {
       if (value.fetchError) throw value.fetchError;
       const messageId = typeof options === 'string' ? options : options?.message;
       if (messageId) {
+        await value.beforeFetchMessage?.(messageId);
         if (value.nullFetchOnce) { value.nullFetchOnce = false; return null; }
         if (!messages.has(messageId)) throw Object.assign(new Error('Unknown Message'), { code: 10008, status: 404 });
         return messages.get(messageId);
@@ -695,3 +711,122 @@ test('five worst-case code archive rows remain valid bounded flat V2 content', (
   validateV2(buildGameCodeHistory({ records: Array(5).fill(record), filter: 'archive' }));
 });
 
+
+test('new code listings require fresh administrator authority after source reads', async t => {
+  const env = await prepared(t);
+  env.guild.ownerId = USER_ID;
+  const formId = await openForm(env);
+  const event = submit(env, formId, { values: { code: 'KeepMyCase_123' } });
+  env.guild.beforeFetchMessage = async () => { env.guild.administrators.delete(ADMIN_ID); };
+  await handle(env, event);
+  assert.match(responseText(event), /current server administrator/);
+  assert.equal(Object.keys((await readIndex(env)).records).length, 0);
+  assert.equal(sends(env).length, 1);
+  assert.deepEqual(env.guild.authorityReads, ['guild', 'roles', 'member']);
+  const form = JSON.parse(await fs.readFile(path.join(env.dataDir, 'game-codes', 'forms', ADMIN_ID + '.json'), 'utf8'));
+  assert.equal(form.usedAt, null);
+});
+
+test('code withdrawal detects revoked administrator rights after its card GET and preserves the exact listing', async t => {
+  const env = await prepared(t);
+  const record = await publish(env, { code: 'KeepMyCase_123' });
+  const formId = await withdrawForm(env, record);
+  const event = withdrawal(env, record, formId);
+  env.guild.ownerId = USER_ID;
+  env.guild.beforeFetchMessage = async id => { if (id === record.messageId) env.guild.administrators.delete(ADMIN_ID); };
+  await handle(env, event);
+  assert.match(responseText(event), /current server administrator/);
+  assert.deepEqual(await readRecord(env, record.nonce), record);
+  assert.equal((await readIndex(env)).active[record.nonce], true);
+});
+
+test('uncertain authority reads and a departed code administrator cannot create or withdraw listings', async t => {
+  for (const action of ['add', 'withdraw']) for (const code of ['ECONNRESET', 10007]) {
+    const env = await prepared(t);
+    const record = action === 'add' ? null : await publish(env);
+    const event = record ? withdrawal(env, record, await withdrawForm(env, record)) : submit(env, await openForm(env));
+    const before = record ? await readRecord(env, record.nonce) : await readIndex(env);
+    env.guild.authorityError = Object.assign(new Error('PRIVATE_AUTHORITY_RESPONSE'), { code, ...(code === 10007 ? { status: 404 } : {}) });
+    await handle(env, event);
+    assert.match(responseText(event), code === 10007 ? /current server administrator/ : /administrator access could not be verified/);
+    assert.equal(responseText(event).includes('PRIVATE_AUTHORITY_RESPONSE'), false);
+    assert.deepEqual(record ? await readRecord(env, record.nonce) : await readIndex(env), before);
+    const form = JSON.parse(await fs.readFile(path.join(env.dataDir, 'game-codes', 'forms', ADMIN_ID + '.json'), 'utf8'));
+    assert.equal(form.usedAt, null);
+  }
+});
+
+test('a code reaching its expiry during authority verification expires instead of saving a late withdrawal', async t => {
+  const env = await prepared(t);
+  const record = await publish(env, { days: '1' });
+  env.time = record.expiresAt - 1;
+  const event = withdrawal(env, record, await withdrawForm(env, record));
+  env.guild.beforeAuthorityMember = async () => { env.time = record.expiresAt; };
+  await handle(env, event);
+  const saved = await readRecord(env, record.nonce);
+  assert.equal(saved.status, 'expired');
+  assert.equal(saved.withdrawReason, '');
+  assert.equal(saved.finalInteractionId, null);
+  assert.match(responseText(event), /announced expiry/);
+});
+
+test('a new code withdrawal form supersedes an older decision while authority is being read', async t => {
+  const env = await prepared(t);
+  const record = await publish(env);
+  const event = withdrawal(env, record, await withdrawForm(env, record));
+  let replacement;
+  env.guild.beforeAuthorityMember = async () => { replacement = await withdrawForm(env, record); };
+  await handle(env, event);
+  assert.ok(replacement);
+  assert.match(responseText(event), /invalid, expired or already used/);
+  assert.deepEqual(await readRecord(env, record.nonce), record);
+  const current = JSON.parse(await fs.readFile(path.join(env.dataDir, 'game-codes', 'forms', ADMIN_ID + '.json'), 'utf8'));
+  assert.ok(replacement.endsWith(current.nonce)); assert.equal(current.usedAt, null);
+});
+
+test('a code-publishing modal can supersede an earlier submission without waiting on its authority network read', { timeout: 5000 }, async t => {
+  const env = await prepared(t);
+  const original = await openForm(env);
+  const event = submit(env, original);
+  let replacement;
+  env.guild.beforeAuthorityMember = async () => { replacement = await openForm(env); };
+  await handle(env, event);
+  assert.ok(replacement); assert.notEqual(replacement, original);
+  assert.match(responseText(event), /invalid, expired or already used/);
+  assert.deepEqual((await readIndex(env)).records, {});
+  assert.equal(sends(env).length, 1);
+});
+
+test('a code-publishing form is checked again for expiry after the current administrator lookup', async t => {
+  const env = await prepared(t);
+  const event = submit(env, await openForm(env));
+  env.guild.beforeAuthorityMember = async () => { env.time += 15 * 60_000; };
+  await handle(env, event);
+  assert.match(responseText(event), /expired/);
+  assert.deepEqual((await readIndex(env)).records, {});
+});
+
+test('new code publishing and withdrawal recheck current public visibility and original messages after authority reads', async t => {
+  for (const action of ['add', 'withdraw']) for (const change of ['private', 'deleted']) {
+    const env = await prepared(t);
+    const record = action === 'add' ? null : await publish(env);
+    const event = record ? withdrawal(env, record, await withdrawForm(env, record)) : submit(env, await openForm(env));
+    const before = record ? await readRecord(env, record.nonce) : await readIndex(env);
+    const sourceId = event.message.id;
+    env.guild.beforeAuthorityMember = async () => {
+      if (change === 'private') env.guild.roles.everyone.permissions.remove(P.ViewChannel);
+      else env.guild.channel.messages.cache.delete(sourceId);
+    };
+    const changes = env.guild.mutations.length;
+    await handle(env, event);
+    if (!record) assert.deepEqual((await readIndex(env)).records, before.records);
+    else {
+      const saved = await readRecord(env, record.nonce);
+      assert.equal(saved.status, 'listed'); assert.equal(saved.withdrawReason, '');
+      assert.equal(saved.finalInteractionId, null);
+      assert.equal(saved.unavailable, change === 'deleted');
+      if (change === 'private') assert.deepEqual(saved, before);
+    }
+    assert.equal(env.guild.mutations.length, changes);
+  }
+});

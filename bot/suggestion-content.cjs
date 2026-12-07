@@ -7,13 +7,14 @@ const {
 } = require('discord.js');
 const { icon, emoji, brandedHeader } = require('./community-theme.cjs');
 
-const SUGGESTIONS_VERSION = 'pet-crackers-suggestions-1';
+const SUGGESTIONS_VERSION = 'pet-crackers-suggestions-2';
 const SUGGESTION_IDS = Object.freeze({
   submit: 'pc:suggest:submit', mine: 'pc:suggest:mine', help: 'pc:suggest:help',
   formPrefix: 'pc:suggest:form:', upPrefix: 'pc:suggest:up:',
-  downPrefix: 'pc:suggest:down:', statusPrefix: 'pc:suggest:status:',
+  downPrefix: 'pc:suggest:down:', statusPrefix: 'pc:suggest:status:', reviewFormPrefix: 'pc:suggest:review-form:',
 });
 const SUGGESTION_LIMITS = Object.freeze({ title: 100, idea: 1000, benefit: 500 });
+const SUGGESTION_REVIEW_LIMITS = Object.freeze({ reason: 400, retained: 50 });
 const SUGGESTION_STATUSES = Object.freeze({
   under_review: { label: 'Under Review', emoji: '💭', description: 'Open for community feedback.' },
   planned: { label: 'Planned', emoji: '🗓️', description: 'On the team’s plan. Timing may change.' },
@@ -68,7 +69,7 @@ function buildSuggestionPanel({ emojiIds = {} } = {}) {
       'Have an idea for **Pet Crackers**? Help shape the next pets, features and quality-of-life improvements.', 'pc_sparkles'),
     text('📝 **One idea, clearly explained**\nTell us what you would change and why players would enjoy it.\n\n'
       + '🐾 **Make your voice count**\nVote on ideas below. Select the same vote again to remove it.\n\n'
-      + '🗓️ **Follow its progress**\nThe team can mark ideas Under Review, Planned, Added or Declined.'),
+      + '🗓️ **Follow its progress**\nThe team can mark ideas Under Review, Planned, Added or Declined with a public explanation. Open Review History on an idea to read saved decisions.'),
     separator(),
     new ActionRowBuilder().addComponents(
       button(SUGGESTION_IDS.submit, 'Submit Suggestion', ButtonStyle.Success, emoji(emojiIds, 'pc_sparkles', '💡')),
@@ -95,6 +96,17 @@ function buildSuggestionModal({ nonce } = {}) {
         TextInputStyle.Paragraph, 'This would help players because…', false),
     );
 }
+function buildSuggestionReviewModal({ nonce, ideaNonce, status } = {}) {
+  if (!Object.hasOwn(SUGGESTION_STATUSES, status)) throw new TypeError('Invalid suggestion review status.');
+  return new ModalBuilder().setCustomId(SUGGESTION_IDS.reviewFormPrefix + requireNonce(ideaNonce) + ':' + requireNonce(nonce))
+    .setTitle('Review Suggestion').addLabelComponents(
+      new LabelBuilder().setLabel('Public review note')
+        .setDescription('Status: ' + SUGGESTION_STATUSES[status].label + '. Your note and name will be public on this suggestion.')
+        .setTextInputComponent(new TextInputBuilder().setCustomId('reason').setStyle(TextInputStyle.Paragraph)
+          .setMinLength(1).setMaxLength(SUGGESTION_REVIEW_LIMITS.reason).setRequired(true)
+          .setPlaceholder('Explain the decision and what happens next.')),
+    );
+}
 function suggestionCardIds(nonce) {
   requireNonce(nonce);
   return [SUGGESTION_IDS.upPrefix + nonce, SUGGESTION_IDS.downPrefix + nonce, SUGGESTION_IDS.statusPrefix + nonce];
@@ -104,6 +116,8 @@ function buildSuggestionCard({ idea } = {}) {
   const nonce = requireNonce(idea.nonce);
   const status = SUGGESTION_STATUSES[idea.status];
   const closed = !['under_review', 'planned'].includes(idea.status);
+  const latestReview = idea.reviews?.at(-1);
+  const reviewText = latestReview ? '### 📝 Team review\n' + safeText(latestReview.reason, SUGGESTION_REVIEW_LIMITS.reason * 2 + 5) : '';
   let up = 0;
   let down = 0;
   for (const vote of Object.values(idea.votes || {})) {
@@ -113,21 +127,24 @@ function buildSuggestionCard({ idea } = {}) {
   const components = [
     text('## 💡 ' + safeText(idea.title, 220)),
     text('Suggested by <@' + idea.authorId + '> · **' + status.emoji + ' ' + status.label + '**'),
-    text(safeText(idea.idea, 2050)),
+    text(safeText(idea.idea, 2050 - reviewText.length)),
   ];
   if (idea.benefit) components.push(text('### 🌱 Why it helps\n' + safeText(idea.benefit, 1020)));
+  if (reviewText) components.push(text(reviewText));
   components.push(separator(), text('**' + up + ' upvotes · ' + down + ' downvotes**\n' + status.description));
   components.push(new ActionRowBuilder().addComponents(
     button(SUGGESTION_IDS.upPrefix + nonce, 'Upvote', ButtonStyle.Success, '👍', closed),
     button(SUGGESTION_IDS.downPrefix + nonce, 'Downvote', ButtonStyle.Secondary, '👎', closed),
   ));
   const select = new StringSelectMenuBuilder().setCustomId(SUGGESTION_IDS.statusPrefix + nonce)
-    .setPlaceholder('Team · Update status').setMinValues(1).setMaxValues(1)
+    .setPlaceholder('Review history · Team status').setMinValues(1).setMaxValues(1)
     .addOptions(Object.entries(SUGGESTION_STATUSES).map(([value, option]) => new StringSelectMenuOptionBuilder()
-      .setLabel(option.label).setValue(value).setEmoji({ name: option.emoji }).setDefault(value === idea.status)));
+      .setLabel(option.label).setValue(value).setEmoji({ name: option.emoji }).setDefault(value === idea.status)))
+    .addOptions(new StringSelectMenuOptionBuilder().setLabel('View Review History').setValue('history')
+      .setDescription('Read saved team decisions and public explanations.').setEmoji({ name: '📜' }));
   components.push(new ActionRowBuilder().addComponents(select));
   components.push(text('-# ' + (closed ? 'Voting is closed.' : 'One vote per member · Select your vote again to remove it.')
-    + ' Status changes are for administrators.'
+    + ' Anyone can read Review History. Status changes require an administrator’s public review note.'
     + (id(idea.statusBy) && Number.isSafeInteger(idea.statusAt)
       ? ' Last updated by <@' + idea.statusBy + '> <t:' + Math.floor(idea.statusAt / 1000) + ':R>.' : '')));
   return message(components);
@@ -142,6 +159,7 @@ function buildSuggestionHelp() {
       + '🗓️ **Planned** — The team wants to pursue it; dates and details can change.\n'
       + '✅ **Added** — Marked as implemented; voting is closed.\n'
       + '🌙 **Declined** — The team is not moving forward with it; voting is closed.\n\n'
+      + '📜 **Read the team’s explanation**\nSelect View Review History on an idea to browse saved decisions. Administrators explain each new status change in a public review note.\n\n'
       + '🐾 **Keep it friendly**\nPopular ideas help the team understand interest. Votes do not guarantee a feature or a release date.'),
     text('-# One submission every 10 minutes · Up to 3 ideas Under Review or Planned at a time.'),
   ], true);
@@ -176,15 +194,38 @@ function buildSuggestionHistory({ ideas = [], emojiIds = {} } = {}) {
     return '**' + safeText(idea.title, 180) + '**\n' + status.emoji + ' ' + status.label
       + ` · ${votes.filter(vote => vote.choice === 'up').length} up · ${votes.filter(vote => vote.choice === 'down').length} down`
       + (id(idea.statusBy) && Number.isSafeInteger(idea.statusAt) ? `\nReviewed by <@${idea.statusBy}> <t:${Math.floor(idea.statusAt / 1000)}:R>` : '')
+      + (idea.reviews?.length ? '\n' + safeText(idea.reviews.at(-1).reason, 180) : '')
       + (url ? '\n[Open original suggestion](' + url + ')' : '');
   });
   return message([text('## ' + icon(emojiIds, 'pc_scroll', '📂') + ' My Suggestions'),
     text(entries.length ? entries.join('\n\n') : 'You have not submitted an idea yet. Choose **Submit Suggestion** to share one with the community.'),
     text('-# Only you can see this browser. Use Previous and Next to browse all your saved ideas. Voting and team decisions stay on the original public card.')], true);
 }
+function buildSuggestionReviews({ idea, reviews = [], unavailable = false, emojiIds = {} } = {}) {
+  if (reviews.length > 5) throw new TypeError('Invalid suggestion review page.');
+  const heading = text('## ' + icon(emojiIds, 'pc_scroll', '📜') + ' Suggestion Review History');
+  if (unavailable) return message([heading,
+    text('**Original suggestion unavailable.**\nIts removed content and review notes are not shown again here.')], true);
+  if (!idea || !SUGGESTION_STATUSES[idea.status]) throw new TypeError('Invalid reviewed suggestion.');
+  const entries = reviews.map(review => {
+    if (!SUGGESTION_STATUSES[review.fromStatus] || !SUGGESTION_STATUSES[review.status] || !id(review.by)
+        || !Number.isSafeInteger(review.at)) throw new TypeError('Invalid saved review.');
+    return '**' + SUGGESTION_STATUSES[review.fromStatus].label + ' → ' + SUGGESTION_STATUSES[review.status].label + '**'
+      + '\n<@' + review.by + '> · <t:' + Math.floor(review.at / 1000) + ':f>\n' + safeText(review.reason, 500);
+  });
+  const url = suggestionUrl(idea);
+  return message([heading, text('**' + safeText(idea.title, 160) + '**\nCurrent status: ' + SUGGESTION_STATUSES[idea.status].label
+      + (url ? ' · [Open original suggestion](' + url + ')' : '')),
+    text(entries.length ? entries.join('\n\n') : 'No review notes have been saved yet. Earlier decisions may have only a status, reviewer and date.'),
+    text('-# Only you can see this browser. These are public team review notes, not a chat transcript. '
+      + (Number.isSafeInteger(idea.reviewCount) && idea.reviewCount > SUGGESTION_REVIEW_LIMITS.retained
+        ? 'The latest ' + SUGGESTION_REVIEW_LIMITS.retained + ' of ' + idea.reviewCount + ' decisions are retained.'
+        : 'Older decisions made before review notes were enabled may have no note.'))], true);
+}
 
 module.exports = {
-  SUGGESTIONS_VERSION, SUGGESTION_IDS, SUGGESTION_LIMITS, SUGGESTION_STATUSES,
+  SUGGESTIONS_VERSION, SUGGESTION_IDS, SUGGESTION_LIMITS, SUGGESTION_STATUSES, SUGGESTION_REVIEW_LIMITS,
   buildSuggestionPanel, buildSuggestionModal, buildSuggestionCard, buildSuggestionHelp,
   buildMySuggestions, buildSuggestionStatus, suggestionCardIds, buildSuggestionHistory,
+  buildSuggestionReviewModal, buildSuggestionReviews,
 };

@@ -1,0 +1,127 @@
+# Railway deployment preparation
+
+**Status: prepared, not deployed.** This document describes a possible move of the existing Pet Crackers bot from its Windows launcher to one Railway worker. No Railway service, volume, payment, secret transfer or Windows cutover has been performed. The Railway connection and direct control of the Windows installation are not available in this workspace. The existing bot must remain the only active instance until the cutover below is completed.
+
+Official documentation and the container base were checked on **7 December 2026 (UTC)**. This is a migration plan for the current project, not a second Discord application or a new server. The game is still unpublished; its public statistics stay **Coming Soon**.
+
+## Runtime design
+
+Run the existing [updater](../updater.cjs) continuously as an ordinary Railway background worker. It retains release polling, readiness acknowledgement, child recovery and rollback. A worker does not need a public domain. No HTTP server, listening port, cron schedule or separate database is required for this design. [Railway background workers](https://railway.com/guides/cron-workers-queues)
+
+| Item | Proposed configuration | Purpose |
+| --- | --- | --- |
+| Service | One Pet Crackers worker in one selected environment | One writer to Discord and the saved state |
+| Start | Image default: `node updater.cjs` | Preserve the launcher and its IPC lifecycle |
+| Persistent volume | One volume mounted at `/data` | Preserve bindings, tickets, roles, XP and update history |
+| Data variable | `PET_CRACKERS_DATA_DIR=/data` | Both launcher and bot use the same persistent directory |
+| Process lock | `PET_CRACKERS_LOCK_DIR=/run/pet-crackers` | Keep PID-based locking within one container lifetime |
+| Token | Existing `DISCORD_BOT_TOKEN` as a sealed service variable | Reuse the same Discord application without a token in source or image |
+| Shutdown buffer | `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=15` | Allow the bot's five-second drain and launcher's seven-second grace to finish |
+| Deployment overlap | `RAILWAY_DEPLOYMENT_OVERLAP_SECONDS=0` | No requested extra overlap |
+| Public networking | None | The bot uses outbound connections |
+| Serverless | Disabled | Keep the event listener running continuously |
+| Automatic GitHub deployment | Disabled after the initial image deployment | Normal bot changes already use the existing release updater |
+
+The volume is essential for correctness as well as persistence. Railway prevents multiple deployments from being active and mounted to the same service volume; volume-backed redeploys therefore have a short interruption. **One replica alone does not provide this guarantee:** ordinary deployments start the replacement before stopping the old process. The volume does not prevent an independent Windows process or another service from using the same token. Keep exactly one volume writer and complete the separate Windows cutover. [Volumes reference](https://docs.railway.com/volumes/reference) · [Deployment teardown](https://docs.railway.com/deployments/deployment-teardown)
+
+Serverless can stop an inactive service and wakes it on incoming traffic. That is not the selected operating mode for this continuous Discord connection. Restart policy must be checked against the actual Railway plan: the documented default is On Failure with ten restarts, while Free/Trial do not offer Always. An always-running worker consumes hosting resources; this preparation does not select or buy a plan and does not promise uninterrupted operation. [Serverless](https://docs.railway.com/deployments/serverless) · [Restart policy](https://docs.railway.com/deployments/restart-policy)
+
+## Container image and filesystem permissions
+
+The [Dockerfile](../Dockerfile) pins the official `node:24.23.0-bookworm-slim` tag and its multi-platform OCI index digest:
+
+```text
+sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f
+```
+
+Node's release page lists 24.23.0 as an LTS release; the official Docker Hub tag API reports this active image and digest. Node 24 was selected to stay within the major version used for this project's current local test runs. The digest makes the build repeatable, so base-image security updates require a deliberate new image build and rollout. Recheck the supported tag and digest before the eventual deployment. [Node.js releases](https://nodejs.org/en/about/previous-releases) · [Official image metadata](https://hub.docker.com/v2/repositories/library/node/tags/24.23.0-bookworm-slim)
+
+The build copies only `updater.cjs` and `bootstrap.json`. The [.dockerignore](../.dockerignore) excludes everything else by default. There is no token build argument, environment-file import, private data copy or dependency installation during the image build. The build checks launcher syntax and validates the bootstrap structure using the launcher's existing validator. Full source/package consistency remains the separate `npm run release:verify` gate before publication.
+
+On first runtime start, the launcher installs the verified bundled bot into `/data/versions/<hash>` using the existing `npm ci --omit=dev --ignore-scripts --no-audit --no-fund` behavior. It strips `DISCORD_BOT_TOKEN` from dependency-install subprocesses and gives the token only to the bot child. Runtime outbound access to the package registry is therefore needed for an uncached release. Ordinary update requests use the existing allowlisted GitHub release locations.
+
+**The image intentionally runs as root.** Railway documents that its mounted volumes are root-owned and recommends UID 0 when a non-root image cannot write to them. This narrowly scoped worker uses that supported ownership model. It does not recursively change permissions or ownership on existing tickets, files or other saved records. A future non-root design would need an explicitly reviewed mount-ownership procedure before it could replace this one. Do not mount an unrelated application's data volume. [Using volumes: permissions and availability](https://docs.railway.com/volumes)
+
+The `/data` mount exists only at runtime, not while building or in a Railway pre-deploy command. State import and validation must therefore operate on the actual volume or in an explicitly stopped runtime maintenance context. Do not place migration commands in a pre-deploy hook. [Volume availability](https://docs.railway.com/volumes#volume-availability)
+
+### Lock behavior
+
+The optional `lockDirectory` constructor setting or `PET_CRACKERS_LOCK_DIR` variable changes **only** the path of `updater.lock`. Without it, Windows and other existing installations keep their original data-directory lock. Normal published bot features do not require a Windows launcher reinstall.
+
+A lock stored permanently on a volume can contain a previous container's PID. After an ungraceful stop, the replacement container can reuse that PID for an unrelated process and the legacy lock correctly refuses to assume the owner is dead. An ephemeral `/run/pet-crackers` directory avoids carrying that PID across container lifetimes. Two launchers using the same runtime directory still contend on one lock; releasing it requires the matching PID and nonce. Invalid configuration fails closed, and no existing persistent lock is blindly removed.
+
+This process lock is not a distributed lock. Its safety depends on all starts in the service using the same configuration, Railway enforcing the single attached-volume writer, and Windows remaining stopped.
+
+## Current Railway configuration workflow
+
+Use the current **`.railway/railway.ts` Infrastructure as Code** workflow if configuration is later committed. Its TypeScript helpers come from `railway/iac`. Railway now deprecates `railway.json` and `railway.toml`; its documented cutoff for reading existing legacy files is 1 January 2027. Do not create a new legacy config file. [Infrastructure as Code](https://docs.railway.com/infrastructure-as-code)
+
+No IaC file has been added here: an authenticated target environment and an installed, matching IaC SDK are not available to validate a real resource plan. The checked-in Dockerfile is usable independently of such a file. The intended follow-up is:
+
+1. Connect the authorized Railway workspace and identify the exact project, environment and service. Inspect existing resources before creating or importing anything.
+2. Select the current project repository as the source, with the repository root as the build context. Railway detects the root `Dockerfile`. Leave the image's start command in place. [Dockerfiles](https://docs.railway.com/builds/dockerfiles) · [Start commands](https://docs.railway.com/deployments/start-command)
+3. Keep the service stopped and without an active token while preparing the single `/data` volume, variables, restart policy and cutover. Disable GitHub autodeploys; if they are ever enabled for launcher maintenance, require the main-branch CI checks first. [GitHub autodeploys](https://docs.railway.com/deployments/github-autodeploys)
+4. For an existing target, import its configuration with `railway config pull`; for a genuinely new configuration, use `railway config init`. Use the default secret-preserving import. Do not use `--include-variables`.
+5. Inspect ownership. A full project definition owns the whole environment; omitting a resource can delete it. In a shared or multi-repository environment, use the documented named partial for only this worker and its volume. Do not silently adopt or omit unrelated resources.
+6. Validate the generated file against the installed SDK, then run `railway config plan`. Its default output redacts values; do not use `--show-values`. The plan must show exactly the reviewed worker/volume changes and no unintended deletion, resize, detachment or region move.
+7. Review that concrete plan before any `apply`, service start or paid resource change. Planning is read-only; applying is not. A saved plan pins the environment's configuration and authoring tree, so recreate a plan if either changes.
+
+The documented helpers support service `start`, `env`, `volumeMounts`, and `volume(name, { region, sizeMB })`. The appropriate region and capacity depend on the actual account and measured state size. `preserve()` retains a value already present in Railway; it cannot provide a missing Discord token. Do not invent SDK fields for restart policy or Serverless. Set those in the service settings and inspect the generated/imported configuration supported by the installed version. [IaC reference](https://docs.railway.com/infrastructure-as-code/reference)
+
+## Token preservation
+
+The Windows launcher reads the DPAPI-encrypted token at `%LOCALAPPDATA%\PetCrackersBot\secrets\discord-token.dpapi`. The Linux Node launcher does not read or decrypt that file. Copying it into the image or volume would not configure the cloud bot.
+
+The same existing token must be handed off once to the sealed `DISCORD_BOT_TOKEN` variable through an authorized local/secret workflow. It stays out of chat, Git, screenshots, command arguments, release bundles and migration archives. Keep the local DPAPI file intact for a controlled rollback. There is no need to reset the Discord token merely to change hosts.
+
+Railway's sealed variables remain available to deployments but cannot be revealed through the UI or retrieved through its API. They are not copied when duplicating services, environments or PR environments. Do not duplicate this bot service and copy its token into the duplicate. Do not put an infrastructure-admin `RAILWAY_TOKEN` into the bot's runtime variables. [Sealed variables](https://docs.railway.com/variables#sealed-variables)
+
+Once the cloud secret is correctly configured, normal process restarts and bot releases reuse it. **That transfer has not happened here**, and the existing Windows token has not been accessed or changed.
+
+## State preservation and first cutover
+
+The current installation already owns Discord channel/message/role IDs and recovery records. Starting with an empty state directory would lose that knowledge and could create duplicate server objects. Import a consistent snapshot before the first token-enabled cloud start.
+
+The migration snapshot must include all existing **feature state**, preserving relative paths and exact bytes: layout and emoji records; level roles and XP; welcome/rules and other panel identities; member selections; applications; bug reports and their pending file bytes; support tickets; suggestions; giveaways and persisted winners; game codes; moderation cases; game binding/cache; command registrations; and view/form/replay metadata. In particular, keep the nested `bug-reports`, `applications`, `support-desk`, `suggestions`, `giveaways`, `game-codes`, `member-hub`, `game-stats`, `community-history` and `server-health` directories when present. Inventory against the installed release rather than assuming this list never grows.
+
+Transfer these private records through the authenticated Railway volume file tooling. Do not put them in the public repository, an image layer or a public download. Preserve pending attachment bytes along with their records. Verify an inventory of relative paths, counts, byte lengths and hashes without printing ticket text or upload URLs. [Railway volume file commands](https://docs.railway.com/cli/volume)
+
+| Local content | Migration treatment |
+| --- | --- |
+| Feature JSON, panel bindings and nested records | Preserve exactly in the corresponding paths under `/data` |
+| Pending report attachment bytes | Preserve with their report records |
+| `secrets/` and legacy `.token.dpapi` | Keep on Windows; use the separate sealed-variable handoff |
+| `launcher/`, `logs/` and temporary write files | Exclude from the cloud application-state import |
+| `versions/`, `current.json` | Exclude from the first Linux import; install the verified Linux release afresh |
+| `updater.lock`, `runner-status.json`, `stop-request.json` | Exclude; these identify processes on the previous host |
+| `blocked-releases.json` | Review separately; retain genuine rejected-release hashes without copying platform-specific installation failures blindly |
+| Unknown files or symlinks | Stop and review the inventory before import |
+
+Carry out the eventual cutover in this order:
+
+1. Prepare and validate the image without the real Discord token. Identify the exact new empty volume and keep the cloud worker stopped. Prepare a secure local backup of the current data directory.
+2. Disable the existing Windows autostart shortcut `Pet Crackers Bot.lnk` by preserving it outside the Startup folder. **`STOP-WINDOWS.bat` alone leaves autostart enabled.** Preserve the token and launcher files.
+3. Stop the managed Windows launcher with the existing stop command and verify that both the launcher and bot child have exited. A closed terminal window is not evidence that the background bot stopped.
+4. Take the final consistent feature-state snapshot after shutdown. Compare it with the backup and review the import inventory. Do not copy a directory while the old bot is still writing to it.
+5. Upload the reviewed snapshot only to the selected volume. Railway's `volume files` tooling supports directory upload. Verify the resulting tree: for `PET_CRACKERS_DATA_DIR=/data`, `server-layout.json` must be `/data/server-layout.json`, not inside an extra nested import folder. Do not overwrite an unexplained non-empty volume.
+6. Verify the existing guild binding, saved panel/role IDs and required feature records privately. Keep any corrupt or ambiguous record intact for diagnosis; do not reset it to force setup.
+7. Complete the sealed-token handoff and start exactly one cloud worker. Verify the same bot identity, the expected release and Discord readiness. Let existing pending operations reconcile from their durable state.
+8. Verify one ordinary automatic bot update and one controlled worker restart with the same volume. Confirm that channels, panels, tickets, XP, giveaways and other retained state were not recreated or lost. Keep the Windows startup disabled afterwards.
+
+This cutover is **still pending**. No step involving the user's computer, account, private records or secret has been represented as completed.
+
+## Ongoing updates, health and rollback
+
+Normal bot releases continue to use the current immutable bundle and `latest.json` process. The worker polls about every three minutes, prepares the new release while its child stays active, then performs the existing readiness-gated handover. The image is redeployed for launcher or Node/base changes; routine UI and feature changes do not need a Railway redeploy. Keep the persistent volume attached to the same worker throughout.
+
+Railway's process/deployment state alone is not proof of a Discord login. There is no HTTP endpoint in this image. Railway HTTP healthchecks also run at deployment time rather than continuously, and do not remove the volume-backed redeploy interruption. Confirm actual connection through the launcher's safe status projection and the administrator-only `/server-status` view. Do not publish raw runner files, process identifiers or private feature records. [Healthchecks](https://docs.railway.com/deployments/healthchecks)
+
+Use volume backups only after reviewing the account's backup settings and cost. A generic worker volume does not automatically receive a backup schedule. A backup can restore local files, but restoring older state does not undo actions already applied to Discord: old snapshots can lose deduplication and ownership records. Stop the writer and review that divergence before any restore. [Railway backups](https://docs.railway.com/volumes/backups)
+
+For rollback to Windows, first stop the Railway deployment and verify it is stopped. If the cloud bot processed new activity, take a final consistent cloud state snapshot and preserve those newer records; restarting the old Windows snapshot as-is can lose actions and recovery data. Reconcile/import the current feature state, then start the single Windows launcher with its preserved local token. Re-enable its autostart only after the cloud worker remains stopped. Do not run both hosts during a rollback.
+
+## Validation completed and remaining
+
+Completed locally: the new lock regression was reproduced against the old implementation; seven focused lock tests and fourteen existing updater lifecycle tests pass after the change. These cover persistent PID collisions, ephemeral locking, active-instance rejection, ownership-safe release, invalid paths, symlink rejection, environment configuration and sanitized CLI errors. The official image tag/digest and Railway contracts above were retrieved through Firecrawl.
+
+**Not performed:** a real Docker image build or start, a Railway account plan/apply, volume provisioning/import, sealed-token transfer, Windows shutdown or live cloud Discord login. Docker, Podman and image-inspection CLIs are absent from this workspace. Those deployment checks remain required before the service can be called operational.

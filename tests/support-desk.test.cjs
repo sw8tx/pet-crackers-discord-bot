@@ -11,7 +11,8 @@ const {
 } = require('../bot/node_modules/discord.js');
 const { provisionSupportDesk, handleSupportInteraction } = require('../bot/support-desk.cjs');
 const { buildSupportPanel, buildSupportModal, buildSupportTicket, buildSupportHelp, SUPPORT_IDS: IDS,
-  SUPPORT_AREAS: AREAS, SUPPORT_LIMITS: LIMITS } = require('../bot/support-content.cjs');
+  SUPPORT_AREAS: AREAS, SUPPORT_LIMITS: LIMITS, ticketIds } = require('../bot/support-content.cjs');
+const { SUPPORT_TICKET_UI_VERSION, SUPPORT_HISTORY_LIMIT, SUPPORT_RECORD_MAX_BYTES, appendSupportEvent } = require('../bot/support-workflow.cjs');
 
 const GUILD_ID = '100000000000000001';
 const OTHER_GUILD_ID = '100000000000000002';
@@ -52,6 +53,18 @@ function makeBaseGuild(id = GUILD_ID) {
     id, available: true, mutations: [], roles: { everyone, cache: new Collection([[id, everyone]]) },
     members: { me, fetchMe: async () => me, fetch: async userId => ({ id: userId, permissions: new PermissionsBitField() }) },
     emojis: { cache: new Collection() },
+  };
+  everyone.guild = guild;
+  guild.staff = new Set();
+  guild.fetch = async () => { guild.ioGuard?.(); await guild.beforeGuildFetch?.(); return guild; };
+  guild.roles.fetch = async () => { guild.ioGuard?.(); await guild.beforeRolesFetch?.(); return new Collection(guild.roles.cache); };
+  guild.members.fetch = async request => {
+    guild.ioGuard?.();
+    assert.equal(request.force, true); assert.equal(request.cache, false);
+    await guild.beforeMemberFetch?.(request.user);
+    if (guild.memberFetchError) throw guild.memberFetchError;
+    return { id: request.user, guild, user: { id: request.user, bot: false },
+      permissions: new PermissionsBitField(guild.staff.has(request.user) ? [P.Administrator] : []) };
   };
   function overwrites(raw = []) {
     return new Collection(raw.map(item => [item.id, {
@@ -238,7 +251,8 @@ async function environment(t) {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pet-crackers-support-'));
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
   const guild = makeBaseGuild(); guild.ownerId = SECOND_ADMIN_ID;
-  const env = { dataDir, guild, client: makeClient([guild]), time: Date.now(), nextInteraction: 700000000000000000n };
+  const env = { dataDir, guild, client: makeClient([guild]), time: Date.now(), nextInteraction: 700000000000000000n,
+    nextReply: 800000000000000000n };
   await fs.writeFile(path.join(dataDir, 'server-layout.json'), JSON.stringify({ schema: 1, guildId: GUILD_ID,
     categoryIds: {}, channelIds: { support: SOURCE_ID }, completedVersion: null }));
   return env;
@@ -255,13 +269,27 @@ const sends = env => env.guild.mutations.filter(item => item.method === 'send');
 const allText = item => item.calls.map(call => messageText(call.payload)).join('\n');
 function interaction(env, customId, changes = {}) {
   const calls = [];
+  if (changes.memberPermissions?.has(P.Administrator)) env.guild.staff.add(changes.user?.id || USER_ID);
   return { id: (++env.nextInteraction).toString(), client: env.client, guildId: GUILD_ID, guild: env.guild,
     channelId: SOURCE_ID, channel: env.guild.source, user: { id: USER_ID }, memberPermissions: new PermissionsBitField(),
     message: env.guild.source.messages.cache.find(message => message.components.some(component => component.components?.some(child => child.custom_id === IDS.select))),
     customId, deferred: false, replied: false, calls, isButton: () => true, isModalSubmit: () => false, isStringSelectMenu: () => false,
     async showModal(modal) { assert.equal(this.deferred || this.replied, false); calls.push({ method: 'modal', payload: modal.toJSON() }); this.replied = true; },
     async deferReply(payload) { assert.ok(Number(payload.flags) & MessageFlags.Ephemeral); this.deferred = true; calls.push({ method: 'defer', payload }); },
-    async editReply(payload) { assert.equal(this.deferred, true); assert.equal(Number(payload.flags) & MessageFlags.Ephemeral, 0); validateV2(payload); calls.push({ method: 'edit', payload }); this.replied = true; },
+    async deferUpdate() { this.deferred = true; calls.push({ method: 'deferUpdate', payload: {} }); },
+    async editReply(payload) {
+      assert.equal(this.deferred, true); assert.equal(Number(payload.flags) & MessageFlags.Ephemeral, 0); validateV2(payload);
+      calls.push({ method: 'edit', payload });
+      await env.beforeReplyEdit?.(this, payload);
+      const updatingView = this.message?.flags?.has?.(MessageFlags.Ephemeral);
+      const reply = updatingView ? this.message : this.responseMessage || {
+        id: (++env.nextReply).toString(), guildId: this.guildId, channelId: this.channelId, author: { id: BOT_ID, bot: true },
+        applicationId: BOT_ID, webhookId: BOT_ID, flags: new MessageFlagsBitField(MessageFlags.Ephemeral | MessageFlags.IsComponentsV2), components: [],
+      };
+      reply.components = clone(payload.components); this.responseMessage = reply;
+      if (env.loseReplyEditResponseOnce) { env.loseReplyEditResponseOnce = false; throw new Error('Lost successful private reply edit'); }
+      this.replied = true; return reply;
+    },
     async reply(payload) { assert.ok(Number(payload.flags) & MessageFlags.Ephemeral); validateV2(payload); calls.push({ method: 'reply', payload }); this.replied = true; },
     ...changes };
 }
@@ -296,6 +324,36 @@ async function close(env, record) {
   const saved = await readRecord(env, record.nonce); assert.equal(saved.status, 'closed', allText(click)); return saved;
 }
 function latch() { let release; const promise = new Promise(resolve => { release = resolve; }); return { promise, release }; }
+async function followupModal(env, record, action, changes = {}) {
+  const click = privateInteraction(env, record, action, changes); await handle(env, click);
+  const modal = click.calls.find(call => call.method === 'modal'); assert.ok(modal, allText(click)); return modal.payload;
+}
+function noteSubmission(env, record, modal, text, changes = {}) {
+  return privateInteraction(env, record, 'details', { customId: modal.custom_id, isButton: () => false, isModalSubmit: () => true,
+    fields: new ModalSubmitFields([{ type: ComponentType.Label, component: { type: ComponentType.TextInput, customId: 'note', value: text } }]), ...changes });
+}
+async function addDetails(env, record, text, changes = {}) {
+  const modal = await followupModal(env, record, 'details', changes); const submitted = noteSubmission(env, record, modal, text, changes);
+  await handle(env, submitted); assert.match(allText(submitted), /details are saved/); return readRecord(env, record.nonce);
+}
+async function openHistory(env, record, changes = {}) {
+  const click = privateInteraction(env, record, 'history', changes); await handle(env, click);
+  const view = (await readState(env)).historyViews?.[click.user.id];
+  assert.ok(view?.messageId, allText(click)); assert.equal(click.responseMessage?.id, view.messageId);
+  return { view, message: click.responseMessage, click };
+}
+function copyReply(message) { return { ...message, components: clone(message.components), flags: new MessageFlagsBitField(message.flags.bitfield) }; }
+function historyNavigation(env, saved, action, changes = {}) {
+  return interaction(env, IDS[action] + saved.view.nonce, { user: { id: saved.view.userId }, channelId: saved.view.channelId,
+    channel: env.guild.channels.cache.get(saved.view.channelId), message: saved.message, ...changes });
+}
+function legacySummary(message, id) {
+  const expected = new Set(ticketIds(id, { legacy: true }));
+  const controls = message.components.flatMap(component => component.components || []).filter(component => expected.has(component.custom_id));
+  assert.equal(controls.length, 4);
+  message.components = [{ type: ComponentType.TextDisplay, content: 'Legacy support request.' },
+    { type: ComponentType.ActionRow, components: clone(controls) }];
+}
 
 test('real SDK emits a flat V2 support panel, genuine category select and bounded Label modals', () => {
   const panel = buildSupportPanel(); validateV2(panel);
@@ -625,5 +683,393 @@ test('unknown channel-create outcomes without an authoritative match are not bli
   await handle(env, submit(env, id)); assert.equal((await readRecord(env, id)).channelAttempted, true);
   const count = creates(env).length;
   assert.equal((await run(env)).code, 'SUPPORT_CREATE_UNCERTAIN'); assert.equal(creates(env).length, count);
+});
+
+test('support follow-up questions and member answers remain private, update waiting state and survive restart', async t => {
+  const env = await prepared(t); let record = await ticket(env); const initialDetails = record.details;
+  await handle(env, privateInteraction(env, record, 'claim', administrator));
+  env.guild.ioGuard = () => { throw new Error('Opening a support modal must not use Discord REST.'); };
+  const question = await followupModal(env, record, 'info', administrator); delete env.guild.ioGuard;
+  const submitted = noteSubmission(env, record, question, 'Which device were you using?', administrator);
+  env.guild.ioGuard = () => assert.equal(submitted.deferred, true);
+  await handle(env, submitted); delete env.guild.ioGuard;
+  record = await readRecord(env, record.nonce); assert.equal(record.workflow.stage, 'waiting_on_member');
+  assert.equal(record.workflow.history.filter(event => event.kind === 'request_info').length, 1);
+  record = await addDetails(env, record, 'Windows PC, just after the menu opened.');
+  assert.equal(record.workflow.stage, 'waiting_on_team'); assert.equal(record.assigneeId, SECOND_ADMIN_ID);
+  assert.equal(record.details, initialDetails); assert.equal(record.workflow.history.at(-1).actorId, USER_ID);
+  const before = clone(record.workflow.history); env.client = makeClient([env.guild]);
+  assert.equal((await run(env)).status, 'complete'); assert.deepEqual((await readRecord(env, record.nonce)).workflow.history, before);
+  const publicWrites = env.guild.mutations.filter(item => item.channelId === SOURCE_ID && item.payload);
+  assert.equal(publicWrites.some(item => messageText(item.payload).includes('Which device')), false);
+  assert.equal(publicWrites.some(item => messageText(item.payload).includes('Windows PC')), false);
+  assert.equal(sends(env).filter(item => item.channelId === record.channelId).length, 1);
+});
+
+test('support follow-up forms bind actor, source, nonce, expiry and note limits and cannot be replayed', async t => {
+  const env = await prepared(t); const record = await ticket(env); const modal = await followupModal(env, record, 'details');
+  const before = env.guild.mutations.length;
+  for (const changes of [{ user: { id: OTHER_USER_ID } }, { guildId: OTHER_GUILD_ID }, { channelId: SOURCE_ID },
+    { message: env.guild.source.messages.cache.first() }, { customId: IDS.note + 'f'.repeat(24) }]) {
+    await handle(env, noteSubmission(env, record, modal, 'Not accepted from a wrong binding.', changes));
+  }
+  for (const text of [' ', '\u202E', 'x'.repeat(1001)]) await handle(env, noteSubmission(env, record, modal, text));
+  assert.equal((await readRecord(env, record.nonce)).workflow.history.length, 0); assert.equal(env.guild.mutations.length, before);
+  const accepted = noteSubmission(env, record, modal, 'A valid private update.'); await handle(env, accepted);
+  assert.match(allText(accepted), /details are saved/);
+  await handle(env, noteSubmission(env, record, modal, 'A valid private update.'));
+  assert.equal((await readRecord(env, record.nonce)).workflow.history.length, 1);
+  const expired = await followupModal(env, record, 'details'); env.time += 16 * 60_000;
+  const late = noteSubmission(env, record, expired, 'This update is too late.'); await handle(env, late);
+  assert.match(allText(late), /expired/); assert.equal((await readRecord(env, record.nonce)).workflow.history.length, 1);
+});
+
+test('saved support notes recover a failed form-consumption write and a lost summary response without duplicate history', async t => {
+  const env = await prepared(t); const record = await ticket(env); const modal = await followupModal(env, record, 'details');
+  const noteId = modal.custom_id.slice(IDS.note.length); const originalRename = fs.rename; let failed = false;
+  t.mock.method(fs, 'rename', async (from, to) => {
+    if (!failed && to === path.join(env.dataDir, 'support-desk.json') &&
+        (await readRecord(env, record.nonce)).workflow.history.some(event => event.id === 'f:' + noteId)) {
+      failed = true; throw Object.assign(new Error('Simulated index write failure'), { code: 'EIO' });
+    }
+    return originalRename(from, to);
+  });
+  await handle(env, noteSubmission(env, record, modal, 'Persisted before the nonce is consumed.'));
+  assert.equal(failed, true); assert.equal((await readRecord(env, record.nonce)).workflow.history.length, 1);
+  assert.equal((await readState(env)).actionForms[USER_ID].nonce, noteId);
+  await handle(env, noteSubmission(env, record, modal, 'Persisted before the nonce is consumed.'));
+  assert.equal((await readRecord(env, record.nonce)).workflow.history.length, 1);
+  assert.equal((await readState(env)).actionForms[USER_ID], undefined);
+  const second = await followupModal(env, record, 'details'); env.guild.loseMessageEditResponseOnce = true;
+  await handle(env, noteSubmission(env, record, second, 'Saved despite an uncertain summary edit.'));
+  let saved = await readRecord(env, record.nonce); assert.equal(saved.workflow.history.length, 2);
+  assert.notEqual(saved.renderedRevision, saved.revision);
+  env.client = makeClient([env.guild]); assert.equal((await run(env)).status, 'complete');
+  saved = await readRecord(env, record.nonce); assert.equal(saved.renderedRevision, saved.revision); assert.equal(saved.workflow.history.length, 2);
+  assert.equal(sends(env).filter(item => item.channelId === record.channelId).length, 1);
+});
+
+test('support history is a private stable snapshot edited in place with a full original request and recorded notes', async t => {
+  const env = await prepared(t); let record = await ticket(env);
+  record = await addDetails(env, record, 'First saved note.'); record = await addDetails(env, record, 'Second saved note.');
+  const before = env.guild.mutations.length;
+  const saved = await openHistory(env, record); assert.match(allText(saved.click), /Original request/);
+  assert.ok(allText(saved.click).includes(record.details.slice(0, -1))); assert.equal(saved.view.entryCount, 2);
+  const next = historyNavigation(env, saved, 'next'); await handle(env, next);
+  assert.deepEqual(next.calls.map(call => call.method), ['deferUpdate', 'edit']);
+  assert.match(allText(next), /First saved note/); assert.equal(next.responseMessage.id, saved.message.id);
+  await handle(env, historyNavigation(env, saved, 'next', { id: next.id }));
+  assert.equal((await readState(env)).historyViews[USER_ID].page, 1, 'Replaying navigation must not advance twice.');
+  assert.equal(env.guild.mutations.length, before, 'Private history never posts or edits a channel message.');
+  record = await addDetails(env, record, 'New activity after the snapshot.');
+  const last = historyNavigation(env, saved, 'last'); await handle(env, last);
+  assert.match(allText(last), /Second saved note/); assert.doesNotMatch(allText(last), /New activity/);
+  const refreshed = await openHistory(env, record); assert.equal(refreshed.view.entryCount, 3);
+  const newest = historyNavigation(env, refreshed, 'last'); await handle(env, newest);
+  assert.match(allText(newest), /New activity after the snapshot/);
+  const replaced = historyNavigation(env, saved, 'first'); await handle(env, replaced);
+  assert.match(allText(replaced), /expired or could not be verified/);
+});
+
+test('history navigation reserves its order before independent update acknowledgements finish', async t => {
+  const env = await prepared(t); let record = await ticket(env);
+  record = await addDetails(env, record, 'First update.'); record = await addDetails(env, record, 'Second update.');
+  const saved = await openHistory(env, record); const unblock = latch(); let firstStarted = false;
+  const first = historyNavigation(env, saved, 'next', { async deferUpdate() {
+    firstStarted = true; await unblock.promise; this.deferred = true; this.calls.push({ method: 'deferUpdate', payload: {} });
+  } });
+  const firstPending = handle(env, first); assert.equal(firstStarted, true);
+  const second = historyNavigation(env, saved, 'next'); const secondPending = handle(env, second);
+  try {
+    assert.equal(second.deferred, true);
+    assert.equal((await readState(env)).historyViews[USER_ID].page, 0);
+  } finally { unblock.release(); await Promise.all([firstPending, secondPending]); }
+  assert.equal((await readState(env)).historyViews[USER_ID].page, 2);
+  assert.match(allText(second), /Second update/);
+});
+
+test('a follow-up modal opens immediately while a prior ticket update waits on Discord', async t => {
+  const env = await prepared(t); const record = await ticket(env); const entered = latch(); const unblock = latch();
+  env.guild.beforeMessageEdit = async () => { entered.release(); await unblock.promise; };
+  const claiming = handle(env, privateInteraction(env, record, 'claim', administrator)); await entered.promise;
+  let timer;
+  try {
+    const opening = followupModal(env, record, 'details');
+    const modal = await Promise.race([opening, new Promise(resolve => { timer = setTimeout(() => resolve(null), 1000); })]);
+    assert.ok(modal?.custom_id.startsWith(IDS.note), 'Local form preparation must not wait behind network-bound ticket work.');
+  } finally { clearTimeout(timer); unblock.release(); await claiming; delete env.guild.beforeMessageEdit; }
+});
+
+test('queued support staff actions recheck revoked administrator authority and distinguish uncertain reads', async t => {
+  const env = await prepared(t); const record = await ticket(env); const entered = latch(); const unblock = latch();
+  env.guild.beforeMessageEdit = async () => { entered.release(); await unblock.promise; };
+  const first = handle(env, privateInteraction(env, record, 'claim', administrator)); await entered.promise;
+  const closing = privateInteraction(env, record, 'close', secondAdmin); const second = handle(env, closing);
+  assert.equal(closing.deferred, true); env.guild.staff.delete(OTHER_USER_ID);
+  unblock.release(); await Promise.all([first, second]); delete env.guild.beforeMessageEdit;
+  assert.equal((await readRecord(env, record.nonce)).status, 'open'); assert.match(allText(closing), /Current server administrator access/);
+  for (const [failure, expected] of [
+    [Object.assign(new Error('Uncertain authority read with private marker'), { code: 'ECONNRESET' }), /could not be verified/],
+    [Object.assign(new Error('Unknown member'), { code: 10007, status: 404 }), /Current server administrator access/],
+  ]) {
+    env.guild.memberFetchError = failure;
+    const click = privateInteraction(env, record, 'close', secondAdmin); const before = env.guild.mutations.length;
+    await handle(env, click); assert.match(allText(click), expected); assert.doesNotMatch(allText(click), /private marker/);
+    assert.equal((await readRecord(env, record.nonce)).status, 'open'); assert.equal(env.guild.mutations.length, before);
+  }
+});
+
+test('an administrator lookup cannot leave support mutations using an outdated private overwrite snapshot', async t => {
+  const env = await prepared(t); const record = await ticket(env); const channel = env.guild.channels.cache.get(record.channelId);
+  env.guild.beforeMemberFetch = async () => { channel.permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel); };
+  const claim = privateInteraction(env, record, 'claim', secondAdmin); const before = env.guild.mutations.length;
+  await handle(env, claim);
+  assert.equal((await readRecord(env, record.nonce)).assigneeId, null); assert.equal((await readRecord(env, record.nonce)).workflow.history.length, 0);
+  assert.match(allText(claim), /SUPPORT_CHANNEL_CONFLICT/); assert.equal(env.guild.mutations.length, before);
+});
+
+test('private history rejects a different viewer, guild, channel, response, application or expired view', async t => {
+  const env = await prepared(t); let record = await ticket(env); record = await addDetails(env, record, 'PRIVATEEVIDENCETOKEN');
+  const saved = await openHistory(env, record);
+  for (const changes of [{ user: { id: OTHER_USER_ID } }, { guildId: OTHER_GUILD_ID }, { channelId: SOURCE_ID },
+    { message: { ...copyReply(saved.message), id: '800000000000009999' } },
+    { message: { ...copyReply(saved.message), applicationId: OTHER_USER_ID } },
+    { message: { ...copyReply(saved.message), webhookId: OTHER_USER_ID } }]) {
+    const click = historyNavigation(env, { ...saved, message: copyReply(saved.message) }, 'last', changes);
+    await handle(env, click); assert.doesNotMatch(allText(click), /PRIVATEEVIDENCETOKEN/);
+    assert.equal((await readState(env)).historyViews[USER_ID].page, 0);
+  }
+  env.time += 16 * 60_000;
+  const expired = historyNavigation(env, { ...saved, message: copyReply(saved.message) }, 'last'); await handle(env, expired);
+  assert.match(allText(expired), /expired or could not be verified/); assert.doesNotMatch(allText(expired), /PRIVATEEVIDENCETOKEN/);
+});
+
+test('every administrator history page checks current authority while the opener keeps access during role-read outages', async t => {
+  for (const uncertain of [false, true]) {
+    const env = await prepared(t); let record = await ticket(env); record = await addDetails(env, record, 'PRIVATEEVIDENCETOKEN');
+    const saved = await openHistory(env, record, secondAdmin);
+    if (uncertain) env.guild.memberFetchError = Object.assign(new Error('Authority response unavailable'), { code: 'ECONNRESET' });
+    else env.guild.staff.delete(OTHER_USER_ID);
+    const denied = historyNavigation(env, saved, 'last'); await handle(env, denied);
+    assert.doesNotMatch(allText(denied), /PRIVATEEVIDENCETOKEN/);
+    assert.match(allText(denied), uncertain ? /could not be verified/ : /Current server administrator access/);
+    assert.equal((await readState(env)).historyViews[OTHER_USER_ID].page, 0);
+    env.guild.fetch = async () => { throw new Error('Opener access must not depend on administrator REST lookup'); };
+    const own = await openHistory(env, record); const next = historyNavigation(env, own, 'last'); await handle(env, next);
+    assert.match(allText(next), /PRIVATEEVIDENCETOKEN/);
+  }
+});
+
+test('private history never discloses a note after channel privacy or its exact summary binding changes', async t => {
+  for (const alteration of ['privacy', 'summary', 'channel']) {
+    const env = await prepared(t); let record = await ticket(env); record = await addDetails(env, record, 'PRIVATEEVIDENCETOKEN');
+    const saved = await openHistory(env, record); const channel = env.guild.channels.cache.get(record.channelId);
+    if (alteration === 'privacy') channel.permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel);
+    else if (alteration === 'summary') channel.messages.cache.delete(record.messageId);
+    else env.guild.channels.cache.delete(record.channelId);
+    const before = env.guild.mutations.length; const click = historyNavigation(env, saved, 'last'); await handle(env, click);
+    assert.doesNotMatch(allText(click), /PRIVATEEVIDENCETOKEN/); assert.equal(env.guild.mutations.length, before);
+    assert.equal((await readState(env)).historyViews[USER_ID].page, 0);
+    assert.equal((await readRecord(env, record.nonce)).workflow.history.length, 1);
+  }
+});
+
+test('new support modal, note and history ACK uncertainty never performs a second response or an unacknowledged action', async t => {
+  for (const flag of [false, true]) {
+    const env = await prepared(t); const record = await ticket(env); const before = env.guild.mutations.length;
+    const opening = privateInteraction(env, record, 'details', { async showModal(modal) {
+      this.calls.push({ method: 'modal', payload: modal.toJSON() }); this.replied = flag; throw new Error('Lost follow-up modal response');
+    } });
+    await handle(env, opening); assert.deepEqual(opening.calls.map(call => call.method), ['modal']);
+    const modal = opening.calls[0].payload; let attempts = 0;
+    const loseDefer = { async deferReply() { attempts++; this.deferred = flag; throw new Error('Lost initial ACK'); } };
+    const note = noteSubmission(env, record, modal, 'Not accepted without its ACK.', loseDefer); await handle(env, note);
+    assert.equal(note.calls.length, 0); assert.equal((await readRecord(env, record.nonce)).workflow.history.length, 0);
+    const view = privateInteraction(env, record, 'history', loseDefer); await handle(env, view);
+    assert.equal(view.calls.length, 0); assert.equal((await readState(env)).historyViews, undefined); assert.equal(attempts, 2);
+    assert.equal(env.guild.mutations.length, before);
+    const saved = await openHistory(env, record);
+    const navigation = historyNavigation(env, saved, 'next', { async deferUpdate() { attempts++; this.deferred = flag; throw new Error('Lost update ACK'); } });
+    await handle(env, navigation); assert.equal(navigation.calls.length, 0); assert.equal(attempts, 3);
+    assert.equal((await readState(env)).historyViews[USER_ID].page, 0);
+  }
+});
+
+test('an uncertain first history response never guesses its ephemeral message ID and a fresh view recovers', async t => {
+  const env = await prepared(t); let record = await ticket(env); record = await addDetails(env, record, 'PRIVATEEVIDENCETOKEN');
+  env.loseReplyEditResponseOnce = true;
+  const click = privateInteraction(env, record, 'history'); await handle(env, click);
+  const view = (await readState(env)).historyViews[USER_ID]; assert.equal(view.messageId, null);
+  const delivered = { ...click.responseMessage, components: clone(click.calls.find(call => call.method === 'edit').payload.components) };
+  const navigation = historyNavigation(env, { view, message: delivered }, 'last'); await handle(env, navigation);
+  assert.match(allText(navigation), /expired or could not be verified/); assert.doesNotMatch(allText(navigation), /PRIVATEEVIDENCETOKEN/);
+  const fresh = await openHistory(env, record); assert.notEqual(fresh.view.nonce, view.nonce);
+  assert.ok(fresh.view.messageId); assert.equal(sends(env).filter(item => item.channelId === record.channelId).length, 1);
+});
+
+test('inconsistent support ownership never returns another member’s private channel through My Ticket or the area menu', async t => {
+  const env = await prepared(t); const record = await ticket(env); const state = await readState(env);
+  delete state.active[USER_ID]; state.active[OTHER_USER_ID] = record.nonce; state.latest[OTHER_USER_ID] = record.nonce;
+  state.ticketCount = 2; await saveState(env, state); const before = env.guild.mutations.length;
+  for (const click of [interaction(env, IDS.mine, { user: { id: OTHER_USER_ID } }), interaction(env, IDS.select, {
+    user: { id: OTHER_USER_ID }, values: ['general'], isButton: () => false, isStringSelectMenu: () => true,
+  })]) {
+    await handle(env, click); assert.equal(allText(click).includes('<#' + record.channelId + '>'), false);
+    assert.equal(click.calls.some(call => call.method === 'modal'), false);
+  }
+  assert.equal(env.guild.mutations.length, before); assert.deepEqual((await readState(env)).active, state.active);
+});
+
+test('a team question submission checks fresh authority again after its modal was opened', async t => {
+  const env = await prepared(t); const record = await ticket(env); const modal = await followupModal(env, record, 'info', secondAdmin);
+  const submitted = noteSubmission(env, record, modal, 'This question must not be accepted after revocation.', secondAdmin);
+  env.guild.staff.delete(OTHER_USER_ID); const before = env.guild.mutations.length;
+  await handle(env, submitted); assert.match(allText(submitted), /Current server administrator access/);
+  assert.equal((await readRecord(env, record.nonce)).workflow.history.length, 0); assert.equal(env.guild.mutations.length, before);
+  assert.equal((await readState(env)).actionForms[OTHER_USER_ID].nonce, modal.custom_id.slice(IDS.note.length));
+});
+
+test('private support follow-up and history keep working after the public source channel is removed', async t => {
+  const env = await prepared(t); let record = await ticket(env); env.guild.channels.cache.delete(SOURCE_ID);
+  const before = creates(env).length;
+  record = await addDetails(env, record, 'Still available in this exact private ticket.');
+  const saved = await openHistory(env, record); const next = historyNavigation(env, saved, 'last'); await handle(env, next);
+  assert.match(allText(next), /Still available in this exact private ticket/);
+  assert.equal((await run(env)).code, 'SAVED_CHANNEL_UNAVAILABLE'); assert.equal(creates(env).length, before);
+  assert.equal(env.guild.channels.cache.has(SOURCE_ID), false);
+});
+
+test('legacy closed support cards migrate in bounded batches without replacing channels, messages or original fields', async t => {
+  const env = await prepared(t); const records = [];
+  for (let index = 0; index < 4; index++) {
+    const userId = (BigInt(USER_ID) + BigInt(index)).toString(); let record = await ticket(env, 'general', userId);
+    await handle(env, privateInteraction(env, record, 'close', { user: { id: userId } }));
+    record = await readRecord(env, record.nonce); assert.equal(record.status, 'closed'); delete record.workflow;
+    const channel = env.guild.channels.cache.get(record.channelId); legacySummary(channel.messages.cache.get(record.messageId), record.nonce);
+    await saveRecord(env, record); records.push(record);
+  }
+  const edits = env.guild.mutations.filter(item => item.method === 'message.edit').length;
+  const sendsBefore = sends(env).length; const createsBefore = creates(env).length;
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal(env.guild.mutations.filter(item => item.method === 'message.edit').length - edits, 3);
+  assert.equal((await run(env)).status, 'complete');
+  for (const prior of records) {
+    const saved = await readRecord(env, prior.nonce);
+    assert.equal(saved.workflow.uiVersion, SUPPORT_TICKET_UI_VERSION); assert.equal(saved.workflow.legacy, true);
+    assert.deepEqual(saved.workflow.history, []); assert.equal(saved.details, prior.details); assert.equal(saved.subject, prior.subject);
+    assert.equal(saved.channelId, prior.channelId); assert.equal(saved.messageId, prior.messageId); assert.equal(saved.status, 'closed');
+    assert.equal(env.guild.channels.cache.get(saved.channelId).permissionsFor(saved.userId).has(P.SendMessages), false);
+  }
+  assert.equal(sends(env).length, sendsBefore); assert.equal(creates(env).length, createsBefore);
+});
+
+test('legacy migration never recreates a deleted private summary', async t => {
+  const env = await prepared(t); let record = await close(env, await ticket(env)); delete record.workflow; await saveRecord(env, record);
+  const channel = env.guild.channels.cache.get(record.channelId); channel.messages.cache.delete(record.messageId);
+  const before = env.guild.mutations.length;
+  assert.equal((await run(env)).code, 'MESSAGE_UNAVAILABLE'); assert.equal(env.guild.mutations.length, before);
+  record = await readRecord(env, record.nonce); assert.equal(record.status, 'closed'); assert.equal(record.workflow, undefined);
+});
+
+test('an uncertain legacy summary is reconciled across old and new exact controls and ambiguity is never adopted', async t => {
+  for (const ambiguous of [false, true]) {
+    const env = await prepared(t); const id = await openForm(env); env.guild.loseSummaryResponseOnce = true;
+    await handle(env, submit(env, id)); const record = await readRecord(env, id); assert.equal(record.messageId, null);
+    delete record.workflow; await saveRecord(env, record);
+    const channel = env.guild.channels.cache.get(record.channelId); const original = channel.messages.cache.first();
+    legacySummary(original, id);
+    if (ambiguous) channel.addMessage(buildSupportTicket({ ...record, status: 'open' }));
+    const before = sends(env).length; const result = await run(env); const saved = await readRecord(env, id);
+    if (ambiguous) { assert.equal(result.code, 'AMBIGUOUS_EXISTING_MESSAGE'); assert.equal(saved.messageId, null); }
+    else {
+      assert.equal(result.status, 'complete'); assert.equal(saved.status, 'open'); assert.equal(saved.messageId, original.id);
+      assert.equal(saved.workflow.uiVersion, SUPPORT_TICKET_UI_VERSION); assert.deepEqual(saved.workflow.history, []);
+    }
+    assert.equal(sends(env).length, before); assert.equal(creates(env).length, 1);
+  }
+});
+
+test('a support history beyond the old record limit can still close at capacity and cannot reopen into an unclosable state', async t => {
+  const env = await prepared(t); let record = await ticket(env);
+  for (let number = 1; number < SUPPORT_HISTORY_LIMIT; number++) appendSupportEvent(record, {
+    id: 'f:' + number.toString(16).padStart(24, '0'), kind: 'add_details', actorId: USER_ID, at: env.time, text: '界'.repeat(1000),
+  });
+  await saveRecord(env, record);
+  const bytes = (await fs.stat(path.join(env.dataDir, 'support-desk', 'tickets', record.nonce + '.json'))).size;
+  assert.ok(bytes > 32768 && bytes < SUPPORT_RECORD_MAX_BYTES);
+  assert.equal((await run(env)).status, 'complete');
+  const details = privateInteraction(env, record, 'details'); await handle(env, details); assert.match(allText(details), /recorded activity is full/);
+  record = await close(env, record); assert.equal(record.workflow.history.length, SUPPORT_HISTORY_LIMIT);
+  const reopen = privateInteraction(env, record, 'reopen'); const before = env.guild.mutations.length; await handle(env, reopen);
+  assert.match(allText(reopen), /recorded activity is full/); assert.equal(env.guild.mutations.length, before);
+  assert.equal((await readState(env)).active[USER_ID], undefined);
+  const history = await openHistory(env, record); const last = historyNavigation(env, history, 'last'); await handle(env, last);
+  assert.match(allText(last), /Ticket closed/); assert.equal(history.view.entryCount, SUPPORT_HISTORY_LIMIT);
+  const nextTicket = await ticket(env); assert.notEqual(nextTicket.nonce, record.nonce);
+  assert.equal((await readRecord(env, record.nonce)).workflow.history.length, SUPPORT_HISTORY_LIMIT);
+});
+
+test('a saved support reopen intent restores its newer watermark before an older queued close is evaluated', async t => {
+  const env = await prepared(t); let record = await close(env, await ticket(env));
+  const staleClose = privateInteraction(env, record, 'close'); const newerReopen = privateInteraction(env, record, 'reopen');
+  const state = await readState(env); state.active[USER_ID] = record.nonce;
+  state.pendingReopens[USER_ID] = { nonce: record.nonce, actorId: USER_ID, interactionId: newerReopen.id, at: env.time };
+  await saveState(env, state); await handle(env, staleClose);
+  record = await readRecord(env, record.nonce);
+  assert.equal(record.status, 'open'); assert.equal(record.lastActionId, newerReopen.id);
+  assert.equal(record.workflow.history.filter(event => event.kind === 'closed').length, 1);
+  assert.equal(record.workflow.history.filter(event => event.kind === 'reopened').length, 1);
+  assert.equal((await readState(env)).pendingReopens[USER_ID], undefined);
+  assert.equal((await readState(env)).active[USER_ID], record.nonce);
+});
+
+test('ill-formed note submissions never consume a form or change the ticket; valid emoji remain usable', async t => {
+  const env = await prepared(t); let record = await ticket(env);
+  const modal = await followupModal(env, record, 'details');
+  const before = await readRecord(env, record.nonce); const state = await readState(env);
+  const mutations = env.guild.mutations.length;
+  for (const text of ['\uD800', '\uDC00', 'A\uD800B']) {
+    const invalid = noteSubmission(env, record, modal, text); await handle(env, invalid);
+    assert.match(allText(invalid), /form is expired, used or no longer matches/);
+    assert.deepEqual(await readRecord(env, record.nonce), before);
+    assert.deepEqual(await readState(env), state);
+    assert.equal(env.guild.mutations.length, mutations);
+  }
+  const valid = '🐾'.repeat(500); const submitted = noteSubmission(env, record, modal, valid); await handle(env, submitted);
+  record = await readRecord(env, record.nonce);
+  assert.equal(record.workflow.history[0].text, valid);
+  assert.equal(record.workflow.history.length, 1);
+  record = await close(env, record);
+  assert.equal(record.workflow.history.at(-1).kind, 'closed');
+});
+
+test('unexpected record overhead blocks a new close before saving intent or changing Discord permissions', async t => {
+  const env = await prepared(t); const record = await ticket(env);
+  record.extra = '';
+  record.extra = 'x'.repeat(SUPPORT_RECORD_MAX_BYTES - 80 - Buffer.byteLength(JSON.stringify(record, null, 2) + '\n'));
+  await saveRecord(env, record);
+  const recordFile = path.join(env.dataDir, 'support-desk', 'tickets', record.nonce + '.json');
+  const before = await fs.readFile(recordFile, 'utf8'); const state = await readState(env);
+  const channel = env.guild.channels.cache.get(record.channelId); const mutations = env.guild.mutations.length;
+  const click = privateInteraction(env, record, 'close'); await handle(env, click);
+  assert.match(allText(click), /cannot safely save its final update/);
+  assert.equal(await fs.readFile(recordFile, 'utf8'), before, 'Do not persist a half-started close or remove unexpected fields.');
+  assert.deepEqual(await readState(env), state);
+  assert.equal(channel.permissionOverwrites.cache.get(USER_ID).allow.has(P.SendMessages), true);
+  assert.equal(env.guild.mutations.length, mutations);
+});
+
+test('a stored close retains its authorized intent when final-record budget blocks pending recovery', async t => {
+  const env = await prepared(t); const record = await ticket(env);
+  record.status = 'closing'; record.lastActorId = SECOND_ADMIN_ID; record.lastActionId = '700000000000000999'; record.revision++;
+  record.extra = '';
+  record.extra = 'x'.repeat(SUPPORT_RECORD_MAX_BYTES - 80 - Buffer.byteLength(JSON.stringify(record, null, 2) + '\n'));
+  await saveRecord(env, record);
+  const before = await readRecord(env, record.nonce); const mutations = env.guild.mutations.length;
+  assert.equal((await run(env)).code, 'SUPPORT_RECORD_CAPACITY');
+  assert.deepEqual(await readRecord(env, record.nonce), before);
+  assert.equal((await readState(env)).active[USER_ID], record.nonce);
+  assert.equal(env.guild.mutations.length, mutations, 'No permission or summary write may precede the recovery preflight.');
+  assert.equal(env.guild.channels.cache.get(record.channelId).permissionOverwrites.cache.get(USER_ID).allow.has(P.SendMessages), true);
 });
 

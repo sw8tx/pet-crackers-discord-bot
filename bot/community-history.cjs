@@ -7,7 +7,9 @@ const { ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags, SeparatorBui
 const { dataDirectory, readJson, writeJson, lock, problem, snowflake, nonce, object, now,
   componentIds, isOwnedMessage, isOwnedInteractionReply } = require('./community-core.cjs');
 
-const PREFIXES = Object.freeze({ giveaways: 'pc:giveaway:history:', 'game-codes': 'pc:codes:history:', suggestions: 'pc:suggest:history:' });
+const PREFIXES = Object.freeze({ giveaways: 'pc:giveaway:history:', 'game-codes': 'pc:codes:history:',
+  suggestions: 'pc:suggest:history:', 'suggestion-reviews': 'pc:suggest:reviews:' });
+const ENTITY_FEATURE = 'suggestion-reviews';
 const TTL = 15 * 60_000;
 const MAX_ITEMS = 5000;
 const MAX_VIEW_BYTES = 8192;
@@ -15,12 +17,18 @@ const MAX_PAGE = MAX_ITEMS - 1;
 const key = value => typeof value === 'string' && /^[a-z][a-z0-9_]{0,15}$/.test(value);
 const timestamp = value => Number.isSafeInteger(value) && value >= 0 && value <= 8640000000000000;
 const flags = message => Number(message?.flags?.bitfield ?? message?.flags ?? 0);
+function validEntity(entity) {
+  return object(entity) && entity.type === 'suggestion' && nonce(entity.id)
+    && Object.keys(entity).length === 2;
+}
+function sameEntity(a, b) { return validEntity(a) && validEntity(b) && a.type === b.type && a.id === b.id; }
 
 function configuration(options) {
   if (!options || !Object.hasOwn(PREFIXES, options.feature) || !Array.isArray(options.filters) ||
       !options.filters.length || options.filters.length > 10 || !Number.isInteger(options.pageSize ?? 5) ||
       (options.pageSize ?? 5) < 1 || (options.pageSize ?? 5) > 10 || typeof options.bind !== 'function' ||
-      typeof options.list !== 'function' || typeof options.render !== 'function') throw problem('HISTORY_CONFIG_INVALID');
+      typeof options.list !== 'function' || typeof options.render !== 'function' ||
+      (options.feature === ENTITY_FEATURE ? !validEntity(options.entity) : options.entity != null)) throw problem('HISTORY_CONFIG_INVALID');
   const keys = new Set();
   for (const filter of options.filters) {
     if (!object(filter) || !key(filter.value) || keys.has(filter.value) || typeof filter.label !== 'string' ||
@@ -36,29 +44,36 @@ function viewPath(dir, feature, userId) {
   return path.join(dir, 'community-history', feature, userId + '.json');
 }
 function viewLock(dir, feature, userId) { return dir + ':community-history:' + feature + ':' + userId; }
-function historyControlIds(feature, id, filter, page, selectable = true) {
+function historyControlIds(feature, id, filter, page, selectable = true, entity = null) {
   if (!Object.hasOwn(PREFIXES, feature) || !nonce(id) || !key(filter) || !Number.isInteger(page) || page < 0 || page > MAX_PAGE) throw problem('HISTORY_VIEW_INVALID');
-  const prefix = PREFIXES[feature] + id + ':' + filter + ':' + page.toString(36) + ':';
+  if (feature === ENTITY_FEATURE ? !validEntity(entity) : entity !== null) throw problem('HISTORY_VIEW_INVALID');
+  const prefix = PREFIXES[feature] + (entity ? entity.id + ':' : '') + id + ':' + filter + ':' + page.toString(36) + ':';
   return ['previous', 'next', 'refresh', ...(selectable ? ['filter'] : [])].map(action => prefix + action);
 }
 function historyAction(feature, interaction) {
   if (!Object.hasOwn(PREFIXES, feature) || typeof interaction?.customId !== 'string' || !interaction.customId.startsWith(PREFIXES[feature])) return null;
   const parts = interaction.customId.slice(PREFIXES[feature].length).split(':');
+  let entity;
+  if (feature === ENTITY_FEATURE) {
+    if (parts.length !== 5 || !nonce(parts[0])) return null;
+    entity = { type: 'suggestion', id: parts.shift() };
+  }
   if (parts.length !== 4 || !nonce(parts[0]) || !key(parts[1]) || !/^[0-9a-z]{1,3}$/.test(parts[2])) return null;
   const page = parseInt(parts[2], 36);
   if (page > MAX_PAGE || page.toString(36) !== parts[2]) return null;
   if (parts[3] === 'filter' ? !interaction.isStringSelectMenu?.() : !['previous', 'next', 'refresh'].includes(parts[3]) || !interaction.isButton?.()) return null;
-  return { nonce: parts[0], filter: parts[1], page, action: parts[3] };
+  return { nonce: parts[0], filter: parts[1], page, action: parts[3], ...(entity ? { entity } : {}) };
 }
 function interactionShape(interaction) {
   return interaction && [interaction.id, interaction.guildId, interaction.channelId, interaction.user?.id, interaction.client?.user?.id].every(snowflake)
     && interaction.user.bot !== true;
 }
-function assertBinding(binding, interaction) {
+function assertBinding(binding, interaction, options) {
   if (!binding || ![binding.guildId, binding.channelId, binding.botId, binding.sourceMessageId].every(snowflake) ||
       binding.guildId !== interaction.guildId || binding.channelId !== interaction.channelId || binding.botId !== interaction.client.user.id ||
       !Array.isArray(binding.sourceIds) || !binding.sourceIds.length || binding.sourceIds.length > 25 ||
-      binding.sourceIds.some(id => typeof id !== 'string' || !id || id.length > 100) || new Set(binding.sourceIds).size !== binding.sourceIds.length) throw problem('HISTORY_SOURCE_INVALID');
+      binding.sourceIds.some(id => typeof id !== 'string' || !id || id.length > 100) || new Set(binding.sourceIds).size !== binding.sourceIds.length ||
+      (options.feature === ENTITY_FEATURE && !sameEntity(binding.entity, options.entity))) throw problem('HISTORY_SOURCE_INVALID');
   return binding;
 }
 function assertPublicSource(binding, interaction) {
@@ -77,7 +92,9 @@ function validateView(view, options, interaction, binding, action) {
       !Number.isInteger(view.pageSize) || view.pageSize < 1 || view.pageSize > 10 ||
       !Array.isArray(view.filters) || !view.filters.length || view.filters.length > 10 ||
       new Set(view.filters).size !== view.filters.length || view.filters.some(filter => !key(filter) || !configured.has(filter)) ||
-      !view.filters.includes(action.filter)) throw problem('HISTORY_VIEW_INVALID');
+      !view.filters.includes(action.filter) || (options.feature === ENTITY_FEATURE
+        ? !sameEntity(view.entity, options.entity) || !sameEntity(view.entity, action.entity)
+        : view.entity != null)) throw problem('HISTORY_VIEW_INVALID');
   if (view.expiresAt <= at) throw problem('HISTORY_VIEW_EXPIRED');
   return view;
 }
@@ -87,7 +104,7 @@ function matchesPrivateMessage(message, binding, expectedIds) {
     && (message.channelId === undefined || message.channelId === null || message.channelId === binding.channelId);
 }
 function assertPrivateSource(view, binding, interaction, action) {
-  const expected = historyControlIds(view.feature, view.nonce, action.filter, action.page, view.filters.length > 1);
+  const expected = historyControlIds(view.feature, view.nonce, action.filter, action.page, view.filters.length > 1, view.entity ?? null);
   if (!expected.includes(interaction.customId) || !matchesPrivateMessage(interaction.message, binding, expected)) throw problem('HISTORY_SOURCE_INVALID');
   if (view.messageId !== null) {
     if (view.messageId !== interaction.message.id) throw problem('HISTORY_SOURCE_INVALID');
@@ -112,7 +129,7 @@ function componentCount(components) {
 function decorate(payload, view, options, paging) {
   if (!object(payload) || !Array.isArray(payload.components) || !payload.components.length || componentIds(payload).length ||
       payload.content !== undefined || payload.embeds !== undefined || payload.files !== undefined || payload.attachments !== undefined) throw problem('HISTORY_RENDER_FAILED');
-  const ids = historyControlIds(view.feature, view.nonce, paging.filter, paging.page, view.filters.length > 1);
+  const ids = historyControlIds(view.feature, view.nonce, paging.filter, paging.page, view.filters.length > 1, view.entity ?? null);
   const components = [...payload.components,
     new SeparatorBuilder().setDivider(true).toJSON(),
     new TextDisplayBuilder().setContent(`-# Page ${paging.page + 1} of ${paging.totalPages} · ${paging.total} result${paging.total === 1 ? '' : 's'} · Updated <t:${Math.floor(paging.checkedAt / 1000)}:R>`).toJSON(),
@@ -187,20 +204,21 @@ async function openCommunityHistory(interaction, options) {
     const dir = dataDirectory(options);
     await lock(viewLock(dir, options.feature, interaction.user.id), async () => {
       const ack = await acknowledgement; if (!ack.ok) throw ack.error;
-      const binding = assertBinding(await options.bind(), interaction);
+      const binding = assertBinding(await options.bind(), interaction, options);
       assertPublicSource(binding, interaction);
       const createdAt = now(options);
       if (!timestamp(createdAt) || !timestamp(createdAt + TTL)) throw problem('HISTORY_DATA_UNAVAILABLE');
       const view = { schema: 1, feature: options.feature, nonce: crypto.randomBytes(12).toString('hex'), userId: interaction.user.id,
         guildId: binding.guildId, channelId: binding.channelId, botId: binding.botId, sourceMessageId: binding.sourceMessageId,
         openInteractionId: interaction.id, lastInteractionId: interaction.id, messageId: null,
-        createdAt, expiresAt: createdAt + TTL, filters: options.filters.map(filter => filter.value), pageSize: options.pageSize ?? 5 };
+        createdAt, expiresAt: createdAt + TTL, filters: options.filters.map(filter => filter.value), pageSize: options.pageSize ?? 5,
+        ...(options.feature === ENTITY_FEATURE ? { entity: { type: 'suggestion', id: options.entity.id } } : {}) };
       const filename = viewPath(dir, options.feature, view.userId);
       const filter = options.initialFilter ?? view.filters[0];
       const { payload, paging } = await pagePayload(view, options, binding, filter, 0);
       await writeJson(filename, view);
       editing = true;
-      await editAndBind(interaction, payload, historyControlIds(view.feature, view.nonce, filter, paging.page, view.filters.length > 1), binding, view, filename);
+      await editAndBind(interaction, payload, historyControlIds(view.feature, view.nonce, filter, paging.page, view.filters.length > 1, view.entity ?? null), binding, view, filename);
     });
   } catch (error) {
     if (!acknowledged) await acknowledgement;
@@ -218,9 +236,16 @@ async function handleCommunityHistoryInteraction(interaction, options) {
     const dir = dataDirectory(options);
     await lock(viewLock(dir, options.feature, interaction.user.id), async () => {
       const ack = await acknowledgement; if (!ack.ok) throw ack.error;
-      const binding = assertBinding(await options.bind(), interaction);
       const filename = viewPath(dir, options.feature, interaction.user.id);
-      const view = validateView(await readJson(filename, MAX_VIEW_BYTES), options, interaction, binding, action);
+      const raw = await readJson(filename, MAX_VIEW_BYTES);
+      // Scoped views may load one record only after the saved actor and entity
+      // match the clicked controls. A forged entity must never reach bind().
+      if (options.feature === ENTITY_FEATURE && (!object(raw) || raw.schema !== 1 || raw.feature !== ENTITY_FEATURE ||
+          raw.nonce !== action.nonce || raw.userId !== interaction.user.id || raw.guildId !== interaction.guildId ||
+          raw.channelId !== interaction.channelId || raw.botId !== interaction.client.user.id ||
+          !sameEntity(raw.entity, options.entity) || !sameEntity(raw.entity, action.entity))) throw problem('HISTORY_SOURCE_INVALID');
+      const binding = assertBinding(await options.bind(), interaction, options);
+      const view = validateView(raw, options, interaction, binding, action);
       assertPrivateSource(view, binding, interaction, action);
       if (BigInt(interaction.id) <= BigInt(view.lastInteractionId)) throw problem('HISTORY_REPLAY');
       let filter = action.filter;
@@ -236,7 +261,7 @@ async function handleCommunityHistoryInteraction(interaction, options) {
       if (!timestamp(view.expiresAt)) throw problem('HISTORY_DATA_UNAVAILABLE');
       await writeJson(filename, view);
       editing = true;
-      await editAndBind(interaction, payload, historyControlIds(view.feature, view.nonce, filter, paging.page, view.filters.length > 1), binding, view, filename);
+      await editAndBind(interaction, payload, historyControlIds(view.feature, view.nonce, filter, paging.page, view.filters.length > 1, view.entity ?? null), binding, view, filename);
     });
   } catch (error) {
     if (!acknowledged) await acknowledgement;

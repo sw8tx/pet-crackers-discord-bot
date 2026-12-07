@@ -13,6 +13,7 @@ const { provisionSuggestions, handleSuggestionInteraction } = require('../bot/su
 const {
   SUGGESTION_IDS: IDS, buildSuggestionPanel, buildSuggestionModal, buildSuggestionCard,
   buildSuggestionHelp, buildMySuggestions, buildSuggestionStatus, buildSuggestionHistory,
+  buildSuggestionReviewModal, buildSuggestionReviews, SUGGESTION_REVIEW_LIMITS,
 } = require('../bot/suggestion-content.cjs');
 
 const GUILD_ID = '100000000000000001';
@@ -51,6 +52,24 @@ function guild(id = GUILD_ID) {
     id, available: true, ownerId: ADMIN_ID, mutations: [],
     roles: { everyone }, members: { me, fetchMe: async () => me },
     channels: { cache: new Collection() },
+  };
+  everyone.guild = { id };
+  value.administrators = new Set([ADMIN_ID, OTHER_USER_ID]);
+  value.authorityReads = [];
+  value.fetch = async () => {
+    value.ioGuard?.(); value.authorityReads.push('guild');
+    if (value.authorityError) throw value.authorityError;
+    return { id, ownerId: value.currentOwnerId ?? value.ownerId };
+  };
+  value.roles.fetch = async () => {
+    value.ioGuard?.(); value.authorityReads.push('roles');
+    return new Collection([[id, everyone]]);
+  };
+  value.members.fetch = async options => {
+    value.ioGuard?.(); value.authorityReads.push('member');
+    assert.deepEqual(options, { user: options.user, force: true, cache: false });
+    return { id: options.user, guild: { id }, user: { id: options.user, bot: false },
+      permissions: new PermissionsBitField(value.administrators.has(options.user) ? P.Administrator : 0n) };
   };
   let nextMessage = 400000000000000000n;
   value.addChannel = channelId => {
@@ -211,6 +230,25 @@ function statusAction(env, idea, status, changes = {}) {
   return cardAction(env, idea, 'status', { user: { id: ADMIN_ID }, memberPermissions: new PermissionsBitField(P.Administrator),
     values: [status], ...changes });
 }
+async function openReview(env, idea, status, changes = {}) {
+  const event = statusAction(env, idea, status, changes);
+  await handle(env, event);
+  assert.equal(event.calls[0]?.action, 'modal');
+  return event.calls[0].payload.custom_id;
+}
+function reviewSubmission(env, idea, customId, changes = {}) {
+  const fields = new ModalSubmitFields([{ type: ComponentType.Label, component: { type: ComponentType.TextInput,
+    customId: 'reason', value: changes.reason ?? 'The team reviewed this idea and explains its next step.' } }]);
+  return interaction(env, customId, { user: { id: ADMIN_ID }, memberPermissions: new PermissionsBitField(P.Administrator),
+    message: env.guild.channel.messages.cache.get(idea.messageId), fields, isButton: () => false,
+    isModalSubmit: () => true, isStringSelectMenu: () => false, ...changes });
+}
+async function review(env, idea, status, changes = {}) {
+  const id = await openReview(env, idea, status, changes);
+  const event = reviewSubmission(env, idea, id, changes);
+  await handle(env, event);
+  return event;
+}
 function responseText(event) { return event.calls.filter(call => call.action === 'reply').map(call => messageText(call.payload)).join('\n'); }
 function navigate(env, previous, action, changes = {}) {
   const message = clone(previous.replyMessage);
@@ -224,7 +262,7 @@ test('My Suggestions pages beyond ten own ideas without exposing other authors o
   const ideas = [];
   for (let index = 0; index < 11; index++) {
     const idea = await publish(env, USER_ID, { title: 'Own saved idea ' + index });
-    await handle(env, statusAction(env, idea, 'added'));
+    await review(env, idea, 'added');
     ideas.push(await readIdea(env, idea.nonce));
     env.time += 600_001;
   }
@@ -298,8 +336,9 @@ test('uncertain initial acknowledgements never trigger a second response or cons
   }
   delete env.guild.ioGuard;
   const idea = await publish(env);
+  const reviewId = await openReview(env, idea, 'added');
   for (const event of [cardAction(env, idea, 'up', { deferReply: fail(false) }),
-    statusAction(env, idea, 'added', { deferReply: fail(true) })]) {
+    reviewSubmission(env, idea, reviewId, { deferReply: fail(true) })]) {
     env.guild.ioGuard = () => assert.fail('Failed ACK must not fetch or edit a card.');
     await handle(env, event);
     assert.equal(event.calls.length, 1);
@@ -452,7 +491,7 @@ test('enforces ten-minute cooldown and three unresolved suggestions, releasing a
   await handle(env, fourth);
   assert.match(responseText(fourth), /3 unresolved/);
   assert.equal(Object.keys((await readIndex(env)).ideas).length, 3);
-  await handle(env, statusAction(env, first, 'declined'));
+  await review(env, first, 'declined');
   await publish(env);
   assert.equal(Object.keys((await readIndex(env)).ideas).length, 4);
 });
@@ -583,9 +622,9 @@ test('rejects bots, forged cards and nonadministrator status updates', async t =
 test('administrator statuses persist actor and time, close voting and can reopen the same card', async t => {
   const env = await prepared(t);
   const idea = await publish(env);
-  await handle(env, statusAction(env, idea, 'planned'));
+  await review(env, idea, 'planned');
   await handle(env, cardAction(env, idea, 'up'));
-  await handle(env, statusAction(env, idea, 'added'));
+  await review(env, idea, 'added');
   let saved = await readIdea(env, idea.nonce);
   assert.equal(saved.status, 'added');
   assert.equal(saved.statusBy, ADMIN_ID);
@@ -597,7 +636,7 @@ test('administrator statuses persist actor and time, close voting and can reopen
   await handle(env, event);
   assert.match(responseText(event), /Voting is closed/);
   assert.equal((await readIdea(env, idea.nonce)).votes[USER_ID].choice, 'up');
-  await handle(env, statusAction(env, idea, 'under_review'));
+  await review(env, idea, 'under_review');
   await handle(env, cardAction(env, idea, 'down'));
   saved = await readIdea(env, idea.nonce);
   assert.equal(saved.votes[USER_ID].choice, 'down');
@@ -682,4 +721,312 @@ test('corrupt persisted records fail closed without losing or replacing their or
   assert.equal((await run(env)).code, 'STATE_INVALID');
   assert.equal(sends(env).length, 2);
   assert.equal((await readIdea(env, idea.nonce)).authorId, OTHER_USER_ID);
+});
+
+test('real SDK review modals and worst-case public notes/history remain bounded and mention-safe', () => {
+  const review = { formNonce: 'a'.repeat(24), fromStatus: 'under_review', status: 'planned', by: ADMIN_ID,
+    at: Date.now(), interactionId: '500000000000000001', reason: '@'.repeat(SUGGESTION_REVIEW_LIMITS.reason) };
+  const idea = { nonce: 'b'.repeat(24), guildId: GUILD_ID, channelId: CHANNEL_ID, messageId: '400000000000000001',
+    authorId: USER_ID, title: '*'.repeat(100), idea: '\\'.repeat(1000), benefit: '`'.repeat(500),
+    status: 'planned', statusBy: ADMIN_ID, statusAt: review.at, votes: {}, reviews: [review], reviewCount: 1 };
+  const modal = new ModalBuilder(buildSuggestionReviewModal({ nonce: review.formNonce, ideaNonce: idea.nonce, status: 'planned' }).toJSON()).toJSON();
+  assert.equal(modal.components.length, 1);
+  assert.equal(modal.components[0].type, ComponentType.Label);
+  assert.equal(modal.components[0].component.max_length, 400);
+  assert.equal(modal.components[0].component.required, true);
+  assert.match(modal.components[0].description, /Planned.*public/);
+  for (const payload of [buildSuggestionCard({ idea }), buildSuggestionHistory({ ideas: Array(5).fill({ ...idea, historyAvailability: 'visible' }) }),
+    buildSuggestionReviews({ idea, reviews: Array(5).fill(review) }), buildSuggestionReviews({ unavailable: true })]) {
+    validateV2(payload); assert.equal(messageText(payload).includes('@@'), false);
+  }
+  const selector = buildSuggestionCard({ idea }).components.flatMap(component => component.components || [])
+    .find(component => component.type === ComponentType.StringSelect);
+  assert.ok(selector.options.some(option => option.value === 'history'));
+});
+
+test('administrator review opens locally with actor/card/expiry/predecessor binding and no decision until submit', async t => {
+  const env = await prepared(t);
+  const idea = await publish(env);
+  env.guild.ioGuard = () => assert.fail('Opening the review modal must not wait for Discord I/O.');
+  const id = await openReview(env, idea, 'planned');
+  env.guild.ioGuard = null;
+  const form = JSON.parse(await fs.readFile(path.join(env.dataDir, 'suggestions', 'review-forms', ADMIN_ID + '.json'), 'utf8'));
+  assert.equal(id, IDS.reviewFormPrefix + idea.nonce + ':' + form.nonce);
+  assert.equal(form.sourceMessageId, idea.messageId); assert.equal(form.ideaNonce, idea.nonce);
+  assert.equal(form.userId, ADMIN_ID); assert.equal(form.guildId, GUILD_ID); assert.equal(form.channelId, CHANNEL_ID);
+  assert.equal(form.status, 'planned'); assert.equal(form.fromStatus, 'under_review');
+  assert.equal(form.baseStatusInteractionId, null); assert.equal(form.expiresAt, env.time + 15 * 60_000);
+  assert.equal(form.usedAt, null); assert.equal(form.reason, undefined);
+  assert.deepEqual(await readIdea(env, idea.nonce), idea);
+  const event = reviewSubmission(env, idea, id, { reason: 'We will prototype this feature after the first launch.' });
+  env.guild.ioGuard = () => assert.equal(event.deferred, true);
+  env.guild.beforeEdit = async message => {
+    if (message.id !== idea.messageId) return;
+    const saved = await readIdea(env, idea.nonce);
+    assert.equal(saved.status, 'planned'); assert.equal(saved.reviews[0].interactionId, event.id);
+  };
+  await handle(env, event);
+  assert.match(responseText(event), /public review was saved/);
+  const saved = await readIdea(env, idea.nonce);
+  assert.equal(saved.reviewCount, 1); assert.equal(saved.reviews.length, 1);
+  assert.equal(saved.reviews[0].reason, 'We will prototype this feature after the first launch.');
+  assert.match(messageText(env.guild.channel.messages.cache.get(idea.messageId)), /Team review/);
+});
+
+test('review forms reject invalid notes, wrong actor/source, expired/superseded forms and lost administrator permission', async t => {
+  const env = await prepared(t);
+  const idea = await publish(env);
+  const id = await openReview(env, idea, 'added');
+  const copy = env.guild.channel.addMessage(env.guild.channel.messages.cache.get(idea.messageId));
+  const mutations = env.guild.mutations.length;
+  for (const changes of [{ reason: '' }, { reason: ' \n\t' }, { reason: 'x'.repeat(401) },
+    { reason: '\u0000\u202e' }, { user: { id: USER_ID }, memberPermissions: new PermissionsBitField(P.Administrator) },
+    { message: copy }, { channelId: OTHER_CHANNEL_ID }, { guildId: OTHER_GUILD_ID, guild: env.other }]) {
+    await handle(env, reviewSubmission(env, idea, id, changes));
+    assert.deepEqual(await readIdea(env, idea.nonce), idea);
+  }
+  env.time += 15 * 60_000;
+  const expired = reviewSubmission(env, idea, id); await handle(env, expired);
+  assert.match(responseText(expired), /expired/);
+  const older = await openReview(env, idea, 'added');
+  const current = await openReview(env, idea, 'declined');
+  const superseded = reviewSubmission(env, idea, older); await handle(env, superseded);
+  assert.match(responseText(superseded), /no longer available/);
+  const reviewer = { user: { id: OTHER_USER_ID }, memberPermissions: new PermissionsBitField(P.Administrator) };
+  const delegated = await openReview(env, idea, 'added', reviewer);
+  const removed = reviewSubmission(env, idea, delegated, { user: reviewer.user, memberPermissions: new PermissionsBitField() });
+  await handle(env, removed);
+  assert.match(responseText(removed), /administrators/);
+  assert.deepEqual(await readIdea(env, idea.nonce), idea);
+  assert.equal(env.guild.mutations.length, mutations);
+  const valid = reviewSubmission(env, idea, current); await handle(env, valid);
+  assert.equal((await readIdea(env, idea.nonce)).status, 'declined');
+});
+
+test('competing reviews preserve queue order before slow ACKs and reject a stale predecessor', async t => {
+  const env = await prepared(t);
+  const idea = await publish(env);
+  const firstForm = await openReview(env, idea, 'planned');
+  const secondReviewer = { user: { id: OTHER_USER_ID }, memberPermissions: new PermissionsBitField(P.Administrator) };
+  const secondForm = await openReview(env, idea, 'declined', secondReviewer);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const first = reviewSubmission(env, idea, firstForm, { reason: 'First decision', async deferReply(payload) {
+    this.calls.push({ action: 'defer', payload }); await gate; this.deferred = true;
+  } });
+  const second = reviewSubmission(env, idea, secondForm, { ...secondReviewer, reason: 'Outdated second decision' });
+  const pending = handle(env, first); const concurrent = handle(env, second);
+  assert.equal(first.calls[0].action, 'defer'); assert.equal(second.calls[0].action, 'defer');
+  release(); await Promise.all([pending, concurrent]);
+  const saved = await readIdea(env, idea.nonce);
+  assert.equal(saved.status, 'planned'); assert.equal(saved.reviewCount, 1);
+  assert.equal(saved.reviews[0].reason, 'First decision');
+  assert.match(responseText(second), /newer team decision/);
+  assert.equal(messageText(env.guild.channel.messages.cache.get(idea.messageId)).includes('Outdated second decision'), false);
+});
+
+test('votes while a review form is open remain valid and review replay never duplicates or replaces its note', async t => {
+  const env = await prepared(t);
+  const idea = await publish(env);
+  const id = await openReview(env, idea, 'planned');
+  await handle(env, cardAction(env, idea, 'up'));
+  const event = reviewSubmission(env, idea, id, { reason: 'Keep this exact public explanation.' });
+  env.guild.loseEditResponseOnce = true;
+  await handle(env, event);
+  let saved = await readIdea(env, idea.nonce);
+  assert.equal(saved.status, 'planned'); assert.equal(saved.votes[USER_ID].choice, 'up');
+  assert.equal(saved.reviewCount, 1); assert.ok(saved.renderedRevision < saved.revision);
+  assert.match(responseText(event), /still refreshing/);
+  // Simulate the narrow crash window after the record commit but before the
+  // redundant consumed-form marker was saved.
+  const filename = path.join(env.dataDir, 'suggestions', 'review-forms', ADMIN_ID + '.json');
+  const form = JSON.parse(await fs.readFile(filename, 'utf8')); form.usedAt = null;
+  await fs.writeFile(filename, JSON.stringify(form));
+  const reads = env.guild.authorityReads.length;
+  env.guild.ownerId = USER_ID; env.guild.administrators.delete(ADMIN_ID);
+  env.guild.authorityError = new Error('Already committed decisions must not request new authority.');
+  const duplicate = reviewSubmission(env, idea, id, { reason: 'A replay must not replace the first note.',
+    memberPermissions: new PermissionsBitField() });
+  await handle(env, duplicate);
+  saved = await readIdea(env, idea.nonce);
+  assert.equal(saved.reviewCount, 1); assert.equal(saved.reviews.length, 1);
+  assert.equal(saved.reviews[0].reason, 'Keep this exact public explanation.');
+  assert.equal(saved.renderedRevision, saved.revision);
+  assert.match(responseText(duplicate), /already saved/);
+  assert.equal(env.guild.authorityReads.length, reads);
+  assert.equal(sends(env).length, 2);
+});
+
+test('uncertain review modal and submit ACKs do not send a second response or consume a decision', async t => {
+  const env = await prepared(t);
+  const idea = await publish(env);
+  for (const flag of [false, true]) {
+    const event = statusAction(env, idea, 'planned', { async showModal(modal) {
+      this.calls.push({ action: 'modal', payload: modal.toJSON() }); this.replied = flag;
+      throw new Error('Unknown modal outcome');
+    } });
+    await handle(env, event); assert.equal(event.calls.length, 1);
+  }
+  const id = await openReview(env, idea, 'planned');
+  for (const flag of [false, true]) {
+    const event = reviewSubmission(env, idea, id, { async deferReply(payload) {
+      this.calls.push({ action: 'defer', payload }); this.deferred = flag;
+      throw new Error('Unknown defer outcome');
+    } });
+    env.guild.ioGuard = () => assert.fail('Unconfirmed review ACK must not reach Discord.');
+    await handle(env, event); assert.equal(event.calls.length, 1);
+    assert.deepEqual(await readIdea(env, idea.nonce), idea);
+  }
+});
+
+test('public review history is privately paginated for members, survives restart and never restores removed notes', async t => {
+  const env = await prepared(t);
+  const idea = await publish(env, USER_ID, { title: 'Reviewed community idea' });
+  for (let index = 0; index < 6; index++) {
+    await review(env, idea, index % 2 ? 'under_review' : 'planned', { reason: 'Public saved note ' + index });
+    env.time += 1000;
+  }
+  const before = await readIdea(env, idea.nonce);
+  const mutations = env.guild.mutations.length;
+  const first = statusAction(env, idea, 'history', { user: { id: USER_ID }, memberPermissions: new PermissionsBitField() });
+  await handle(env, first);
+  assert.equal(first.calls[0].action, 'defer'); assert.match(responseText(first), /Page 1 of 2 · 6 results/);
+  assert.match(responseText(first), /Public saved note 5/);
+  assert.equal(responseText(first).includes('Public saved note 0'), false);
+  const meta = JSON.parse(await fs.readFile(path.join(env.dataDir, 'community-history', 'suggestion-reviews', USER_ID + '.json'), 'utf8'));
+  assert.deepEqual(meta.entity, { type: 'suggestion', id: idea.nonce });
+  assert.equal(JSON.stringify(meta).includes('Public saved note'), false);
+  delete require.cache[require.resolve('../bot/suggestions.cjs')];
+  const restarted = require('../bot/suggestions.cjs');
+  const second = navigate(env, first, 'next');
+  await restarted.handleSuggestionInteraction(second, options(env));
+  assert.match(responseText(second), /Page 2 of 2 · 6 results/);
+  assert.match(responseText(second), /Public saved note 0/);
+  assert.equal(second.replyMessage.id, first.replyMessage.id);
+  env.guild.channel.messages.cache.delete(idea.messageId);
+  const removed = navigate(env, second, 'refresh'); await handle(env, removed);
+  assert.match(responseText(removed), /Original suggestion unavailable/);
+  assert.equal(responseText(removed).includes('Public saved note'), false);
+  assert.equal(responseText(removed).includes('Reviewed community idea'), false);
+  assert.equal(env.guild.mutations.length, mutations);
+  assert.deepEqual(await readIdea(env, idea.nonce), before);
+});
+
+test('reviews revalidate current public visibility and a deleted original before committing a decision', async t => {
+  const env = await prepared(t);
+  const idea = await publish(env);
+  const id = await openReview(env, idea, 'added');
+  env.guild.roles.everyone.permissions.remove(P.ViewChannel);
+  await handle(env, reviewSubmission(env, idea, id));
+  assert.deepEqual(await readIdea(env, idea.nonce), idea);
+  env.guild.roles.everyone.permissions.add(P.ViewChannel);
+  const source = clone(env.guild.channel.messages.cache.get(idea.messageId));
+  env.guild.channel.messages.cache.delete(idea.messageId);
+  const deleted = reviewSubmission(env, idea, id, { message: source }); await handle(env, deleted);
+  const saved = await readIdea(env, idea.nonce);
+  assert.equal(saved.status, 'under_review'); assert.equal(saved.reviewCount, 0); assert.deepEqual(saved.reviews, []);
+  assert.equal(saved.unavailable, true); assert.equal(sends(env).length, 2);
+});
+
+test('legacy status records migrate additively and only the latest fifty public decisions are retained', async t => {
+  const env = await prepared(t);
+  const idea = await publish(env);
+  const filename = path.join(env.dataDir, 'suggestions', 'items', idea.nonce + '.json');
+  const legacy = { ...idea, status: 'planned', statusBy: ADMIN_ID, statusAt: env.time - 1000,
+    statusInteractionId: '499999999999999999' };
+  delete legacy.reviews; delete legacy.reviewCount;
+  await fs.writeFile(filename, JSON.stringify(legacy));
+  const empty = statusAction(env, idea, 'history'); await handle(env, empty);
+  assert.match(responseText(empty), /No review notes have been saved yet/);
+  for (let index = 0; index < 51; index++) {
+    await review(env, idea, index % 2 ? 'planned' : 'under_review', { reason: 'Retained decision ' + index });
+  }
+  const saved = await readIdea(env, idea.nonce);
+  assert.equal(saved.reviewCount, 51); assert.equal(saved.reviews.length, 50);
+  assert.equal(saved.reviews[0].reason, 'Retained decision 1');
+  assert.equal(saved.reviews.at(-1).reason, 'Retained decision 50');
+  assert.equal(saved.authorId, idea.authorId); assert.deepEqual(saved.votes, idea.votes);
+  assert.equal(sends(env).length, 2);
+  const history = statusAction(env, idea, 'history'); await handle(env, history);
+  assert.match(responseText(history), /latest 50 of 51 decisions are retained/);
+  const corrupt = { ...saved, statusBy: OTHER_USER_ID };
+  await fs.writeFile(filename, JSON.stringify(corrupt));
+  const mutations = env.guild.mutations.length;
+  const invalid = statusAction(env, idea, 'history'); await handle(env, invalid);
+  assert.equal(responseText(invalid).includes('Retained decision'), false);
+  assert.equal(env.guild.mutations.length, mutations);
+  assert.deepEqual(JSON.parse(await fs.readFile(filename, 'utf8')), corrupt);
+});
+
+test('a queued review detects administrator rights revoked after the original interaction arrived', async t => {
+  const env = await prepared(t);
+  const idea = await publish(env);
+  const reviewer = { user: { id: OTHER_USER_ID }, memberPermissions: new PermissionsBitField(P.Administrator) };
+  const id = await openReview(env, idea, 'planned', reviewer);
+  let release; let reached;
+  const gate = new Promise(resolve => { release = resolve; });
+  const editing = new Promise(resolve => { reached = resolve; });
+  env.guild.beforeEdit = async () => { reached(); await gate; };
+  const vote = cardAction(env, idea, 'up');
+  const voting = handle(env, vote);
+  await editing;
+  const event = reviewSubmission(env, idea, id, { ...reviewer, reason: 'This queued review must be denied.' });
+  const reviewing = handle(env, event);
+  assert.equal(event.calls[0].action, 'defer');
+  assert.equal(event.memberPermissions.has(P.Administrator), true, 'The signed interaction still has the old snapshot.');
+  env.guild.administrators.delete(OTHER_USER_ID);
+  release(); await Promise.all([voting, reviewing]);
+  const saved = await readIdea(env, idea.nonce);
+  assert.equal(saved.status, 'under_review'); assert.equal(saved.reviewCount, 0); assert.deepEqual(saved.reviews, []);
+  assert.equal(saved.votes[USER_ID].choice, 'up');
+  assert.match(responseText(event), /no longer have current server administrator access/);
+  assert.deepEqual(env.guild.authorityReads, ['guild', 'roles', 'member']);
+  assert.equal(edits(env).length, 1);
+  const form = JSON.parse(await fs.readFile(path.join(env.dataDir, 'suggestions', 'review-forms', OTHER_USER_ID + '.json'), 'utf8'));
+  assert.equal(form.usedAt, null);
+});
+
+test('uncertain fresh administrator reads fail closed without a review mutation or consumed form', async t => {
+  const env = await prepared(t);
+  const idea = await publish(env);
+  const id = await openReview(env, idea, 'planned');
+  const event = reviewSubmission(env, idea, id);
+  env.guild.ioGuard = () => assert.equal(event.deferred, true);
+  env.guild.authorityError = Object.assign(new Error('PRIVATE_AUTHORITY_RESPONSE'), { code: 'ECONNRESET' });
+  const mutations = env.guild.mutations.length;
+  await handle(env, event);
+  assert.match(responseText(event), /administrator access could not be verified/);
+  assert.equal(responseText(event).includes('PRIVATE_AUTHORITY_RESPONSE'), false);
+  assert.deepEqual(await readIdea(env, idea.nonce), idea);
+  assert.equal(env.guild.mutations.length, mutations);
+  const form = JSON.parse(await fs.readFile(path.join(env.dataDir, 'suggestions', 'review-forms', ADMIN_ID + '.json'), 'utf8'));
+  assert.equal(form.usedAt, null);
+});
+
+test('a suggestion privatized or deleted during the administrator lookup cannot receive a new review decision', async t => {
+  for (const change of ['private', 'deleted']) {
+    const env = await prepared(t);
+    const idea = await publish(env);
+    const id = await openReview(env, idea, 'planned');
+    const source = clone(env.guild.channel.messages.cache.get(idea.messageId));
+    const fetchMember = env.guild.members.fetch;
+    env.guild.members.fetch = async options => {
+      const member = await fetchMember(options);
+      if (change === 'private') env.guild.roles.everyone.permissions.remove(P.ViewChannel);
+      else env.guild.channel.messages.cache.delete(idea.messageId);
+      return member;
+    };
+    const event = reviewSubmission(env, idea, id, { message: source, reason: 'A new decision must not pass a changed source.' });
+    const mutations = env.guild.mutations.length;
+    await handle(env, event);
+    const saved = await readIdea(env, idea.nonce);
+    assert.equal(saved.status, 'under_review'); assert.equal(saved.statusBy, null);
+    assert.equal(saved.reviewCount, 0); assert.deepEqual(saved.reviews, []);
+    assert.equal(saved.unavailable, change === 'deleted');
+    assert.equal(saved.revision, idea.revision);
+    assert.equal(env.guild.mutations.length, mutations);
+    const form = JSON.parse(await fs.readFile(path.join(env.dataDir, 'suggestions', 'review-forms', ADMIN_ID + '.json'), 'utf8'));
+    assert.equal(form.usedAt, null);
+    if (change === 'private') assert.deepEqual(saved, idea);
+  }
 });

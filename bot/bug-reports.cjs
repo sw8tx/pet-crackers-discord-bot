@@ -5,6 +5,7 @@ const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
 const { readEmojiIds } = require('./community-theme.cjs');
+const { assertCurrentAdministrator } = require('./admin-authority.cjs');
 const { getConfiguredGame } = require('./game-stats.cjs');
 const { buildGameLink } = require('./game-stats-content.cjs');
 const { ChannelType, PermissionFlagsBits: P, OverwriteType, MessageFlags, FileBuilder } = require('discord.js');
@@ -42,7 +43,7 @@ const SAFE_CODES = new Set([
   'FORM_INVALID', 'FORM_EXPIRED', 'REPORT_LIMIT', 'ATTACHMENT_INVALID', 'ATTACHMENT_TOO_LARGE',
   'ATTACHMENT_DOWNLOAD_FAILED', 'ATTACHMENT_UNAVAILABLE', 'DISCORD_PERMISSION_DENIED',
   'BUG_REPORTS_RETRY_PENDING',
-  'ACTION_FORBIDDEN', 'CLAIM_CONFLICT', 'HISTORY_LIMIT', 'REPORT_BUSY',
+  'ACTION_FORBIDDEN', 'CLAIM_CONFLICT', 'HISTORY_LIMIT', 'REPORT_BUSY', 'ADMIN_REQUIRED', 'ADMIN_STATE_UNCERTAIN',
 ]);
 function problem(code) { return Object.assign(new Error(code), { code }); }
 function object(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
@@ -77,6 +78,14 @@ function staff(interaction, guild) {
 }
 function canUseTicket(interaction, report, guild) {
   return interaction.user.id === report.openerId || staff(interaction, guild);
+}
+async function authorizeTicket(dir, interaction, report, guild, administratorOnly = false) {
+  if (!administratorOnly && interaction.user.id === report.openerId) return;
+  await assertCurrentAdministrator(guild, interaction.user.id);
+  // A fresh member read may outlive an earlier privacy snapshot. Recheck the
+  // saved private surface before a staff mutation or release of export data.
+  const channel = await ticketChannel(dir, interaction.client, report, report.status === 'closed');
+  await existingMessage(channel, report.messageId, interaction.client.user.id, report.nonce);
 }
 function freshWorkflow() {
   return { schema: 1, stage: 'open', assigneeId: null, lastNote: null, history: [],
@@ -970,10 +979,11 @@ async function closeReport(dir, interaction, id, options, acknowledgement) {
   await lock(dir + ':report:' + id, async () => {
     const ack = await acknowledgement; if (ack) throw ack;
     const context = await actionRecord(dir, interaction, id, options); if (!context) return;
-    const { state, report } = context;
+    const { state, report, guild } = context;
     if (!['open', 'closed'].includes(report.status)) throw problem('REPORT_BUSY');
     const channel = await ticketChannel(dir, interaction.client, report, report.status === 'closed');
     await existingMessage(channel, report.messageId, interaction.client.user.id, id);
+    await authorizeTicket(dir, interaction, report, guild);
     if (report.status === 'closed') {
       workflow(report).lastActionId = interaction.id; await saveReport(dir, report);
       return answer(interaction, 'This report is already closed.');
@@ -1036,6 +1046,11 @@ async function submitActionForm(dir, interaction, id, options) {
     if (report.status !== 'open' || state.active[report.openerId] !== report.nonce) throw problem('REPORT_BUSY');
     const channel = await ticketChannel(dir, interaction.client, report, false);
     await existingMessage(channel, report.messageId, interaction.client.user.id, report.nonce);
+    // A prior durable note can finish its summary/consumed-form recovery.
+    // Only a new staff note needs fresh authority for another mutation.
+    if (!workflow(report).history.some(entry => entry.id === id)) {
+      await authorizeTicket(dir, interaction, report, guild, initial.action === 'request_info');
+    }
     await lock(dir + ':action:' + interaction.user.id, async () => {
       const form = checkActionForm(await readJson(actionPath(dir, interaction.user.id), 4096), interaction, id, options);
       if (form.reportNonce !== report.nonce || form.action !== initial.action) throw problem('FORM_INVALID');
@@ -1064,10 +1079,11 @@ async function claimReport(dir, interaction, id, options, release = false, ackno
   await lock(dir + ':report:' + id, async () => {
     const ack = await acknowledgement; if (ack) throw ack;
     const context = await actionRecord(dir, interaction, id, options, true); if (!context) return;
-    const { state, report } = context;
+    const { state, report, guild } = context;
     if (report.status !== 'open' || state.active[report.openerId] !== id) throw problem('REPORT_BUSY');
     const channel = await ticketChannel(dir, interaction.client, report, false);
     await existingMessage(channel, report.messageId, interaction.client.user.id, id);
+    await authorizeTicket(dir, interaction, report, guild, true);
     const value = workflow(report);
     if (value.assigneeId && value.assigneeId !== interaction.user.id) throw problem('CLAIM_CONFLICT');
     // Claim and release are directional. A repeated/stale Claim click cannot
@@ -1091,10 +1107,11 @@ async function reopenReport(dir, interaction, id, options, acknowledgement) {
   await lock(dir + ':report:' + id, async () => {
     const ack = await acknowledgement; if (ack) throw ack;
     const context = await actionRecord(dir, interaction, id, options); if (!context) return;
-    const { report } = context;
+    const { report, guild } = context;
     if (report.status === 'open') {
       const channel = await ticketChannel(dir, interaction.client, report, false);
       await existingMessage(channel, report.messageId, interaction.client.user.id, id);
+      await authorizeTicket(dir, interaction, report, guild);
       workflow(report).lastActionId = interaction.id; await saveReport(dir, report);
       return answer(interaction, 'This report is already open.', report.channelId);
     }
@@ -1103,6 +1120,7 @@ async function reopenReport(dir, interaction, id, options, acknowledgement) {
       if (workflow(report).history.length >= MAX_HISTORY - 1) throw problem('HISTORY_LIMIT');
       const channel = await ticketChannel(dir, interaction.client, report, true);
       await existingMessage(channel, report.messageId, interaction.client.user.id, id);
+      await authorizeTicket(dir, interaction, report, guild);
       const intent = await updateState(dir, interaction.client, current => {
         if (current.active[report.openerId] && current.active[report.openerId] !== id) throw problem('REPORT_LIMIT');
         if (!current.active[report.openerId] && Object.keys(current.active).length >= 500) throw problem('REPORT_LIMIT');
@@ -1131,6 +1149,7 @@ async function downloadReport(dir, interaction, id, options) {
     if (!['open', 'closed'].includes(report.status)) throw problem('REPORT_BUSY');
     const channel = await ticketChannel(dir, interaction.client, report, report.status === 'closed');
     await existingMessage(channel, report.messageId, interaction.client.user.id, id);
+    await authorizeTicket(dir, interaction, report, guild);
     const file = buildBugReportExport(report, { exportedAt: new Date(now(options)) });
     const payload = buildBugReportStatus({ message: 'Your report export includes the form, attachment details and actions recorded with the report buttons. Messages typed directly in the channel are not included.' });
     payload.flags = MessageFlags.IsComponentsV2;
@@ -1221,6 +1240,8 @@ async function handleBugReportInteraction(interaction, options = {}) {
       ['ATTACHMENT_INVALID', 'ATTACHMENT_TOO_LARGE', 'ATTACHMENT_UNAVAILABLE'].includes(code) ?
         'Use up to 3 Discord uploads with a combined size of at most 8 MiB. Please open a new form and try again.' :
       code === 'ACTION_FORBIDDEN' ? 'This action is not available to your account. Claiming reports and requesting information are administrator actions.' :
+      code === 'ADMIN_REQUIRED' ? 'You no longer have current server administrator access. No new staff action or private export was released.' :
+      code === 'ADMIN_STATE_UNCERTAIN' ? 'Current administrator access could not be verified. No new staff action or private export was released. Try again from the original report.' :
       code === 'CLAIM_CONFLICT' ? 'Another administrator has claimed this report. They can release it when they finish.' :
       code === 'REPORT_LIMIT' ? 'Only one report can be active per member. Use My Report and close the current report before reopening another one.' :
       code === 'HISTORY_LIMIT' ? 'This report has reached its update limit. You can still download and close it. Please open a new report for further updates.' :

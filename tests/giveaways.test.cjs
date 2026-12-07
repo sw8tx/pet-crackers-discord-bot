@@ -52,6 +52,21 @@ function guild(id = GUILD_ID) {
     roles: { everyone }, members: { me, fetchMe: async () => me },
     channels: { cache: new Collection() },
   };
+  everyone.guild = value;
+  value.administrators = new Set([ADMIN_ID, OTHER_USER_ID]);
+  value.authorityReads = [];
+  value.fetch = async () => { value.ioGuard?.(); value.authorityReads.push('guild'); if (value.authorityError) throw value.authorityError; return value; };
+  value.roles.fetch = async () => {
+    value.ioGuard?.(); value.authorityReads.push('roles'); if (value.authorityError) throw value.authorityError;
+    return new Collection([[id, everyone]]);
+  };
+  value.members.fetch = async request => {
+    value.ioGuard?.(); value.authorityReads.push('member'); if (value.authorityError) throw value.authorityError;
+    assert.equal(request.force, true); assert.equal(request.cache, false);
+    await value.beforeAuthorityMember?.(request.user);
+    return { id: request.user, guild: value, user: { id: request.user, bot: false },
+      permissions: new PermissionsBitField(value.administrators.has(request.user) ? P.Administrator : 0n) };
+  };
   let nextMessage = 400000000000000000n;
   value.addChannel = channelId => {
     const messages = new Collection();
@@ -87,6 +102,7 @@ function guild(id = GUILD_ID) {
       if (value.fetchError) throw value.fetchError;
       const messageId = typeof options === 'string' ? options : options?.message;
       if (messageId) {
+        await value.beforeFetchMessage?.(messageId);
         if (!messages.has(messageId)) throw Object.assign(new Error('Unknown Message'), { code: 10008, status: 404 });
         return messages.get(messageId);
       }
@@ -206,6 +222,16 @@ function cardAction(env, record, action, changes = {}) {
   });
 }
 function responseText(event) { return event.calls.filter(call => call.action === 'reply').map(call => messageText(call.payload)).join('\n'); }
+async function cancellation(env, record, changes = {}) {
+  const opened = cardAction(env, record, 'cancel', admin);
+  await handle(env, opened);
+  assert.equal(opened.calls[0]?.action, 'modal');
+  const fields = new ModalSubmitFields([{ type: ComponentType.Label, component: {
+    type: ComponentType.TextInput, customId: 'reason', value: 'The advertised prize is unavailable.',
+  } }]);
+  return interaction(env, opened.calls[0].payload.custom_id, { ...admin, message: opened.message,
+    isButton: () => false, isModalSubmit: () => true, fields, ...changes });
+}
 function navigate(env, previous, action, changes = {}) {
   const message = clone(previous.replyMessage);
   const customId = message.components.flatMap(component => component.components || [])
@@ -728,4 +754,176 @@ test('a definitively rejected unpublished giveaway expires without posting a lat
   assert.deepEqual(expired.winners, []);
   assert.equal(sends(env).length, 2);
   assert.equal((await readIndex(env)).active[record.nonce], undefined);
+});
+
+test('fresh administrator authority blocks giveaway creation after revocation during source reads', async t => {
+  const env = await prepared(t);
+  env.guild.ownerId = USER_ID;
+  const formId = await openForm(env);
+  const event = submit(env, formId);
+  env.guild.beforeFetchMessage = async () => { env.guild.administrators.delete(ADMIN_ID); };
+  await handle(env, event);
+  assert.match(responseText(event), /current server administrator/);
+  assert.equal(Object.keys((await readIndex(env)).records).length, 0);
+  assert.equal(sends(env).length, 1);
+  assert.deepEqual(env.guild.authorityReads, ['guild', 'roles', 'member']);
+  const form = JSON.parse(await fs.readFile(path.join(env.dataDir, 'giveaways', 'forms', ADMIN_ID + '.json'), 'utf8'));
+  assert.equal(form.usedAt, null);
+});
+
+test('End Now and cancellation recheck team rights after slow source reads without changing saved entries', async t => {
+  for (const action of ['end', 'cancel']) {
+    const env = await prepared(t);
+    const record = await publish(env);
+    await handle(env, cardAction(env, record, 'enter'));
+    const before = await readRecord(env, record.nonce);
+    const event = action === 'cancel' ? await cancellation(env, record) : cardAction(env, record, 'end', admin);
+    env.guild.ownerId = USER_ID;
+    env.guild.beforeFetchMessage = async id => { if (id === record.messageId) env.guild.administrators.delete(ADMIN_ID); };
+    const changes = env.guild.mutations.length;
+    await handle(env, event);
+    assert.match(responseText(event), /current server administrator/);
+    assert.deepEqual(await readRecord(env, record.nonce), before);
+    assert.equal(env.guild.mutations.length, changes);
+  }
+});
+
+test('an uncertain current administrator read cannot consume a giveaway decision or expose raw errors', async t => {
+  for (const action of ['create', 'end', 'cancel']) {
+    const env = await prepared(t);
+    const record = action === 'create' ? null : await publish(env);
+    const event = action === 'create' ? submit(env, await openForm(env))
+      : action === 'end' ? cardAction(env, record, 'end', admin) : await cancellation(env, record);
+    const before = record ? await readRecord(env, record.nonce) : await readIndex(env);
+    env.guild.authorityError = new Error('PRIVATE_AUTHORITY_RESPONSE');
+    const changes = env.guild.mutations.length;
+    await handle(env, event);
+    assert.match(responseText(event), /administrator access could not be verified/);
+    assert.equal(responseText(event).includes('PRIVATE_AUTHORITY_RESPONSE'), false);
+    assert.deepEqual(record ? await readRecord(env, record.nonce) : await readIndex(env), before);
+    assert.equal(env.guild.mutations.length, changes);
+  }
+});
+
+test('a cancellation reserves its original card before a slow ACK so a later End Now cannot overtake it', async t => {
+  const env = await prepared(t);
+  const record = await publish(env);
+  await handle(env, cardAction(env, record, 'enter'));
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const first = await cancellation(env, record, { async deferReply(payload) {
+    this.calls.push({ action: 'defer', payload }); await gate; this.deferred = true;
+  } });
+  const second = cardAction(env, record, 'end', admin);
+  const cancelling = handle(env, first);
+  const ending = handle(env, second);
+  assert.equal(first.calls[0].action, 'defer'); assert.equal(second.calls[0].action, 'defer');
+  release(); await Promise.all([cancelling, ending]);
+  const saved = await readRecord(env, record.nonce);
+  assert.equal(saved.status, 'cancelled');
+  assert.equal(saved.finalInteractionId, first.id);
+  assert.deepEqual(saved.winners, []);
+  assert.equal(saved.entries[USER_ID].entered, true);
+  assert.match(responseText(second), /saved result/);
+});
+
+test('cancellation crossing its deadline during source or authority reads completes the natural draw exactly once', async t => {
+  for (const stage of ['source', 'authority']) {
+    const env = await prepared(t);
+    const record = await publish(env, { duration: '10m' });
+    await handle(env, cardAction(env, record, 'enter'));
+    env.time = record.endsAt - 1;
+    const event = await cancellation(env, record);
+    if (stage === 'source') env.guild.beforeFetchMessage = async id => { if (id === record.messageId) env.time = record.endsAt; };
+    else env.guild.beforeAuthorityMember = async () => { env.time = record.endsAt; };
+    await handle(env, event);
+    const saved = await readRecord(env, record.nonce);
+    assert.equal(saved.status, 'ended');
+    assert.equal(saved.cancelReason, '');
+    assert.deepEqual(saved.winners, [USER_ID]);
+    assert.equal(saved.finalizedBy, BOT_ID); assert.equal(saved.finalInteractionId, null);
+    assert.match(responseText(event), /deadline.*draw/);
+    await run(env);
+    assert.deepEqual(await readRecord(env, record.nonce), saved);
+  }
+});
+
+test('already committed giveaway results recover without requiring a new administrator decision', async t => {
+  const env = await prepared(t);
+  const record = await publish(env);
+  await handle(env, cardAction(env, record, 'enter'));
+  env.guild.loseEditResponseOnce = true;
+  await handle(env, cardAction(env, record, 'end', admin));
+  const saved = await readRecord(env, record.nonce);
+  assert.equal(saved.status, 'ended');
+  env.guild.ownerId = USER_ID; env.guild.administrators.delete(ADMIN_ID);
+  env.guild.authorityError = new Error('RECOVERY_MUST_NOT_REAUTHORIZE');
+  const reads = env.guild.authorityReads.length;
+  const event = cardAction(env, record, 'end', { ...admin, memberPermissions: new PermissionsBitField() });
+  await handle(env, event);
+  const recovered = await readRecord(env, record.nonce);
+  assert.deepEqual(recovered.winners, saved.winners);
+  assert.equal(recovered.finalInteractionId, saved.finalInteractionId);
+  assert.equal(recovered.renderedRevision, recovered.revision);
+  assert.equal(env.guild.authorityReads.length, reads);
+});
+
+test('a fresh creation modal never waits for a preceding administrator network read and supersedes it safely', { timeout: 5000 }, async t => {
+  const env = await prepared(t);
+  const original = await openForm(env);
+  const event = submit(env, original);
+  let replacement;
+  env.guild.beforeAuthorityMember = async () => { replacement = await openForm(env); };
+  await handle(env, event);
+  assert.ok(replacement); assert.notEqual(replacement, original);
+  assert.match(responseText(event), /invalid, expired or already used/);
+  assert.deepEqual((await readIndex(env)).records, {});
+  assert.equal(sends(env).length, 1);
+});
+
+test('a cancellation superseded during authority verification leaves the newer form and giveaway intact', async t => {
+  const env = await prepared(t);
+  const record = await publish(env);
+  const event = await cancellation(env, record);
+  let replacement;
+  env.guild.beforeAuthorityMember = async () => { replacement = await cancellation(env, record); };
+  await handle(env, event);
+  assert.ok(replacement); assert.notEqual(replacement.customId, event.customId);
+  assert.match(responseText(event), /invalid, expired or already used/);
+  assert.deepEqual(await readRecord(env, record.nonce), record);
+});
+
+test('a giveaway creation form that expires during authority verification cannot create a late record', async t => {
+  const env = await prepared(t);
+  const event = submit(env, await openForm(env));
+  env.guild.beforeAuthorityMember = async () => { env.time += 15 * 60_000; };
+  await handle(env, event);
+  assert.match(responseText(event), /expired/);
+  assert.deepEqual((await readIndex(env)).records, {});
+});
+
+test('new giveaway actions recheck public visibility and original cards after the authority lookup', async t => {
+  for (const action of ['create', 'end', 'cancel']) for (const change of ['private', 'deleted']) {
+    const env = await prepared(t);
+    const record = action === 'create' ? null : await publish(env);
+    const event = action === 'create' ? submit(env, await openForm(env))
+      : action === 'end' ? cardAction(env, record, 'end', admin) : await cancellation(env, record);
+    const before = record ? await readRecord(env, record.nonce) : await readIndex(env);
+    const sourceId = event.message.id;
+    env.guild.beforeAuthorityMember = async () => {
+      if (change === 'private') env.guild.roles.everyone.permissions.remove(P.ViewChannel);
+      else env.guild.channel.messages.cache.delete(sourceId);
+    };
+    const changes = env.guild.mutations.length;
+    await handle(env, event);
+    if (!record) assert.deepEqual((await readIndex(env)).records, before.records);
+    else {
+      const saved = await readRecord(env, record.nonce);
+      assert.equal(saved.status, 'open'); assert.deepEqual(saved.winners, []);
+      assert.equal(saved.finalInteractionId, null);
+      assert.equal(saved.unavailable, change === 'deleted');
+      if (change === 'private') assert.deepEqual(saved, before);
+    }
+    assert.equal(env.guild.mutations.length, changes);
+  }
 });

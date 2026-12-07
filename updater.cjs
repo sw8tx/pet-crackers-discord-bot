@@ -168,6 +168,18 @@ function defaultDataDir() {
 class BotUpdater {
   constructor(options = {}) {
     this.dataDir = path.resolve(options.dataDir || defaultDataDir());
+    const configuredLockDirectory = options.lockDirectory === undefined ? process.env.PET_CRACKERS_LOCK_DIR : options.lockDirectory;
+    this.hasExplicitLockDirectory = configuredLockDirectory !== undefined;
+    if (this.hasExplicitLockDirectory && (typeof configuredLockDirectory !== 'string' ||
+        !configuredLockDirectory || configuredLockDirectory.trim() !== configuredLockDirectory ||
+        configuredLockDirectory.includes('\0') || !path.isAbsolute(configuredLockDirectory))) {
+      throw failure('LOCK_DIRECTORY_INVALID');
+    }
+    this.lockDirectory = this.hasExplicitLockDirectory ? path.resolve(configuredLockDirectory) : this.dataDir;
+    if (this.hasExplicitLockDirectory && this.lockDirectory === path.parse(this.lockDirectory).root) {
+      throw failure('LOCK_DIRECTORY_INVALID');
+    }
+    this.lockPath = path.join(this.lockDirectory, 'updater.lock');
     this.bootstrapPath = path.resolve(options.bootstrapPath || path.join(__dirname, 'bootstrap.json'));
     this.token = options.token === undefined ? (process.env.DISCORD_BOT_TOKEN || '').trim() : options.token;
     this.baseEnvironment = cleanEnvironment(options.environment || process.env);
@@ -216,8 +228,19 @@ class BotUpdater {
   }
   async acquireLock() {
     await fs.mkdir(path.join(this.dataDir, 'versions'), { recursive: true });
+    // Container hosts may explicitly put only this process lock on an ephemeral
+    // filesystem. Durable feature data stays in dataDir. Cross-container
+    // exclusion still requires a single volume writer at the hosting layer.
+    if (this.hasExplicitLockDirectory) {
+      let directory;
+      try {
+        await fs.mkdir(this.lockDirectory, { recursive: true, mode: 0o700 });
+        directory = await fs.lstat(this.lockDirectory);
+      } catch { throw failure('LOCK_DIRECTORY_UNAVAILABLE'); }
+      if (!directory.isDirectory() || directory.isSymbolicLink()) throw failure('LOCK_DIRECTORY_INVALID');
+    }
     this.lockNonce = crypto.randomBytes(16).toString('hex');
-    const filename = path.join(this.dataDir, 'updater.lock');
+    const filename = this.lockPath;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const handle = await fs.open(filename, 'wx', 0o600);
@@ -238,7 +261,7 @@ class BotUpdater {
   }
   async releaseLock() {
     if (!this.hasLock) return;
-    const filename = path.join(this.dataDir, 'updater.lock');
+    const filename = this.lockPath;
     try {
       const lock = await readJsonFile(filename, 4096);
       if (lock.pid === process.pid && lock.nonce === this.lockNonce) await fs.unlink(filename);
@@ -598,10 +621,12 @@ class BotUpdater {
 }
 
 async function main() {
-  const updater = new BotUpdater();
-  process.on('SIGINT', () => { void updater.stop(); });
-  process.on('SIGTERM', () => { void updater.stop(); });
-  try { await updater.start(); }
+  try {
+    const updater = new BotUpdater();
+    process.on('SIGINT', () => { void updater.stop(); });
+    process.on('SIGTERM', () => { void updater.stop(); });
+    await updater.start();
+  }
   catch (error) {
     const code = error.code || 'START_FAILED';
     console.error('[Pet Crackers] Start fehlgeschlagen: ' + code);
