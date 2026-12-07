@@ -57,6 +57,8 @@ The panel stores its guild/channel/message IDs, stable nonce and render hash out
 
 For `pet-crackers-panel-2`, the user explicitly requested a redesigned panel to be posted in the channel again. This request permits one restoration if Discord definitively reports the saved old message as `10008 / Unknown Message`. Reconcile authoritative history first, persist the consumed `repostRevision` and a fresh nonce before sending, and recover uncertain sends normally. Applying this revision to an existing panel also consumes the request. A later manual deletion must not cause another post; future versions do not inherit restoration permission automatically.
 
+The subsequent explicit request to send the corrected panel authorizes one new restoration for `pet-crackers-panel-3`. Accept a saved v2 `repostRevision` for migration, but consume v3 before any new send. The same definitive-deletion, authoritative-history and deduplication rules apply. An existing verified panel is updated in place; later deletion of the v3 panel must not trigger another post automatically.
+
 A valid saved rules-channel ID is sufficient even if unrelated layout steps remain pending. Always validate that channel's server, type, public visibility and permissions. Never guess a target when the saved rules binding is missing. Request the standard `GuildExpressions` intent alongside `Guilds` so deleted, renamed or unavailable custom emojis fall back cleanly.
 
 Publish all eight immutable `assets/panels/community-v2/*.webp` images with their referencing release. Do not overwrite the old v1 artwork. Keep real SDK serialization, asset checks and fake-Discord binding, recovery, idempotency and interaction tests passing before publication.

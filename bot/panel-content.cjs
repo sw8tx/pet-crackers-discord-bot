@@ -6,7 +6,7 @@ const {
   SectionBuilder, SeparatorBuilder, SeparatorSpacingSize, TextDisplayBuilder,
 } = require('discord.js');
 
-const PANEL_VERSION = 'pet-crackers-panel-2';
+const PANEL_VERSION = 'pet-crackers-panel-3';
 const CUSTOM_ID_PREFIX = 'pc:panel:';
 const TOPICS = Object.freeze(['visit_game', 'rules', 'levels', 'boosters', 'creator', 'links', 'codes', 'giveaways']);
 const ASSET_ROOT = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-v2/';

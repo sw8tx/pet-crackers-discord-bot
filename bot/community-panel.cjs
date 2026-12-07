@@ -19,7 +19,10 @@ const SAFE_CODES = new Set([
 const EXPECTED_BUTTONS = new Set(TOPICS.map(topic => CUSTOM_ID_PREFIX + topic));
 // The user explicitly requested this redesigned panel to be posted again. This
 // allowance is fixed to that request; later revisions must not opt in implicitly.
-const REPOST_REVISION = 'pet-crackers-panel-2';
+const REPOST_REVISION = 'pet-crackers-panel-3';
+// Keep the previous request's marker readable when applying this new explicit
+// delivery request. Only the current fixed revision grants a new restoration.
+const ACCEPTED_REPOST_REVISIONS = new Set(['pet-crackers-panel-2', REPOST_REVISION]);
 
 function problem(code) { return Object.assign(new Error(code), { code }); }
 function isObject(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
@@ -80,7 +83,7 @@ function validateState(state) {
       typeof state.sendAttempted !== 'boolean' ||
       (state.version !== null && (typeof state.version !== 'string' || !/^[a-z0-9-]{1,80}$/.test(state.version))) ||
       (state.renderHash !== null && (typeof state.renderHash !== 'string' || !/^[a-f0-9]{64}$/.test(state.renderHash))) ||
-      (state.repostRevision !== undefined && state.repostRevision !== null && state.repostRevision !== REPOST_REVISION) ||
+      (state.repostRevision !== undefined && state.repostRevision !== null && !ACCEPTED_REPOST_REVISIONS.has(state.repostRevision)) ||
       (state.messageId === null && (state.version !== null || state.renderHash !== null))) throw problem('STATE_INVALID');
   return state;
 }

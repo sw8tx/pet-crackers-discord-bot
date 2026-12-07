@@ -179,8 +179,8 @@ const readState = env => fs.readFile(path.join(env.dataDir, 'community-panel.jso
 async function makeLegacyState(env) {
   assert.equal((await run(env)).status, 'complete');
   const state = await readState(env);
-  state.version = 'pet-crackers-panel-1';
-  delete state.repostRevision;
+  state.version = 'pet-crackers-panel-2';
+  state.repostRevision = 'pet-crackers-panel-2';
   await fs.writeFile(path.join(env.dataDir, 'community-panel.json'), JSON.stringify(state));
   return state;
 }
@@ -421,7 +421,7 @@ test('a deleted current-revision panel or failed history lookup is not blindly r
   assert.equal(fresh.guild.mutations.length, 0);
 });
 
-test('the explicit redesign restores one definitively deleted legacy panel and never loops after later deletion', async t => {
+test('the explicit redelivery restores a deleted v2 panel with its prior allowance consumed and never loops after later deletion', async t => {
   const env = await environment(t);
   const legacy = await makeLegacyState(env);
   env.rules.messages.cache.delete(legacy.messageId);

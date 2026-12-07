@@ -76,6 +76,8 @@ Der Bot benötigt im Regelkanal **Kanal ansehen**, **Nachrichten senden** und **
 
 Für diese ausdrücklich angeforderte Überarbeitung darf der Bot ein gelöschtes älteres Panel einmal wiederherstellen. Dafür muss Discord eindeutig bestätigen, dass die alte Nachricht nicht mehr existiert. Vor dem Senden gleicht der Bot den Verlauf ab; eine bereits vorhandene eigene Panel-Nachricht wird weiterverwendet. Verbindungsfehler, fehlende Rechte oder ein unvollständiger Verlauf lösen keine Ersatznachricht aus. Nach erfolgreicher Anwendung dieser Überarbeitung werden spätere manuelle Löschungen respektiert.
 
+Die Version `2026.12.07.9` enthält den anschließend ausdrücklich gewünschten erneuten Zustellauftrag für das korrigierte Panel. Ein gelöschtes Panel der vorherigen Version darf nach den genannten Prüfungen einmal neu gesendet werden, auch wenn der frühere Wiederherstellungsauftrag bereits abgeschlossen war. Ein vorhandenes eigenes Panel wird direkt aktualisiert. Der neue Auftrag wird dauerhaft als erledigt gespeichert und erzeugt keine wiederkehrenden Nachrichten.
+
 Das aktuell verwendete Hauptbanner liegt unter `assets/panels/community-v1/banner.webp` ([Designvorgaben](assets/panels/community-v1/README.md)). Die sieben Info-Seiten verwenden die Bilder aus `assets/panels/community-v2/` ([Designvorgaben und Exportdaten](assets/panels/community-v2/README.md)). Alle bereits veröffentlichten Bilder bleiben unverändert erhalten.
 
 ## Einmal starten
