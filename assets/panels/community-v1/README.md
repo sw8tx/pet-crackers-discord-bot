@@ -1,0 +1,11 @@
+# Pet Crackers community banner
+
+Asset: `banner.webp`, 1200 × 400 pixels, transparent RGBA, 105322 bytes.
+
+SHA-256: `350945593ff5e55221716dfdbac8608675afdbca6ca0af5796d4c6be7abe8644`.
+
+Created with the built-in image generation tool. The original artwork was generated at 2172 × 724 pixels. This project export preserves transparency and uses WebP quality 92 at 1200 × 400 for a small Discord mini-banner. The user-supplied Discord screenshot was a composition reference; the user's existing purple book and paw icons were style references. The graphic is original Pet Crackers artwork, not a gameplay screenshot.
+
+## Generation prompt
+
+Create a finished original mini-banner graphic for the user's Pet Crackers Discord rules channel. Use case: logo-brand. Asset type: a wide transparent 3:1 horizontal banner, preferably 1536 by 512, meant to appear about 600px wide in a Discord message. Reference 1 is the Discord screenshot: only reference its mini-banner composition (large rules book on left, readable stacked game wordmark in middle); do not reproduce the Discord UI or its STEAL A FOSSIL brand. References 2 and 3 are the user's existing purple book and purple/pink paw icons: adapt these into this new composed banner, preserving their clean cute bold-outlined cartoon game-icon visual style. Composition: one purple closed rules book slightly tilted at left, with three cream check marks and a small pink paw emblem. Main center-right wordmark exactly 'PET' above 'CRACKERS', extremely legible chunky rounded Roblox-style game logo letters with warm-cream PET and bright violet CRACKERS, dark-plum outline then a thin warm-white outer sticker outline. A small cute paw symbol near the upper right of the wordmark connects it to the supplied icon set. Book label exactly 'RULES'. Balanced compact composition filling width with modest breathing room; no detached clutter, no background scenery. Glossy but simple 2D vector-like shading, clean crisp shapes, limited purple/pink/cream palette. Transparent background with genuine alpha, no checkerboard, no solid rectangle. No other words, no buttons, no Discord text, no watermark. Do not copy any fossil imagery or the STEAL A FOSSIL text. This is the actual usable banner artwork, not a screenshot or a mockup.

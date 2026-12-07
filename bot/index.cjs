@@ -1,6 +1,6 @@
 'use strict';
 
-// Official bot login; channel layout is provisioned without posting messages.
+// Official bot login and the requested community setup.
 const token = (process.env.DISCORD_BOT_TOKEN || '').trim();
 if (!token || /\s/.test(token)) {
   console.error('DISCORD_BOT_TOKEN fehlt oder ist ungueltig.');
@@ -10,6 +10,7 @@ if (!token || /\s/.test(token)) {
 const { Client, Events, GatewayIntentBits, ActivityType } = require('discord.js');
 const { provisionServerLayout } = require('./server-layout.cjs');
 const { provisionEmojis } = require('./emoji-import.cjs');
+const { provisionCommunityPanel, handlePanelInteraction } = require('./community-panel.cjs');
 const client = new Client({
   intents: [GatewayIntentBits.Guilds],
   // A lost POST response is reconciled from Discord before our next attempt.
@@ -29,6 +30,24 @@ let layoutBusy = false;
 let layoutComplete = false;
 let emojisBusy = false;
 let emojisComplete = false;
+let panelBusy = false;
+let panelStatus = null;
+
+async function setupPanel() {
+  if (stopping || panelBusy || !client.isReady()) return;
+  panelBusy = true;
+  try {
+    const result = await provisionCommunityPanel(client);
+    const status = result.status === 'complete' ? 'complete' : result.code;
+    if (status !== panelStatus || result.created || result.updated) {
+      log(status === 'complete' ? 'Community-Panel bereit.' : 'Community-Panel wartet: ' + status);
+      panelStatus = status;
+    }
+  } catch {
+    if (panelStatus !== 'retry') log('Community-Panel wird spaeter erneut versucht.');
+    panelStatus = 'retry';
+  } finally { panelBusy = false; }
+}
 
 async function setupEmojis() {
   if (stopping || emojisBusy || emojisComplete || !client.isReady()) return;
@@ -39,7 +58,10 @@ async function setupEmojis() {
     log(emojisComplete ? 'Pet-Crackers-Emojis importiert.' : 'Emoji-Import wartet: ' + result.code);
   } catch {
     log('Emoji-Import wird spaeter erneut versucht.');
-  } finally { emojisBusy = false; }
+  } finally {
+    emojisBusy = false;
+    if (!stopping) void setupPanel();
+  }
 }
 
 async function setupLayout() {
@@ -73,6 +95,7 @@ function stop(code) {
   clearInterval(watchdog);
   clearInterval(layoutRetry);
   clearInterval(emojiRetry);
+  clearInterval(panelRetry);
   const deadline = setTimeout(() => process.exit(code), 5000);
   deadline.unref();
   Promise.resolve().then(() => client.destroy()).finally(() => process.exit(code));
@@ -81,8 +104,16 @@ client.on(Events.ClientReady, readyClient => {
   online();
   report('bot-ready');
   log(`ONLINE: ${readyClient.user.tag} | Server: ${readyClient.guilds.cache.size}`);
-  // Readiness is independent of permission checks and potentially slow channel creation.
-  void setupLayout().then(() => setupEmojis());
+  // Readiness stays independent of provisioning and Discord's emoji rate limits.
+  void setupLayout().then(() => {
+    void setupPanel();
+    void setupEmojis();
+  });
+});
+client.on(Events.InteractionCreate, interaction => {
+  void handlePanelInteraction(interaction).catch(() => {
+    log('Panel-Antwort konnte nicht verarbeitet werden.');
+  });
 });
 client.on(Events.ShardReady, online);
 client.on(Events.ShardResume, () => {
@@ -106,6 +137,7 @@ const watchdog = setInterval(() => {
 }, 15000);
 const layoutRetry = setInterval(() => { void setupLayout(); }, 60000);
 const emojiRetry = setInterval(() => { void setupEmojis(); }, 60000);
+const panelRetry = setInterval(() => { void setupPanel(); }, 60000);
 process.on('SIGINT', () => stop(0));
 process.on('SIGTERM', () => stop(0));
 process.on('message', message => {

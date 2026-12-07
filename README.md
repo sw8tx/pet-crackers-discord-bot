@@ -15,7 +15,7 @@ Die Version `2026.12.07.2` richtet beim nächsten automatischen Bot-Start zwölf
 | Community | 💬・general · 📸・media · 🔊・hangout (Sprache) |
 | Support | 🐛・bug-reports · 🎫・support |
 
-Neue Informationskanäle werden für normale Mitglieder schreibgeschützt angelegt. Passende vorhandene öffentliche Kanäle werden weiterverwendet; ihre Nachrichten und Berechtigungen bleiben erhalten. Es werden keine Nachrichten gepostet. `support` ist ein öffentlicher Hilfekanal; ein privates Ticketsystem ist nicht Teil dieses Layouts.
+Neue Informationskanäle werden für normale Mitglieder schreibgeschützt angelegt. Passende vorhandene öffentliche Kanäle werden weiterverwendet; ihre Nachrichten und Berechtigungen bleiben erhalten. Die Kanaleinrichtung selbst postet keine Nachrichten; das Community-Panel wird anschließend separat im Regelkanal eingerichtet. `support` ist ein öffentlicher Hilfekanal; ein privates Ticketsystem ist nicht Teil dieses Layouts.
 
 Bei der ersten Einrichtung bindet sich der Bot an seinen einzigen aktuellen Server. Bei mehreren Servern oder nicht eindeutig zuordenbaren beziehungsweise privaten vorhandenen Kanälen wartet die Einrichtung, statt einen Server oder Zugriff zu erraten. Der Bot braucht die Rechte **Kanäle verwalten**, **Kanäle sehen**, **Nachrichtenverlauf lesen** und **Nachrichten senden**, damit er die vorgesehenen Berechtigungen für neue Kanäle anlegen kann. Bei fehlenden Rechten oder vorübergehenden Verbindungsfehlern versucht er die Einrichtung nach einer Minute erneut.
 
@@ -32,6 +32,29 @@ Die Upload-Dateien sind transparente WebP-Bilder mit 128 × 128 Pixeln. Der Bot 
 Der Bot braucht die Discord-Berechtigung **Ausdrücke erstellen / Create Expressions** sowie genügend freie Plätze für statische Emojis. Vorhandene fremde Emojis werden nicht ersetzt oder gelöscht. Fehlen Rechte oder Plätze, bleibt der Bot online und versucht den Import später erneut. Discord kann bei mehreren Uploads Wartezeiten vorgeben.
 
 Fortschritt und Ergebnis stehen lokal in `%LOCALAPPDATA%\PetCrackersBot\emoji-import.json` und `emoji-import-status.json`. Die Bilder stammen aus dem festen Projektpfad; der Discord-Token wird dabei nicht an GitHub gesendet.
+
+## Interaktives Community-Panel
+
+Ab Version `2026.12.07.4` richtet der Bot im bereits zugeordneten Kanal **📜・rules** ein englisches Welcome-/Rules-Panel mit echten Discord Components V2 ein. Oben stehen **Welcome to Pet Crackers** und rechts **Visit Game**. Darunter folgen das transparente Pet-Crackers-Mini-Banner, Hinweise mit anklickbaren Kanalverweisen und zwei Reihen mit den sieben Info-Buttons.
+
+| Button | Inhalt |
+| --- | --- |
+| Visit Game | Antwortet genau mit `Game will be available soon.` |
+| Server Rules | Respekt, sichere Inhalte, passende Kanäle, Fairplay, Meldungen und Teamregeln. |
+| Level Perks | Geplante Meilensteine 10, 25, 50 und 100: Hatchling, Pet Explorer, Star Collector und Cracker Legend. |
+| Booster Perks | Custom Role auf Anfrage, Priority Support beim Start des Ticketsystems und geplante kosmetische Spielbelohnungen. |
+| Content Creator | Bewerbung per künftigem Content-Creator-Ticket, mit Profilen, Beispielen und kurzer Vorstellung. |
+| Links | TikTok, YouTube und Roblox Group stehen auf `Placeholder`; Game auf `Coming soon`. |
+| Codes | Verweist auf den vorhandenen Codes-Kanal; noch keine aktiven Spielcodes. |
+| Giveaways | Kurze Anleitung zur Teilnahme und zur Abstimmung eigener Giveaways mit dem Team. |
+
+Button-Antworten sind nur für die klickende Person sichtbar. Der Bot nutzt die importierten Pet-Crackers-Icons, sobald sie verfügbar sind; bis dahin passende Unicode-Emojis. Das Panel wird bei Änderungen in derselben Nachricht aktualisiert und bei einem Neustart nicht erneut gepostet. Die Buttons funktionieren auch nach einem Neustart weiter.
+
+Das Panel beschreibt die vorgesehenen Level- und Spielbelohnungen. Es vergibt noch keine XP, Rollen oder In-game-Items, eröffnet keine Tickets und startet keine Giveaways. Der Nutzer legt das Ticketsystem später fest.
+
+Der Bot benötigt im Regelkanal **Kanal ansehen**, **Nachrichten senden** und **Nachrichtenverlauf lesen**. Er speichert die zugeordnete Server-, Kanal- und Nachrichten-ID in `%LOCALAPPDATA%\PetCrackersBot\community-panel.json`; das Ergebnis steht in `community-panel-status.json`. Fehlende Rechte oder ein unvollständiges Layout werden später erneut geprüft. Eine manuell gelöschte oder anderweitig verwendete gespeicherte Panel-Nachricht wird nicht automatisch neu erstellt.
+
+Das Banner liegt dauerhaft unter `assets/panels/community-v1/banner.webp`. [Designvorgaben und Exportdaten](assets/panels/community-v1/README.md).
 
 ## Einmal starten
 

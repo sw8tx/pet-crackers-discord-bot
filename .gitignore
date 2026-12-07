@@ -13,6 +13,8 @@ server-layout.json
 server-layout-status.json
 emoji-import.json
 emoji-import-status.json
+community-panel.json
+community-panel-status.json
 updater.lock
 stop-request.json
 test-output/
