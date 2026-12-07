@@ -13,10 +13,11 @@ $dummyToken = 'test-only-not-a-discord-token-' + [Guid]::NewGuid().ToString('N')
 $savedToken = Join-Path $dataDirectory 'secrets\discord-token.dpapi'
 
 function Invoke-Preparation {
-    param([string]$Script, [string]$LegacyPath, [int]$ExpectedCode = 0)
+    param([string]$Script, [string]$LegacyPath, [int]$ExpectedCode = 0, [switch]$BackgroundMode)
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
     $startInfo.FileName = $windowsPowerShell
-    $startInfo.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $Script + '" -PrepareOnly -Background'
+    $startInfo.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $Script + '" -PrepareOnly'
+    if ($BackgroundMode) { $startInfo.Arguments += ' -Background' }
     if ($LegacyPath) { $startInfo.Arguments += ' -LegacyTokenPath "' + $LegacyPath + '"' }
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
@@ -34,6 +35,8 @@ function Invoke-Preparation {
         }
         $output = $stdout.GetAwaiter().GetResult() + $stderr.GetAwaiter().GetResult()
         if ($child.ExitCode -ne $ExpectedCode) {
+            $diagnosticLog = Join-Path $dataDirectory 'logs\launcher.log'
+            if (Test-Path -LiteralPath $diagnosticLog) { $output += [System.IO.File]::ReadAllText($diagnosticLog) }
             throw ('Unexpected preparation exit code: ' + $child.ExitCode + '. ' + $output)
         }
     } finally { $child.Dispose() }
@@ -66,13 +69,13 @@ try {
     $freshLauncher = Join-Path $freshDirectory 'Start.ps1'
     Copy-Item -LiteralPath (Join-Path $projectDirectory 'Start.ps1') -Destination $freshLauncher
     Remove-Item -LiteralPath $legacyFile
-    Invoke-Preparation -Script $freshLauncher
+    Invoke-Preparation -Script $freshLauncher -BackgroundMode
     if ((Read-FakeToken) -ne $dummyToken -or [System.IO.File]::ReadAllText($savedToken) -ne $savedCiphertext) {
         throw 'A fresh download did not reuse the saved token unchanged.'
     }
 
     [System.IO.File]::WriteAllText($savedToken, 'deliberately-invalid-test-ciphertext')
-    Invoke-Preparation -Script $freshLauncher -ExpectedCode 1
+    Invoke-Preparation -Script $freshLauncher -ExpectedCode 1 -BackgroundMode
     if ([System.IO.File]::ReadAllText($savedToken) -ne 'deliberately-invalid-test-ciphertext') {
         throw 'Unreadable credentials were silently replaced.'
     }
