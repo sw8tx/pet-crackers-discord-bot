@@ -1,0 +1,156 @@
+{
+  "schema": 1,
+  "version": "pet-crackers-icons-1",
+  "emojis": [
+    {
+      "name": "pc_paw",
+      "file": "pc_paw.webp",
+      "sha256": "0b719643ca3ee0b089ffb8281f24362112042d712796ab067a7dee2aaef6f9cb",
+      "bytes": 12508
+    },
+    {
+      "name": "pc_star",
+      "file": "pc_star.webp",
+      "sha256": "cb4bd966d44d7f30f5a11910559c6f3d97ce12d2142a95ff71a7fd57ddf7914e",
+      "bytes": 9172
+    },
+    {
+      "name": "pc_heart",
+      "file": "pc_heart.webp",
+      "sha256": "2cfe01b770463621be1ca3e68d7344ea7ad99eadbd5f6c8e7583675d61d7cf4e",
+      "bytes": 9218
+    },
+    {
+      "name": "pc_gift",
+      "file": "pc_gift.webp",
+      "sha256": "641bcab62011d1d57235f7e11ff19e617f1a1a83efaf16e635b1a809141ccf38",
+      "bytes": 14454
+    },
+    {
+      "name": "pc_gem",
+      "file": "pc_gem.webp",
+      "sha256": "0dee62b455daae9e1ba4cd9c0d010e4f6ce62791c8d84a63f1222b2b6a14ee65",
+      "bytes": 8678
+    },
+    {
+      "name": "pc_coin",
+      "file": "pc_coin.webp",
+      "sha256": "61948ba2cfd0e2a6ec3ba61a72bd88018fad76743264a21d778d27f7ccc6e24b",
+      "bytes": 14620
+    },
+    {
+      "name": "pc_crown",
+      "file": "pc_crown.webp",
+      "sha256": "eda4624285fdadc0ce0f6f322b32830cff5e50405a9ccdb5237210e570be0ff3",
+      "bytes": 16028
+    },
+    {
+      "name": "pc_trophy",
+      "file": "pc_trophy.webp",
+      "sha256": "a973b99bf77cc0fcb57ea68c76d1304c80bfa67fee60ba8cb0731551cb8bd69e",
+      "bytes": 13712
+    },
+    {
+      "name": "pc_shield",
+      "file": "pc_shield.webp",
+      "sha256": "8cbcbefbb2d9b09d10ea4629940b8769c1b3a3ff6d03ecaf38aa0d0966951ad1",
+      "bytes": 15080
+    },
+    {
+      "name": "pc_potion",
+      "file": "pc_potion.webp",
+      "sha256": "fe5968e98bff8a3edd68e4e4ab7484108d8ae2248bfb4bd2d5725cee20840d8a",
+      "bytes": 10372
+    },
+    {
+      "name": "pc_boost",
+      "file": "pc_boost.webp",
+      "sha256": "3126c2e33c6056ffcbc6e0d9f3fde83ad543a31a597f6a84ce2401e6fd51fff9",
+      "bytes": 11290
+    },
+    {
+      "name": "pc_luck",
+      "file": "pc_luck.webp",
+      "sha256": "a2c9db3a3562ec633b7682e3ff81844fe5289d73a25c0395d6211c22626de2b6",
+      "bytes": 12076
+    },
+    {
+      "name": "pc_sparkles",
+      "file": "pc_sparkles.webp",
+      "sha256": "0fd470176034a1505d1b697ce7a751ccee3d82040590f37e1863cc8baa96a31b",
+      "bytes": 12078
+    },
+    {
+      "name": "pc_ticket",
+      "file": "pc_ticket.webp",
+      "sha256": "f28882e472629a3327acad5032c955aaddd51ecf17b8bbea1ffd23d36a8c88aa",
+      "bytes": 7694
+    },
+    {
+      "name": "pc_key",
+      "file": "pc_key.webp",
+      "sha256": "669c26f50555c1f1e71a76522d81fa6239f0926196046d11b97dce1b65f5d84e",
+      "bytes": 9436
+    },
+    {
+      "name": "pc_lock",
+      "file": "pc_lock.webp",
+      "sha256": "2d04c03881ecfbd03c5cd315b533107bda8c9dc8ec1a61c96c2281eeb0226ec5",
+      "bytes": 12610
+    },
+    {
+      "name": "pc_bell",
+      "file": "pc_bell.webp",
+      "sha256": "d6de243d77857992ad1421c06944bce38e5fa81e36436fa43f27a77be59952d8",
+      "bytes": 11464
+    },
+    {
+      "name": "pc_book",
+      "file": "pc_book.webp",
+      "sha256": "f66c81574cf9cc2363e91b8aec995b0f7b8f6d41455d18bcd11c40922a8b75d5",
+      "bytes": 14866
+    },
+    {
+      "name": "pc_scroll",
+      "file": "pc_scroll.webp",
+      "sha256": "90f5284442a3f542f1df624f9c70d333deed96d0cad0cb6693c46ef8e90372f4",
+      "bytes": 11110
+    },
+    {
+      "name": "pc_mail",
+      "file": "pc_mail.webp",
+      "sha256": "4ae57d94d06957630d136c69cf1d34e2828a3c106f7457b324c0db38344d2ac8",
+      "bytes": 12796
+    },
+    {
+      "name": "pc_chat",
+      "file": "pc_chat.webp",
+      "sha256": "d9ea1fd0d088837a1612136e3ac768fd27a51b049562ead007909cbe6a6b83d4",
+      "bytes": 10716
+    },
+    {
+      "name": "pc_check",
+      "file": "pc_check.webp",
+      "sha256": "985eb5b83e774e7291e2ded6140c56801de6de4014ee2e10f97c64bf934d8f60",
+      "bytes": 11072
+    },
+    {
+      "name": "pc_alert",
+      "file": "pc_alert.webp",
+      "sha256": "93fc3636bf1855156d8e8b439e809df12dcfe2b1a24278d3dfdb6a6523b4e6f7",
+      "bytes": 9152
+    },
+    {
+      "name": "pc_refresh",
+      "file": "pc_refresh.webp",
+      "sha256": "12803376d03c4ed68b8f9709321bd77e167672705b5664365493b3715b4b3d1e",
+      "bytes": 13120
+    },
+    {
+      "name": "pc_cracker",
+      "file": "pc_cracker.webp",
+      "sha256": "685a4dac6d64ce55ecdceade406d0df69992df34540733770e6d11058cf69d16",
+      "bytes": 10836
+    }
+  ]
+}

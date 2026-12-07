@@ -11,6 +11,8 @@ current.json
 runner-status.json
 server-layout.json
 server-layout-status.json
+emoji-import.json
+emoji-import-status.json
 updater.lock
 stop-request.json
 test-output/

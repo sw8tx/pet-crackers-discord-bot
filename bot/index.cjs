@@ -9,8 +9,11 @@ if (!token || /\s/.test(token)) {
 
 const { Client, Events, GatewayIntentBits, ActivityType } = require('discord.js');
 const { provisionServerLayout } = require('./server-layout.cjs');
+const { provisionEmojis } = require('./emoji-import.cjs');
 const client = new Client({
   intents: [GatewayIntentBits.Guilds],
+  // A lost POST response is reconciled from Discord before our next attempt.
+  rest: { retries: 0 },
   presence: {
     status: 'online',
     activities: [{
@@ -24,6 +27,20 @@ let offlineSince = Date.now();
 let stopping = false;
 let layoutBusy = false;
 let layoutComplete = false;
+let emojisBusy = false;
+let emojisComplete = false;
+
+async function setupEmojis() {
+  if (stopping || emojisBusy || emojisComplete || !client.isReady()) return;
+  emojisBusy = true;
+  try {
+    const result = await provisionEmojis(client);
+    emojisComplete = result.status === 'complete';
+    log(emojisComplete ? 'Pet-Crackers-Emojis importiert.' : 'Emoji-Import wartet: ' + result.code);
+  } catch {
+    log('Emoji-Import wird spaeter erneut versucht.');
+  } finally { emojisBusy = false; }
+}
 
 async function setupLayout() {
   if (stopping || layoutBusy || layoutComplete || !client.isReady()) return;
@@ -55,6 +72,7 @@ function stop(code) {
   stopping = true;
   clearInterval(watchdog);
   clearInterval(layoutRetry);
+  clearInterval(emojiRetry);
   const deadline = setTimeout(() => process.exit(code), 5000);
   deadline.unref();
   Promise.resolve().then(() => client.destroy()).finally(() => process.exit(code));
@@ -64,7 +82,7 @@ client.on(Events.ClientReady, readyClient => {
   report('bot-ready');
   log(`ONLINE: ${readyClient.user.tag} | Server: ${readyClient.guilds.cache.size}`);
   // Readiness is independent of permission checks and potentially slow channel creation.
-  void setupLayout();
+  void setupLayout().then(() => setupEmojis());
 });
 client.on(Events.ShardReady, online);
 client.on(Events.ShardResume, () => {
@@ -87,6 +105,7 @@ const watchdog = setInterval(() => {
   }
 }, 15000);
 const layoutRetry = setInterval(() => { void setupLayout(); }, 60000);
+const emojiRetry = setInterval(() => { void setupEmojis(); }, 60000);
 process.on('SIGINT', () => stop(0));
 process.on('SIGTERM', () => stop(0));
 process.on('message', message => {

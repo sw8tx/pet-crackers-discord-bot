@@ -28,3 +28,9 @@ Updater/PowerShell changes require a launcher update/reinstallation; ordinary bo
 ## Discord channel layout
 
 `bot/server-layout.cjs` provisions the requested 12-channel layout after `bot-ready`. It binds to one current guild and stores guild/category/channel IDs in the persistent data directory. Never apply the layout to every guild. Never reset unreadable state or a completed layout to force a rerun. Layout retries must not post messages, delete channels, replace existing permission overwrites, or expose private channels. A complete layout is left alone on future starts. Keep lifecycle/readiness independent from channel API operations. Before publishing changes to provisioning, run the focused fake-Discord idempotency, privacy, and recovery tests.
+
+## Automatic emoji import
+
+`bot/emoji-import.cjs` installs the requested icon pack after the bot is connected. Use the same guild binding as the channel layout. Preserve `rest.retries: 0`: blind SDK retries of a successful POST with a lost response can create duplicates. The importer reconciles authoritative server state before its next attempt; normal Discord rate-limit waiting still applies.
+
+`bot/emoji-manifest.json` binds each name to its exact WebP file, byte count and SHA-256 hash. Files under `assets/emotes/pet-crackers-icons-1/` are immutable 128px upload exports of the user's 25 generated icons. Publish these assets and their manifest atomically with the release. Use a new versioned asset directory for changed artwork. Never send the bot token to the asset host. Never delete or overwrite unrelated emojis or silently take over an occupied name. Keep import state and status outside code versions; an already completed import must not undo later manual removals or renames.

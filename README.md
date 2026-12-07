@@ -21,6 +21,18 @@ Bei der ersten Einrichtung bindet sich der Bot an seinen einzigen aktuellen Serv
 
 Der Fortschritt liegt in `%LOCALAPPDATA%\PetCrackersBot\server-layout.json`, das Ergebnis in `server-layout-status.json`. Nach erfolgreicher Einrichtung wird das Layout bei weiteren Starts nicht erneut angewendet. So bleiben spätere manuelle Änderungen erhalten. Der Bot bleibt auch dann online, wenn die Kanaleinrichtung auf fehlende Berechtigungen wartet.
 
+## Automatischer Emoji-Import
+
+Ab Version `2026.12.07.3` fügt der Bot die 25 erstellten Pet-Crackers-Icons automatisch als Server-Emojis hinzu. Eine bereits eingerichtete Installation erhält die Funktion über den Updater; ein erneuter Download oder eine erneute Token-Eingabe ist dafür nicht nötig.
+
+Die Namen sind `pc_paw`, `pc_star`, `pc_heart`, `pc_gift`, `pc_gem`, `pc_coin`, `pc_crown`, `pc_trophy`, `pc_shield`, `pc_potion`, `pc_boost`, `pc_luck`, `pc_sparkles`, `pc_ticket`, `pc_key`, `pc_lock`, `pc_bell`, `pc_book`, `pc_scroll`, `pc_mail`, `pc_chat`, `pc_check`, `pc_alert`, `pc_refresh` und `pc_cracker`.
+
+Die Upload-Dateien sind transparente WebP-Bilder mit 128 × 128 Pixeln. Der Bot prüft die Dateigrößen und Prüfsummen, bevor er sie nacheinander importiert. Er speichert jeden erfolgreichen Schritt und gleicht nach einer Unterbrechung zuerst den Serverbestand ab. Ein abgeschlossener Import läuft bei weiteren Starts nicht erneut.
+
+Der Bot braucht die Discord-Berechtigung **Ausdrücke erstellen / Create Expressions** sowie genügend freie Plätze für statische Emojis. Vorhandene fremde Emojis werden nicht ersetzt oder gelöscht. Fehlen Rechte oder Plätze, bleibt der Bot online und versucht den Import später erneut. Discord kann bei mehreren Uploads Wartezeiten vorgeben.
+
+Fortschritt und Ergebnis stehen lokal in `%LOCALAPPDATA%\PetCrackersBot\emoji-import.json` und `emoji-import-status.json`. Die Bilder stammen aus dem festen Projektpfad; der Discord-Token wird dabei nicht an GitHub gesendet.
+
 ## Einmal starten
 
 1. [Aktuelle ZIP herunterladen](https://github.com/sw8tx/pet-crackers-discord-bot/archive/refs/heads/main.zip) und vollständig entpacken.
