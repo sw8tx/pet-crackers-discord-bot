@@ -4,6 +4,15 @@ Status: **🐾 Playing Pet Crackers**
 
 Dieses neue Projekt verbindet den Bot mit einem automatischen Updater. Der Discord-Token wird einmal auf deinem Windows-PC hinterlegt und bleibt bei Code-Updates erhalten. Für Updates ist kein GitHub-Token erforderlich.
 
+## Zuverlässigkeitsupdate · 2026.12.07.14
+
+- Ein geplanter Neustart lässt bereits angenommene Interaktionen und Speicherarbeiten zuerst abschließen. Nach höchstens fünf Sekunden endet der Prozess weiterhin, damit der vorhandene Updater zuverlässig übernehmen kann.
+- Ein bereits privates Support-Ticket bleibt auch nach dem Löschen des öffentlichen Support-Kanals bedienbar. Seine private Kanalbindung und Berechtigungen werden unverändert geprüft.
+- Verlorene Antworten auf Discord-Formulare oder private Bestätigungen führen bei Vorschlägen, Giveaways und Spielstatistiken nicht mehr zu einer zweiten Erstantwort oder einer unbestätigten Folgeaktion.
+- Eine rückwärts korrigierte Systemuhr blockiert spätere Roblox-Abfragen nicht dauerhaft. Zeitlich unplausible letzte Werte werden als älterer Stand gekennzeichnet. Ohne Spiel-ID bleibt die Anzeige **Coming Soon**.
+
+Die Erweiterungen kommen über den bestehenden Auto-Updater. Launcher und gespeicherter Token bleiben kompatibel.
+
 ## Server-Ausbau · 2026.12.07.13
 
 Diese Version ergänzt Rollen zum Selbstauswählen, einen privaten Support Desk, native Giveaways, verwaltete Spielcodes, einen Honeypot mit manueller Team-Prüfung, öffentliche Roblox-Statistiken und die private Diagnose **/server-status**. Alle Discord-Texte sind auf Englisch. Die vorhandenen 25 Icons werden in den neuen V2-Oberflächen verwendet; das gewünschte alte, transparente Rules-Banner bleibt erhalten.

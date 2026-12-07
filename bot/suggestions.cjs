@@ -160,9 +160,9 @@ async function openForm(dir, interaction, options) {
       expiresAt: now(options) + FORM_TTL, usedAt: null };
     await writeJson(formPath(dir, interaction.user.id), form);
   });
-  // Discord requires showModal as the initial acknowledgement. No REST request
-  // or lock held across a remote call precedes this small durable form binding.
-  await interaction.showModal(buildSuggestionModal({ nonce: form.nonce }));
+  // Return the local-only binding so the caller can track the initial modal
+  // acknowledgement independently from failures while preparing this form.
+  return form;
 }
 function submittedValues(interaction) {
   const values = {};
@@ -434,13 +434,16 @@ async function handleSuggestionInteraction(interaction, options = {}) {
   if (!selected || ![interaction.id, interaction.guildId, interaction.channelId, interaction.user?.id, interaction.client?.user?.id].every(snowflake) ||
       interaction.deferred || interaction.replied ||
       !isOwnedMessage(interaction.message, interaction.client.user.id, selected.panel ? PANEL_IDS : suggestionCardIds(selected.id))) return false;
+  let acknowledgementStarted = false;
+  let acknowledgementConfirmed = false;
   try {
     const dir = dataDirectory(options);
     if (selected.action !== IDS.submit) {
       // Observe rejection immediately even while this action waits in the card
       // queue; do not leave a rejected acknowledgement promise unhandled.
+      acknowledgementStarted = true;
       const acknowledgement = interaction.deferReply({ flags: MessageFlags.Ephemeral })
-        .then(() => ({ ok: true }), error => ({ ok: false, error }));
+        .then(() => { acknowledgementConfirmed = true; return { ok: true }; }, error => ({ ok: false, error }));
       if (!selected.panel && !interaction.user.bot) {
         await changeIdea(dir, interaction, selected.id, selected.action, options, acknowledgement);
         return true;
@@ -450,11 +453,19 @@ async function handleSuggestionInteraction(interaction, options = {}) {
     }
     if (interaction.user.bot) throw problem('ACTION_FORBIDDEN');
     if (selected.panel) await panelSource(dir, interaction);
-    if (selected.action === IDS.submit) await openForm(dir, interaction, options);
+    if (selected.action === IDS.submit) {
+      const form = await openForm(dir, interaction, options);
+      acknowledgementStarted = true;
+      await interaction.showModal(buildSuggestionModal({ nonce: form.nonce }));
+      acknowledgementConfirmed = true;
+    }
     else if (selected.action === 'form') await submitForm(dir, interaction, selected.id, options);
     else if (selected.action === IDS.mine) await showMine(dir, interaction);
     else if (selected.action === IDS.help) await editPrivate(interaction, buildSuggestionHelp());
   } catch (error) {
+    // A rejected initial response can still have reached Discord. No second
+    // initial reply, public mutation, or modal submission is authorized by it.
+    if (acknowledgementStarted && !acknowledgementConfirmed) return true;
     const code = safeCode(error, EXTRA_CODES);
     const text = ['FORM_INVALID', 'FORM_EXPIRED'].includes(code)
       ? 'This form is expired, already used, or no longer available. Open a new form from the Suggestions panel.'

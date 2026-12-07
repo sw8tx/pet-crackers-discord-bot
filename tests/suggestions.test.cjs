@@ -201,6 +201,51 @@ function statusAction(env, idea, status, changes = {}) {
 }
 function responseText(event) { return event.calls.filter(call => call.action === 'reply').map(call => messageText(call.payload)).join('\n'); }
 
+test('uncertain initial acknowledgements never trigger a second response or consume a suggestion action', async t => {
+  const env = await prepared(t);
+  const fail = flag => async function (payload) {
+    this.calls.push({ action: 'defer', payload });
+    this.deferred = flag;
+    throw Object.assign(new Error('Unknown acknowledgement outcome'), { code: 'ECONNRESET' });
+  };
+  const id = await openForm(env);
+  for (const flag of [false, true]) {
+    const event = submit(env, id, { deferReply: fail(flag) });
+    env.guild.ioGuard = () => assert.fail('Failed ACK must not reach Discord mutations.');
+    await handle(env, event);
+    assert.equal(event.calls.length, 1);
+    assert.deepEqual((await readIndex(env)).ideas, {});
+  }
+  delete env.guild.ioGuard;
+  const idea = await publish(env);
+  for (const event of [cardAction(env, idea, 'up', { deferReply: fail(false) }),
+    statusAction(env, idea, 'added', { deferReply: fail(true) })]) {
+    env.guild.ioGuard = () => assert.fail('Failed ACK must not fetch or edit a card.');
+    await handle(env, event);
+    assert.equal(event.calls.length, 1);
+  }
+  const saved = await readIdea(env, idea.nonce);
+  assert.deepEqual(saved.votes, {});
+  assert.equal(saved.status, 'under_review');
+  assert.equal(saved.revision, 0);
+});
+
+test('a lost native suggestion-modal response is not followed by another initial reply', async t => {
+  const env = await prepared(t);
+  for (const flag of [false, true]) {
+    const event = interaction(env, IDS.submit, { async showModal(modal) {
+      this.calls.push({ action: 'modal', payload: modal.toJSON() }); this.replied = flag;
+      throw Object.assign(new Error('Lost modal response'), { code: 'ECONNRESET' });
+    } });
+    env.guild.ioGuard = () => assert.fail('Opening the form is local-only.');
+    await handle(env, event);
+    assert.equal(event.calls.length, 1);
+    assert.equal(event.calls[0].action, 'modal');
+  }
+  assert.equal(sends(env).length, 1);
+  assert.deepEqual((await readIndex(env)).ideas, {});
+});
+
 test('real Discord builders serialize flat panels, public native modal, bounded escaped cards and private replies', () => {
   const nonce = 'a'.repeat(24);
   const idea = { nonce, authorId: USER_ID, title: '*'.repeat(100), idea: '<@everyone>'.repeat(100),

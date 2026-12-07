@@ -40,6 +40,17 @@ const client = new Client({
 });
 let offlineSince = Date.now();
 let stopping = false;
+// Every admitted task stays visible until its persisted work has completed.
+// Stop admits no new jobs, then drains these within the launcher's grace period.
+const activeWork = new Set();
+async function trackWork(work) {
+  // Invoke immediately so modal ACKs and per-record queue reservations keep
+  // the event order; the async boundary still contains synchronous failures.
+  const task = (async () => work())();
+  activeWork.add(task);
+  try { return await task; }
+  finally { activeWork.delete(task); }
+}
 let layoutBusy = false;
 let layoutComplete = false;
 let emojisBusy = false;
@@ -61,7 +72,7 @@ async function setupCommunityFeature(key, label, provision) {
   communityJobs.set(key, job);
   job.busy = true;
   try {
-    const result = await provision(client);
+    const result = await trackWork(() => provision(client));
     const status = result.status === 'complete' ? 'complete' : result.code || 'pending';
     if (status !== job.status || result.created || result.updated) {
       log(status === 'complete' ? label + ' bereit.' : label + ' wartet: ' + status);
@@ -87,7 +98,7 @@ async function setupBugReports() {
   if (stopping || bugsBusy || !client.isReady()) return;
   bugsBusy = true;
   try {
-    const result = await provisionBugReports(client);
+    const result = await trackWork(() => provisionBugReports(client));
     const status = result.status === 'complete' ? 'complete' : result.code;
     if (status !== bugsStatus || result.created || result.updated) {
       log(status === 'complete' ? 'Bug-Report-Panel und Tickets bereit.' : 'Bug-Reports warten: ' + status);
@@ -103,7 +114,7 @@ async function setupLevelRoles() {
   if (stopping || rolesBusy || rolesComplete || !client.isReady()) return;
   rolesBusy = true;
   try {
-    const result = await provisionLevelRoles(client);
+    const result = await trackWork(() => provisionLevelRoles(client));
     rolesComplete = result.status === 'complete';
     const status = rolesComplete ? 'complete' : result.code;
     if (status !== rolesStatus) {
@@ -120,7 +131,7 @@ async function setupPanel() {
   if (stopping || panelBusy || !client.isReady()) return;
   panelBusy = true;
   try {
-    const result = await provisionCommunityPanel(client);
+    const result = await trackWork(() => provisionCommunityPanel(client));
     const status = result.status === 'complete' ? 'complete' : result.code;
     if (status !== panelStatus || result.created || result.updated) {
       log(status === 'complete' ? 'Community-Panel bereit.' : 'Community-Panel wartet: ' + status);
@@ -136,7 +147,7 @@ async function setupEmojis() {
   if (stopping || emojisBusy || emojisComplete || !client.isReady()) return;
   emojisBusy = true;
   try {
-    const result = await provisionEmojis(client);
+    const result = await trackWork(() => provisionEmojis(client));
     emojisComplete = result.status === 'complete';
     log(emojisComplete ? 'Pet-Crackers-Emojis importiert.' : 'Emoji-Import wartet: ' + result.code);
   } catch {
@@ -151,7 +162,7 @@ async function setupLayout() {
   if (stopping || layoutBusy || layoutComplete || !client.isReady()) return;
   layoutBusy = true;
   try {
-    const result = await provisionServerLayout(client);
+    const result = await trackWork(() => provisionServerLayout(client));
     layoutComplete = result.status === 'complete';
     log(layoutComplete ? 'Server-Kanaele eingerichtet.' : 'Server-Einrichtung wartet: ' + result.code);
   } catch {
@@ -186,9 +197,21 @@ function stop(code) {
   clearInterval(suggestionsRetry);
   clearInterval(levelingRetry);
   clearInterval(communityRetry);
-  const deadline = setTimeout(() => process.exit(code), 5000);
+  // The installed launcher allows seven seconds. Keep a five-second upper
+  // bound even if Discord I/O never settles, while allowing normal writes
+  // and acknowledged interactions to finish before disconnecting.
+  let exited = false;
+  const exit = () => {
+    if (exited) return;
+    exited = true;
+    process.exit(code);
+  };
+  const deadline = setTimeout(exit, 5000);
   deadline.unref();
-  Promise.resolve().then(() => client.destroy()).finally(() => process.exit(code));
+  Promise.allSettled([...activeWork])
+    .then(() => client.destroy())
+    .catch(() => { /* Do not expose raw shutdown errors. */ })
+    .finally(() => { clearTimeout(deadline); exit(); });
 }
 client.on(Events.ClientReady, readyClient => {
   if (stopping) return;
@@ -215,7 +238,7 @@ client.on(Events.ClientReady, readyClient => {
 });
 client.on(Events.InteractionCreate, interaction => {
   if (stopping) return;
-  void (async () => {
+  void trackWork(async () => {
     if (typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:bugs:')) {
       await handleBugReportInteraction(interaction);
     } else if (typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:apply:')) {
@@ -242,19 +265,19 @@ client.on(Events.InteractionCreate, interaction => {
     } else {
       await handlePanelInteraction(interaction);
     }
-  })().catch(() => {
+  }).catch(() => {
     log('Interaktion konnte nicht verarbeitet werden.');
   });
 });
 client.on(Events.MessageCreate, message => {
   if (stopping || !client.isReady()) return;
-  void handleGuardMessage(message).catch(() => {
+  void trackWork(() => handleGuardMessage(message)).catch(() => {
     if (Date.now() - lastGuardErrorAt > 60000) {
       log('Server-Schutz prueft gespeicherte Ereignisse beim naechsten Durchlauf.');
       lastGuardErrorAt = Date.now();
     }
   });
-  void handleXpMessage(message).catch(() => {
+  void trackWork(() => handleXpMessage(message)).catch(() => {
     // Never log message text, member data, or raw Discord error objects.
     if (Date.now() - lastXpErrorAt > 60000) {
       log('XP-Verarbeitung wartet; gespeicherte Rollen-Aktionen werden erneut geprueft.');

@@ -9,6 +9,7 @@ This is the user's NEW bot/update project. Do not edit unrelated old repositorie
 - Credentials must never enter this public repository, release bundles, logs, network update requests, or npm's environment.
 - Bot code is in `bot/`. The installed updater is independent of the versioned bot code.
 - There is no remote terminal/control server and no inbound listening port.
+- On bot-stop/SIGTERM, admit no new work and drain already tracked provisioning, interaction and message tasks before destroying the Discord client. Keep a hard five-second deadline below the installed launcher's seven-second grace period; preserve durable recovery for interrupted work. Contain shutdown errors without logging raw objects.
 - Polling of `latest.json` discovers published updates. A downloaded ZIP alone does not mean the user's installation is active.
 
 ## Publishing a requested bot change

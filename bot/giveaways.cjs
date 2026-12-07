@@ -203,8 +203,9 @@ async function openForm(dir, interaction, kind, options, recordNonce = null) {
       sourceMessageId: interaction.message.id, expiresAt: now(options) + FORM_TTL, usedAt: null };
     await writeJson(formPath(dir, interaction.user.id), form);
   });
-  // Local-only form lock: initial modal response never waits behind Discord I/O.
-  await interaction.showModal(buildGiveawayModal({ nonce: form.nonce, kind }));
+  // Let the caller track whether the initial modal response was attempted;
+  // an uncertain response must never be followed by another initial reply.
+  return form;
 }
 function createFields(interaction) {
   const values = {};
@@ -484,14 +485,22 @@ async function handleGiveawayInteraction(interaction, options = {}) {
   const selected = route(interaction);
   if (!selected || ![interaction.id, interaction.guildId, interaction.channelId, interaction.user?.id, interaction.client?.user?.id].every(snowflake) ||
       interaction.replied || interaction.deferred) return false;
+  let acknowledgementStarted = false;
+  let acknowledgementConfirmed = false;
   try {
     const dir = dataDirectory(options);
     if (interaction.user.bot) throw problem('ACTION_FORBIDDEN');
-    if (selected.action === IDS.create) await openForm(dir, interaction, 'create', options);
-    else if (selected.action === 'cancel') await openForm(dir, interaction, 'cancel', options, selected.id);
+    if (selected.action === IDS.create || selected.action === 'cancel') {
+      const kind = selected.action === IDS.create ? 'create' : 'cancel';
+      const form = await openForm(dir, interaction, kind, options, kind === 'cancel' ? selected.id : null);
+      acknowledgementStarted = true;
+      await interaction.showModal(buildGiveawayModal({ nonce: form.nonce, kind }));
+      acknowledgementConfirmed = true;
+    }
     else {
+      acknowledgementStarted = true;
       const acknowledgement = interaction.deferReply({ flags: MessageFlags.Ephemeral })
-        .then(() => ({ ok: true }), error => ({ ok: false, error }));
+        .then(() => { acknowledgementConfirmed = true; return { ok: true }; }, error => ({ ok: false, error }));
       if (['enter', 'leave', 'end'].includes(selected.action)) {
         // Reserve event order before awaiting the ACK, while each ACK starts now.
         await changeEntry(dir, interaction, selected.id, selected.action, options, acknowledgement);
@@ -511,6 +520,7 @@ async function handleGiveawayInteraction(interaction, options = {}) {
       } else throw problem('FORM_INVALID');
     }
   } catch (error) {
+    if (acknowledgementStarted && !acknowledgementConfirmed) return true;
     const code = safeCode(error, EXTRA_CODES);
     const text = code === 'ACTION_FORBIDDEN' ? 'Only server administrators can create or manage giveaways. Bots cannot enter.'
       : ['FORM_INVALID', 'FORM_EXPIRED'].includes(code) ? 'This form is invalid, expired or already used. Use a fresh form. Duration must be 10m–7d, with 1–10 winners.'

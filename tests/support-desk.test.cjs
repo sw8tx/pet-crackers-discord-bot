@@ -503,6 +503,44 @@ test('manual public panel deletion does not block a valid existing private close
   assert.equal((await run(env)).code, 'MESSAGE_UNAVAILABLE'); assert.equal(sends(env).filter(item => item.channelId === SOURCE_ID).length, 1);
 });
 
+test('deleting the public source channel preserves exact private close/reopen actions without replacing anything', async t => {
+  const env = await prepared(t); let record = await ticket(env);
+  const privateChannel = env.guild.channels.cache.get(record.channelId);
+  const channelCount = env.guild.mutations.filter(item => item.method === 'channel.create').length;
+  const sendCount = sends(env).length;
+  env.guild.channels.cache.delete(SOURCE_ID);
+  record = await close(env, record);
+  assert.equal(privateChannel.permissionsFor(USER_ID).has(P.SendMessages), false);
+  assert.equal((await readState(env)).active[USER_ID], undefined);
+  const reopen = privateInteraction(env, record, 'reopen'); await handle(env, reopen);
+  assert.equal((await readRecord(env, record.nonce)).status, 'open', allText(reopen));
+  assert.equal(privateChannel.permissionsFor(USER_ID).has(P.SendMessages), true);
+  assert.equal((await run(env)).code, 'SAVED_CHANNEL_UNAVAILABLE');
+  assert.equal(env.guild.mutations.filter(item => item.method === 'channel.create').length, channelCount);
+  assert.equal(sends(env).length, sendCount);
+  // Public-source loss does not weaken the remaining privacy requirements.
+  privateChannel.permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel);
+  const before = env.guild.mutations.length;
+  await handle(env, privateInteraction(env, record, 'close'));
+  assert.equal((await readRecord(env, record.nonce)).status, 'open');
+  assert.equal(env.guild.mutations.length, before);
+});
+
+test('a saved private transition finishes after source-channel deletion and a lost permission response', async t => {
+  const env = await prepared(t); const record = await ticket(env);
+  env.guild.channels.cache.delete(SOURCE_ID);
+  env.guild.loseChannelEditResponseOnce = true;
+  await handle(env, privateInteraction(env, record, 'close'));
+  assert.equal((await readRecord(env, record.nonce)).status, 'closing');
+  const edits = env.guild.mutations.filter(item => item.method === 'channel.edit').length;
+  const result = await run(env);
+  assert.equal(result.code, 'SAVED_CHANNEL_UNAVAILABLE', 'The missing public hub remains explicit.');
+  assert.equal((await readRecord(env, record.nonce)).status, 'closed');
+  assert.equal((await readState(env)).active[USER_ID], undefined);
+  assert.equal(env.guild.mutations.filter(item => item.method === 'channel.edit').length, edits);
+  assert.equal(creates(env).length, 1);
+});
+
 test('manual ticket/summary deletion and altered privacy never cause replacement channels or private-content leaks', async t => {
   for (const alteration of ['channel', 'summary', 'privacy']) {
     const env = await prepared(t); const record = await ticket(env); const channel = env.guild.channels.cache.get(record.channelId);

@@ -124,9 +124,9 @@ function privateChannel(channel, context, userId, closed = false) {
   if (![P.ViewChannel, P.ReadMessageHistory, P.SendMessages, P.ManageChannels, P.ManageRoles].every(bit => channel.permissionsFor(context.guild.members.me)?.has(bit))) throw problem('MISSING_PERMISSIONS');
   return channel;
 }
-async function freshChannels(context) {
+async function freshChannels(context, requireSource = true) {
   const all = await context.guild.channels.fetch();
-  if (!all || typeof all.values !== 'function' || !all.has(context.state.channelId)) throw problem('SUPPORT_CHANNEL_CONFLICT');
+  if (!all || typeof all.values !== 'function' || (requireSource && !all.has(context.state.channelId))) throw problem('SUPPORT_CHANNEL_CONFLICT');
   for (const channel of all.values()) if (!snowflake(channel?.id) || channel.guildId !== context.guild.id) throw problem('SUPPORT_CHANNEL_CONFLICT');
   return all;
 }
@@ -167,7 +167,10 @@ function ticketChannel(channel, record, context, closed = false) {
 async function loadTicket(client, dir, record, allowClosed = false) {
   const context = await bound(client, dir);
   await permissions(context.guild);
-  const all = await freshChannels(context);
+  // The ticket already has an exact private category/channel/topic binding.
+  // Removing its original public channel must not strand a saved close or
+  // reopen transition, or prevent the opener from archiving this ticket.
+  const all = await freshChannels(context, false);
   if (!all.has(context.state.categoryId) || !all.has(record.channelId)) throw problem('SAVED_CHANNEL_UNAVAILABLE');
   privateChannel(all.get(context.state.categoryId), context);
   const channel = all.get(record.channelId);

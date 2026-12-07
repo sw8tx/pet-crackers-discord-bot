@@ -168,6 +168,7 @@ test('bot-stop clears all periodic jobs including new community retry and destro
   const timers = [...env.intervals.values()]; assert.ok(timers.some(handle => handle.delay === 60000));
   const counts = Object.fromEntries(NEW_FEATURES.map(name => [name, env.count(name)]));
   env.process.emit('message', { type: 'bot-stop' }); assert.equal(env.intervals.size, 0);
+  const stopDeadline = [...env.timeouts.values()].find(handle => handle.delay === 5000); assert.ok(stopDeadline?.unreferenced);
   for (const timer of timers) assert.equal(env.fire(timer), false);
   env.client.emit(Events.MessageCreate, { id: '400000000000000001' });
   assert.equal(env.count('handleGuardMessage'), 0); assert.equal(env.count('handleXpMessage'), 0);
@@ -175,7 +176,7 @@ test('bot-stop clears all periodic jobs including new community retry and destro
   assert.equal(env.trace.filter(item => item.event === 'destroy').length, 1);
   assert.deepEqual(env.trace.filter(item => item.event === 'exit').map(item => item.code), [0]);
   for (const name of NEW_FEATURES) assert.equal(env.count(name), counts[name]);
-  const stopDeadline = [...env.timeouts.values()].find(handle => handle.delay === 5000); assert.ok(stopDeadline?.unreferenced);
+  assert.equal(env.timeouts.has(stopDeadline.id), false);
 });
 
 test('late ready and interaction events after bot-stop do not restart work or report a new ready state', async () => {
@@ -187,4 +188,54 @@ test('late ready and interaction events after bot-stop do not restart work or re
   assert.equal(env.count('handleSupportInteraction'), 0);
   assert.equal(env.trace.filter(item => item.event === 'ipc' && item.type === 'bot-ready').length, readyBefore);
   destroying.release(); await flush();
+});
+
+test('shutdown finishes admitted interaction persistence before disconnecting and refuses new work', async () => {
+  const persistence = latch(); let persisted = false;
+  const env = harness({ handleSupportInteraction: async () => { await persistence.promise; persisted = true; },
+    destroy: () => { assert.equal(persisted, true); } });
+  env.client.emit(Events.InteractionCreate, { customId: 'pc:support:area' });
+  assert.equal(env.count('handleSupportInteraction'), 1);
+  env.process.emit('message', { type: 'bot-stop' }); await flush();
+  assert.equal(env.trace.some(item => item.event === 'destroy' || item.event === 'exit'), false);
+  env.client.emit(Events.InteractionCreate, { customId: 'pc:support:area' });
+  assert.equal(env.count('handleSupportInteraction'), 1);
+  persistence.release(); await flush();
+  assert.equal(env.trace.filter(item => item.event === 'destroy').length, 1);
+  assert.deepEqual(env.trace.filter(item => item.event === 'exit').map(item => item.code), [0]);
+});
+
+test('shutdown drains independent provisioning and message work, including a rejected task', async () => {
+  const provisioning = latch(); const messageWork = latch();
+  const env = harness({ provisionGameStats: () => provisioning.promise,
+    handleXpMessage: async () => { await messageWork.promise; throw new Error('private-failed-write'); } });
+  env.ready(); await flush();
+  env.client.emit(Events.MessageCreate, { id: '400000000000000001' });
+  env.process.emit('SIGTERM'); await flush();
+  assert.equal(env.trace.some(item => item.event === 'exit'), false);
+  provisioning.release({ status: 'complete' }); await flush();
+  assert.equal(env.trace.some(item => item.event === 'exit'), false);
+  messageWork.release(); await flush();
+  assert.deepEqual(env.trace.filter(item => item.event === 'exit').map(item => item.code), [0]);
+  assert.ok(env.logs.every(value => !value.includes('private-failed-write')));
+});
+
+test('shutdown deadline remains bounded below the installed launcher grace period and exits once', async () => {
+  const blocked = latch(); const env = harness({ handleSupportInteraction: () => blocked.promise });
+  env.client.emit(Events.InteractionCreate, { customId: 'pc:support:area' });
+  env.process.emit('SIGTERM'); await flush();
+  const deadline = [...env.timeouts.values()].find(handle => handle.delay === 5000);
+  assert.ok(deadline); assert.ok(deadline.delay < 7000);
+  deadline.callback();
+  assert.deepEqual(env.trace.filter(item => item.event === 'exit').map(item => item.code), [0]);
+  blocked.release(); await flush();
+  assert.deepEqual(env.trace.filter(item => item.event === 'exit').map(item => item.code), [0]);
+});
+
+test('a failed Discord destroy is contained without raw errors or duplicate process exit', async () => {
+  const env = harness({ destroy: async () => { throw new Error('private-destroy-error'); } });
+  env.process.emit('SIGTERM'); await flush();
+  assert.deepEqual(env.trace.filter(item => item.event === 'exit').map(item => item.code), [0]);
+  assert.ok(env.logs.every(value => !value.includes('private-destroy-error')));
+  assert.equal(env.timeouts.size, 0);
 });

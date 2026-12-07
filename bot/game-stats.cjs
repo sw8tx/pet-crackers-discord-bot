@@ -9,7 +9,7 @@ const {
 } = require('./community-core.cjs');
 const { readEmojiIds } = require('./community-theme.cjs');
 const {
-  GAME_STATS_VERSION: VERSION, GAME_STATS_IDS: IDS, buildGameStatsPanel, buildGameStatsReply,
+  GAME_STATS_VERSION: VERSION, GAME_STATS_IDS: IDS, CLOCK_SKEW_TOLERANCE_MS, buildGameStatsPanel, buildGameStatsReply,
   buildStatsAbout, buildConnectGameModal, buildStatsNotice, buildGameLink,
 } = require('./game-stats-content.cjs');
 
@@ -169,7 +169,11 @@ async function refresh(client, dir, options = {}) {
   return lock(refreshLock(dir), async () => {
     let { state } = await bound(client, dir);
     const timestamp = now(options);
-    if (!state.config || timestamp < state.nextFetchAt) return state;
+    // A corrected system clock must not suppress polling for the duration of
+    // the old clock offset. Rebase the attempt once; a retained future-dated
+    // snapshot must not repeatedly bypass the shared failure backoff.
+    const clockMovedBack = state.lastAttemptAt !== null && timestamp + CLOCK_SKEW_TOLERANCE_MS < state.lastAttemptAt;
+    if (!state.config || (!clockMovedBack && timestamp < state.nextFetchAt)) return state;
     state.lastAttemptAt = timestamp;
     state.nextFetchAt = timestamp + REFRESH_MS;
     await writeJson(statePath(dir), state);
@@ -237,7 +241,7 @@ async function openConnect(dir, interaction, options) {
     guildId: state.guildId, channelId: state.channelId, sourceMessageId: interaction.message.id,
     expiresAt: now(options) + FORM_TTL, usedAt: null, configRevision: state.configRevision };
   await lock(formPath(dir, interaction.user.id), () => writeJson(formPath(dir, interaction.user.id), form));
-  await interaction.showModal(buildConnectGameModal(form.nonce, !!state.config));
+  return buildConnectGameModal(form.nonce, !!state.config);
 }
 async function connect(dir, interaction, formNonce, options) {
   const placeId = parseGameInput(interaction.fields.getTextInputValue('game'));
@@ -292,13 +296,23 @@ async function handleGameStatsInteraction(interaction, options = {}) {
   const customId = interaction?.customId;
   const form = typeof customId === 'string' && customId.startsWith(IDS.form) && nonce(customId.slice(IDS.form.length));
   if (!(interaction?.isButton?.() && PANEL_IDS.includes(customId)) && !(interaction?.isModalSubmit?.() && form)) return false;
-  if (![interaction.user?.id, interaction.guildId, interaction.channelId, interaction.client?.user?.id].every(snowflake) ||
+  if (![interaction.id, interaction.user?.id, interaction.guildId, interaction.channelId, interaction.client?.user?.id].every(snowflake) ||
       interaction.user.bot || interaction.deferred || interaction.replied ||
       !isOwnedMessage(interaction.message, interaction.client.user.id, PANEL_IDS)) return false;
+  let acknowledgementStarted = false;
+  let acknowledgementConfirmed = false;
   try {
     const dir = dataDirectory(options);
-    if (customId === IDS.connect) { await openConnect(dir, interaction, options); return true; }
+    if (customId === IDS.connect) {
+      const modal = await openConnect(dir, interaction, options);
+      acknowledgementStarted = true;
+      await interaction.showModal(modal);
+      acknowledgementConfirmed = true;
+      return true;
+    }
+    acknowledgementStarted = true;
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    acknowledgementConfirmed = true;
     const source = await panelSource(dir, interaction);
     options = { ...options, emojiIds: options.emojiIds || await readEmojiIds(dir, source.guild) };
     if (form) await connect(dir, interaction, customId.slice(IDS.form.length), options);
@@ -313,6 +327,9 @@ async function handleGameStatsInteraction(interaction, options = {}) {
       await render(interaction.client, dir, state, options).catch(() => {});
     }
   } catch (error) {
+    // Discord may have accepted the initial response even when its HTTP result
+    // was lost. Do not send a second initial response or start mutations then.
+    if (acknowledgementStarted && !acknowledgementConfirmed) return true;
     const code = safeCode(error, EXTRA_CODES);
     const message = code === 'ACTION_FORBIDDEN' ? 'Only server administrators can connect or replace the game.'
       : code === 'GAME_LINK_INVALID' ? 'Enter a public https://www.roblox.com/games/… link or a numeric Place ID. Private-server links, tracking parameters and other sites are not accepted.'

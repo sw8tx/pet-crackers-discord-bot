@@ -195,6 +195,50 @@ function cardAction(env, record, action, changes = {}) {
 }
 function responseText(event) { return event.calls.filter(call => call.action === 'reply').map(call => messageText(call.payload)).join('\n'); }
 
+test('uncertain initial acknowledgements never trigger a second response or mutate saved giveaways', async t => {
+  const env = await prepared(t);
+  const fail = flag => async function (payload) {
+    this.calls.push({ action: 'defer', payload }); this.deferred = flag;
+    throw Object.assign(new Error('Unknown acknowledgement outcome'), { code: 'ECONNRESET' });
+  };
+  const id = await openForm(env);
+  for (const flag of [false, true]) {
+    const event = submit(env, id, { deferReply: fail(flag) });
+    env.guild.ioGuard = () => assert.fail('Failed ACK must not reach Discord mutations.');
+    await handle(env, event); assert.equal(event.calls.length, 1);
+    assert.deepEqual((await readIndex(env)).records, {});
+  }
+  delete env.guild.ioGuard;
+  const record = await publish(env);
+  for (const event of [cardAction(env, record, 'enter', { deferReply: fail(false) }),
+    cardAction(env, record, 'end', { ...admin, deferReply: fail(true) })]) {
+    env.guild.ioGuard = () => assert.fail('Failed ACK must not fetch or edit a card.');
+    await handle(env, event); assert.equal(event.calls.length, 1);
+  }
+  const saved = await readRecord(env, record.nonce);
+  assert.deepEqual(saved.entries, {}); assert.deepEqual(saved.winners, []);
+  assert.equal(saved.status, 'open'); assert.equal(saved.revision, 0);
+});
+
+test('lost creation and cancellation modal responses are never followed by a second initial reply', async t => {
+  const env = await prepared(t);
+  const record = await publish(env);
+  for (const type of ['create', 'cancel']) {
+    for (const flag of [false, true]) {
+      const event = type === 'create' ? interaction(env, IDS.create, admin) : cardAction(env, record, 'cancel', admin);
+      event.showModal = async function (modal) {
+        this.calls.push({ action: 'modal', payload: modal.toJSON() }); this.replied = flag;
+        throw Object.assign(new Error('Lost modal response'), { code: 'ECONNRESET' });
+      };
+      env.guild.ioGuard = () => assert.fail('Opening a modal is local-only.');
+      await handle(env, event); assert.equal(event.calls.length, 1);
+      assert.equal(event.calls[0].action, 'modal');
+    }
+  }
+  assert.equal(sends(env).length, 2);
+  assert.equal((await readRecord(env, record.nonce)).status, 'open');
+});
+
 test('real SDK Components V2, native Label modals, English content and all entry routes serialize', () => {
   const nonce = 'a'.repeat(24);
   const record = { nonce, guildId: GUILD_ID, channelId: CHANNEL_ID, messageId: '400000000000000001', hostId: ADMIN_ID,

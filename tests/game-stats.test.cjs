@@ -257,6 +257,29 @@ test('connection ACK comes before network requests, verifies exact IDs, persists
   assert.match(content(env.channel.messages.cache.first()), /42/);
 });
 
+test('uncertain initial modal and defer responses never trigger a second acknowledgement or connect the game', async t => {
+  const env = await environment(t);
+  await run(env);
+  const lostModal = interaction(env, IDS.connect, {
+    async showModal() { this.calls.push({ method: 'modal-attempt' }); throw new Error('Response lost'); },
+  });
+  await handle(env, lostModal);
+  assert.deepEqual(lostModal.calls.map(call => call.method), ['modal-attempt']);
+  assert.equal((await readState(env)).config, null);
+
+  const form = await openForm(env);
+  const savedFormPath = path.join(env.dataDir, 'game-stats', 'forms', ADMIN + '.json');
+  const originalForm = await fs.readFile(savedFormPath, 'utf8');
+  const lostDefer = interaction(env, form.customId, {
+    async deferReply() { this.calls.push({ method: 'defer-attempt' }); throw new Error('Response lost'); },
+  });
+  await handle(env, lostDefer);
+  assert.deepEqual(lostDefer.calls.map(call => call.method), ['defer-attempt']);
+  assert.equal(await fs.readFile(savedFormPath, 'utf8'), originalForm);
+  assert.equal((await readState(env)).config, null);
+  assert.equal(env.requests.length, 0);
+});
+
 test('forms bind actor, source, expiry and config revision; replay and revoked administrator rights cannot reconnect', async t => {
   for (const kind of ['actor', 'source', 'expiry', 'revoked']) {
     const env = await environment(t);
@@ -309,6 +332,46 @@ test('automatic and manual refresh share a persisted two-minute cooldown even ac
   assert.equal(env.requests.length, 3);
   assert.equal((await readState(env)).snapshot.playing, 77);
   assert.match(content(env.channel.messages.cache.first()), /77/);
+});
+
+test('a backward clock correction refreshes once and preserves the shared cooldown even if the request fails', async t => {
+  const env = await environment(t);
+  await run(env);
+  await connectGame(env);
+  env.clock -= 60 * 60 * 1000;
+  env.networkError = new Error('Temporary Roblox outage');
+  assert.equal((await run(env)).code, 'ROBLOX_UNAVAILABLE');
+  let state = await readState(env);
+  assert.equal(env.requests.length, 3);
+  assert.equal(state.lastAttemptAt, env.clock);
+  assert.equal(state.nextFetchAt, env.clock + REFRESH_MS);
+  assert.equal(state.snapshot.fetchedAt, TIME);
+  const panel = content(env.channel.messages.cache.first());
+  assert.match(panel, /Last known values/);
+  assert.doesNotMatch(panel, new RegExp('<t:' + Math.floor(TIME / 1000)));
+  await Promise.all([run(env), handle(env, interaction(env, IDS.refresh))]);
+  assert.equal(env.requests.length, 3, 'A future saved snapshot must not bypass backoff on every click.');
+  env.networkError = null;
+  env.clock += REFRESH_MS;
+  env.game.playing = 77;
+  await run(env);
+  state = await readState(env);
+  assert.equal(env.requests.length, 4);
+  assert.equal(state.snapshot.playing, 77);
+  assert.equal(state.snapshot.fetchedAt, env.clock);
+  assert.equal(state.lastError, null);
+  assert.doesNotMatch(content(env.channel.messages.cache.first()), /Last known values/);
+});
+
+test('a future-dated saved snapshot is labelled as last known values without claiming a future successful check', () => {
+  const state = { config: { rootPlaceId: PLACE }, snapshot: { universeId: UNIVERSE, rootPlaceId: PLACE,
+    name: 'Pet Crackers', playing: 42, visits: 123456, favorites: 1234, maxPlayers: 12, fetchedAt: TIME + 3600000 }, lastError: null };
+  for (const payload of [buildGameStatsPanel({ state, timestamp: TIME }), buildGameStatsReply({ state, timestamp: TIME })]) {
+    validateV2(payload);
+    assert.match(content(payload), /Last known values/);
+    assert.doesNotMatch(content(payload), /<t:/);
+    assert.match(content(payload), /42/);
+  }
 });
 
 test('failed refresh preserves the real snapshot, marks it stale and backs off instead of publishing zero', async t => {

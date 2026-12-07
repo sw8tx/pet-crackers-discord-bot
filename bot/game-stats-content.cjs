@@ -10,6 +10,7 @@ const GAME_STATS_VERSION = 'pet-crackers-game-stats-1';
 const GAME_STATS_IDS = Object.freeze({ refresh: 'pc:stats:refresh', about: 'pc:stats:about',
   connect: 'pc:stats:connect', visit: 'pc:stats:visit', form: 'pc:stats:form:' });
 const STALE_AFTER_MS = 5 * 60 * 1000;
+const CLOCK_SKEW_TOLERANCE_MS = 5000;
 const text = value => new TextDisplayBuilder().setContent(value);
 function safeText(value, maxLength = 200) {
   const clean = String(value || '').replace(/[\u0000-\u001F\u007F\u202A-\u202E\u2066-\u2069]/g, ' ').trim();
@@ -41,7 +42,8 @@ function details(state, timestamp, emojiIds) {
     text(`${e('pc_paw', '🐾')} **Roblox experience connected**\nStatistics are temporarily unavailable. The bot will check again automatically.`),
     text('-# Missing data is shown as unavailable, never as a made-up player count.'),
   ];
-  const stale = !!state.lastError || timestamp - snapshot.fetchedAt > STALE_AFTER_MS;
+  const future = snapshot.fetchedAt > timestamp + CLOCK_SKEW_TOLERANCE_MS;
+  const stale = !!state.lastError || future || timestamp - snapshot.fetchedAt > STALE_AFTER_MS;
   return [
     text('### ' + safeText(snapshot.name)),
     text(`${e('pc_chat', '💬')} **Playing now**  ${metric(snapshot.playing)}\n`
@@ -50,7 +52,8 @@ function details(state, timestamp, emojiIds) {
       + `${e('pc_star', '⭐')} **Players per server**  ${metric(snapshot.maxPlayers)}`),
     text((stale ? `${e('pc_alert', '⚠️')} **Last known values · Refresh delayed**`
       : `${e('pc_check', '✅')} **Public Roblox statistics**`)
-      + `\nLast successful check: <t:${Math.floor(snapshot.fetchedAt / 1000)}:R>.`),
+      + (future ? '\nLast successful check time is unavailable.'
+        : `\nLast successful check: <t:${Math.floor(snapshot.fetchedAt / 1000)}:R>.`)),
   ];
 }
 function buildGameStatsPanel({ state, timestamp = Date.now(), emojiIds = {} } = {}) {
@@ -100,5 +103,5 @@ function buildGameLink(url) {
     new ActionRowBuilder().addComponents(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Open Game').setURL(url).setEmoji('🐾'))], true);
 }
 
-module.exports = { GAME_STATS_VERSION, GAME_STATS_IDS, STALE_AFTER_MS, buildGameStatsPanel, buildGameStatsReply,
+module.exports = { GAME_STATS_VERSION, GAME_STATS_IDS, STALE_AFTER_MS, CLOCK_SKEW_TOLERANCE_MS, buildGameStatsPanel, buildGameStatsReply,
   buildStatsAbout, buildConnectGameModal, buildStatsNotice, buildGameLink };
