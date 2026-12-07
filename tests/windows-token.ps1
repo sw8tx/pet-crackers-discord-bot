@@ -16,6 +16,9 @@ function Invoke-Preparation {
     param([string]$Script, [string]$LegacyPath, [int]$ExpectedCode = 0, [switch]$BackgroundMode)
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
     $startInfo.FileName = $windowsPowerShell
+    # A raw ProcessStartInfo does not apply pwsh's native WinPS module-path cleanup.
+    # Let Windows PowerShell build its own compatible module search path.
+    [void]$startInfo.EnvironmentVariables.Remove('PSModulePath')
     $startInfo.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $Script + '" -PrepareOnly'
     if ($BackgroundMode) { $startInfo.Arguments += ' -Background' }
     if ($LegacyPath) { $startInfo.Arguments += ' -LegacyTokenPath "' + $LegacyPath + '"' }
