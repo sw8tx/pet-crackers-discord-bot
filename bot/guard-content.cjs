@@ -41,7 +41,8 @@ function buildGuardHelp({ emojiIds = {} } = {}) {
 }
 function buildGuardCase(record, { emojiIds = {} } = {}) {
   caseIds(record.nonce);
-  const names = { review: '🕓 Needs review', dismissed: '✅ Dismissed', timed_out: '⏳ Timed out', cleared: '🔓 Timeout cleared', expired: '🌙 Timeout expired' };
+  const names = { review: '🕓 Needs review', dismissed: '✅ Dismissed', timed_out: '⏳ Timed out',
+    cleared: '🔓 Timeout no longer active', expired: '🌙 Timeout window ended', unconfirmed: '⚠️ Outcome unconfirmed' };
   const url = `https://discord.com/channels/${record.guildId}/${record.trapId}/${record.firstMessageId}`;
   const pending = !!record.action;
   const components = [
@@ -52,12 +53,18 @@ function buildGuardCase(record, { emojiIds = {} } = {}) {
     text('Review the context before taking action. A mistaken click or post is possible; this signal alone does not establish abuse.'),
   ];
   if (record.timeoutUntil) components.push(text(`**Recorded timeout end:** <t:${Math.floor(record.timeoutUntil / 1000)}:f>`));
+  if (record.stage === 'unconfirmed' && record.requestUntil) components.push(text(`**Requested timeout end:** <t:${Math.floor(record.requestUntil / 1000)}:f>`));
   if (record.lastActorId) components.push(text(`**Last reviewer:** <@${record.lastActorId}>`));
   if (record.notice) components.push(text({
     existing_timeout: 'Another timeout is active. This case will not replace or clear it.',
     uncertain: 'The result is uncertain. The bot is checking the fixed expiry and will not repeat or extend the timeout.',
     rejected: 'Discord rejected the action. Review the current permissions and try again if appropriate.',
     reviewer_changed: 'The reviewer no longer had administrator access before this action started. Nothing was changed; an administrator can review the case again.',
+    request_expired: 'The timeout request expired before it could start. No timeout was sent. An administrator can review the case again.',
+    uncertain_expired: 'The request’s time window has ended. Discord never confirmed whether the timeout was applied. It will not be sent again for this case.',
+    clear_expired: 'The original timeout window ended before the clear request could start. No clear request was sent.',
+    clear_unconfirmed: 'The original timeout window has ended. The earlier clear request’s result was not confirmed, and it will not be sent again.',
+    already_cleared: 'This case’s timeout was already inactive when checked. No clear request was needed or sent.',
   }[record.notice]));
   components.push(separator(), new ActionRowBuilder().addComponents(
     button(GUARD_IDS.dismiss + record.nonce, 'Dismiss', ButtonStyle.Secondary, emoji(emojiIds, 'pc_check', '✅'), pending || record.stage !== 'review'),

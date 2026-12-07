@@ -83,7 +83,8 @@ function buildStatsAbout({ emojiIds = {} } = {}) {
       + '👣 **Total visits** — Cumulative visits, not unique people.\n\n'
       + '💜 **Favorites** — The public favorite count, when Roblox provides it.\n\n'
       + '⭐ **Players per server** — The capacity of one game server, not the number of running servers.'),
-    text('The bot checks approximately every **2 minutes**. Roblox may cache its own figures. If a request fails, the last successful snapshot stays visible and is labelled **Last known values**.'),
+    text('Automatic checks and Refresh share a **2-minute cooldown**. Roblox may cache its own figures. If a statistics request fails, the last successful snapshot stays visible and is labelled **Last known values**.'),
+    text('Administrator connection checks have a separate **2-minute server-wide cooldown**. Roblox rate limits pause both types of check together. A failed connection check preserves the current game and its last known values.'),
     text('-# Pet hatches, coins, purchases and individual player progress require a separate connection to the game. This panel does not invent or estimate those values.'),
   ], true);
 }

@@ -15,6 +15,7 @@ const {
   PANEL_VERSION, CUSTOM_ID_PREFIX, TOPICS, buildWelcomePanel, buildInfoReply,
 } = require('../bot/panel-content.cjs');
 const { provisionCommunityPanel, handlePanelInteraction } = require('../bot/community-panel.cjs');
+const emojiManifest = require('../bot/emoji-manifest.json');
 
 const GUILD_ID = '100000000000000001';
 const OTHER_GUILD_ID = '100000000000000002';
@@ -175,6 +176,14 @@ async function writeLayout(env, changes = {}) {
 }
 const run = env => provisionCommunityPanel(env.client, { dataDir: env.dataDir });
 const readState = env => fs.readFile(path.join(env.dataDir, 'community-panel.json'), 'utf8').then(JSON.parse);
+async function saveImportedEmojis(env, emojiIds) {
+  await fs.writeFile(path.join(env.dataDir, 'emoji-import.json'), JSON.stringify({
+    schema: 1, guildId: GUILD_ID, version: emojiManifest.version, completedVersion: null,
+    items: Object.fromEntries(Object.entries(emojiIds).map(([name, id]) => [name, {
+      id, sha256: emojiManifest.emojis.find(item => item.name === name).sha256,
+    }])),
+  }));
+}
 
 async function makeLegacyState(env) {
   assert.equal((await run(env)).status, 'complete');
@@ -337,10 +346,7 @@ test('new imported emoji IDs update only the saved owned panel and preserve unre
   const ownedId = (await readState(env)).messageId;
   const emojiId = '500000000000000001';
   env.guild.emojis.cache.set(emojiId, { id: emojiId, name: 'pc_paw', available: true, animated: false });
-  await fs.writeFile(path.join(env.dataDir, 'emoji-import.json'), JSON.stringify({
-    schema: 1, guildId: GUILD_ID, version: 'pet-crackers-icons-1', completedVersion: null,
-    items: { pc_paw: { id: emojiId, sha256: 'a'.repeat(64) } },
-  }));
+  await saveImportedEmojis(env, { pc_paw: emojiId });
   assert.equal((await run(env)).status, 'complete');
   assert.equal(env.guild.mutations.filter(x => x.method === 'send').length, 1);
   const edits = env.guild.mutations.filter(x => x.method === 'edit');
@@ -353,9 +359,7 @@ test('deleted, renamed and unavailable custom emojis fall back cleanly without c
   const env = await environment(t);
   const emojiIds = { pc_paw: '500000000000000001', pc_book: '500000000000000002', pc_gift: '500000000000000003' };
   for (const [name, id] of Object.entries(emojiIds)) env.guild.emojis.cache.set(id, { id, name, available: true, animated: false, managed: false });
-  await fs.writeFile(path.join(env.dataDir, 'emoji-import.json'), JSON.stringify({
-    schema: 1, guildId: GUILD_ID, items: Object.fromEntries(Object.entries(emojiIds).map(([name, id]) => [name, { id }])),
-  }));
+  await saveImportedEmojis(env, emojiIds);
   assert.equal((await run(env)).status, 'complete');
   const ownedId = (await readState(env)).messageId;
   for (const id of Object.values(emojiIds)) assert.ok(JSON.stringify(env.rules.messages.cache.get(ownedId).components).includes(id));
@@ -370,6 +374,51 @@ test('deleted, renamed and unavailable custom emojis fall back cleanly without c
   assert.equal(await handlePanelInteraction(interaction, { dataDir: env.dataDir }), true);
   validateV2(interaction.calls.at(-1).payload);
   for (const id of Object.values(emojiIds)) assert.equal(JSON.stringify(interaction.calls.at(-1).payload).includes(id), false);
+});
+
+test('newly role-restricted icons fall back on the saved flat panel and private rules without reposting', async t => {
+  const env = await environment(t);
+  const emojiIds = { pc_paw: '500000000000000001', pc_book: '500000000000000002' };
+  for (const [name, id] of Object.entries(emojiIds)) env.guild.emojis.cache.set(id, {
+    id, name, available: true, animated: false, managed: false, guild: env.guild,
+    roles: { cache: new Collection() },
+  });
+  await saveImportedEmojis(env, emojiIds);
+  assert.equal((await run(env)).status, 'complete');
+  const ownedId = (await readState(env)).messageId;
+  for (const id of Object.values(emojiIds)) {
+    assert.ok(JSON.stringify(env.rules.messages.cache.get(ownedId).components).includes(id));
+    env.guild.emojis.cache.get(id).roles.cache.set('600000000000000001', { id: '600000000000000001' });
+  }
+  assert.equal((await run(env)).status, 'complete');
+  const panel = env.rules.messages.cache.get(ownedId);
+  for (const id of Object.values(emojiIds)) assert.equal(JSON.stringify(panel.components).includes(id), false);
+  assert.equal(env.guild.mutations.filter(x => x.method === 'send').length, 1);
+  assert.equal(env.guild.mutations.filter(x => x.method === 'edit').length, 1);
+  const panelPayload = env.guild.mutations.at(-1).payload;
+  assert.ok(panelPayload.components.every(component => component.type !== ComponentType.Container));
+  assert.equal(componentsOf(panelPayload).find(x => x.type === ComponentType.MediaGallery).items[0].media.url, EXPECTED_BANNER);
+  const interaction = makeInteraction(env, 'rules');
+  assert.equal(await handlePanelInteraction(interaction, { dataDir: env.dataDir }), true);
+  validateV2(interaction.calls.at(-1).payload);
+  for (const id of Object.values(emojiIds)) assert.equal(JSON.stringify(interaction.calls.at(-1).payload).includes(id), false);
+});
+
+test('mismatched imported icon provenance stays optional and cannot enter the rules UI', async t => {
+  const env = await environment(t);
+  const id = '500000000000000001';
+  env.guild.emojis.cache.set(id, { id, name: 'pc_book', available: true, animated: false, guild: env.guild });
+  await saveImportedEmojis(env, { pc_book: id });
+  const filename = path.join(env.dataDir, 'emoji-import.json');
+  const imported = JSON.parse(await fs.readFile(filename, 'utf8'));
+  imported.items.pc_book.sha256 = 'a'.repeat(64);
+  await fs.writeFile(filename, JSON.stringify(imported));
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal(JSON.stringify(env.rules.messages.cache.first().components).includes(id), false);
+  const interaction = makeInteraction(env, 'rules');
+  assert.equal(await handlePanelInteraction(interaction, { dataDir: env.dataDir }), true);
+  assert.equal(JSON.stringify(interaction.calls.at(-1).payload).includes(id), false);
+  assert.match(textOf(interaction.calls.at(-1).payload), /Server Rules/);
 });
 
 test('a saved public rules channel is usable while unrelated channel setup remains incomplete', async t => {

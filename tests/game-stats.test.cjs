@@ -60,9 +60,31 @@ const handle = (env, interaction) => handleGameStatsInteraction(interaction, opt
 async function environment(t) {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pc-game-stats-'));
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
-  const env = { dataDir, clock: TIME, sends: 0, edits: 0, requests: [], discordFetches: 0, sequence: 500000000000000000n };
+  const env = { dataDir, clock: TIME, sends: 0, edits: 0, requests: [], discordFetches: 0, authorityChecks: 0,
+    administrators: new Set([ADMIN, ADMIN2]), sequence: 500000000000000000n };
   const me = { id: BOT, permissions: new PermissionsBitField([P.ViewChannel, P.SendMessages, P.ReadMessageHistory]) };
   const guild = { id: GUILD, ownerId: ADMIN, available: true, roles: { everyone: { id: GUILD } }, members: { me }, emojis: { cache: new Collection() } };
+  guild.roles.everyone.guild = guild;
+  guild.roles.everyone.permissions = new PermissionsBitField();
+  guild.roles.cache = new Collection([[GUILD, guild.roles.everyone]]);
+  guild.fetch = async () => {
+    env.authorityChecks++;
+    await env.beforeGuildFetch?.();
+    if (env.authorityError) throw env.authorityError;
+    return guild;
+  };
+  guild.roles.fetch = async () => guild.roles.cache;
+  guild.members.fetch = async query => {
+    assert.deepEqual(Object.keys(query).sort(), ['cache', 'force', 'user']);
+    assert.equal(query.force, true);
+    assert.equal(query.cache, false);
+    await env.beforeMemberFetch?.(query);
+    if (env.memberError) throw env.memberError;
+    const member = { id: query.user, guild, user: { id: query.user, bot: false },
+      permissions: new PermissionsBitField(env.administrators.has(query.user) ? [P.Administrator] : []) };
+    await env.afterMemberFetch?.(query);
+    return member;
+  };
   const messages = new Collection();
   const channel = { id: CHANNEL, guildId: GUILD, type: ChannelType.GuildText, flags: { bitfield: 0n }, viewable: true,
     permissionsFor(subject) { return subject?.id === BOT ? me.permissions : new PermissionsBitField(env.private ? [] : [P.ViewChannel]); },
@@ -228,7 +250,7 @@ test('only an administrator opens Connect Game; the modal needs no REST or publi
   const regular = interaction(env, IDS.connect, { user: { id: MEMBER, bot: false }, memberPermissions: new PermissionsBitField() });
   await handle(env, regular);
   assert.equal(regular.calls[0].method, 'reply');
-  assert.match(content(regular.calls[0].payload), /Only server administrators/);
+  assert.match(content(regular.calls[0].payload), /Only current server administrators/);
   const fetches = env.discordFetches;
   const { opened } = await openForm(env);
   assert.equal(opened.calls[0].method, 'modal');
@@ -242,6 +264,7 @@ test('connection ACK comes before network requests, verifies exact IDs, persists
   const form = await openForm(env);
   const submit = interaction(env, form.customId);
   env.beforeNetwork = async () => assert.equal(submit.deferred, true);
+  env.beforeGuildFetch = async () => assert.equal(submit.deferred, true);
   await handle(env, submit);
   const state = await readState(env);
   assert.deepEqual(state.config, { placeId: PLACE, universeId: UNIVERSE, rootPlaceId: PLACE, connectedBy: ADMIN, connectedAt: TIME });
@@ -430,6 +453,7 @@ test('unknown optional metrics stay unavailable and incorrect game IDs are rejec
   assert.match(content(env.channel.messages.cache.first()), /Unavailable/);
   const old = await readState(env);
   env.game.id = 123;
+  env.clock += REFRESH_MS;
   await connectGame(env);
   assert.deepEqual((await readState(env)).config, old.config);
   assert.equal((await readState(env)).configRevision, old.configRevision);
@@ -518,6 +542,7 @@ test('delayed private refresh cannot overwrite the public panel after a newer ve
   const pending = handle(env, refresh);
   await startedPromise;
   env.game.playing = 900;
+  env.clock += REFRESH_MS;
   await connectGame(env);
   assert.match(content(env.channel.messages.cache.first()), /900/);
   release();
@@ -550,4 +575,323 @@ test('a missing game index with a surviving panel cannot silently forget a verif
   assert.equal(await fs.readFile(path.join(env.dataDir, 'game-stats-panel.json'), 'utf8'), panel);
   await assert.rejects(fs.access(statePath(env)), { code: 'ENOENT' });
   assert.equal(await getConfiguredGame(env.client, options(env)), null);
+});
+
+test('fresh administrator and public source checks reject stale preflight authority before any Roblox request', async t => {
+  for (const change of ['revoked', 'member-missing', 'authority-unavailable', 'private', 'deleted']) {
+    const env = await environment(t);
+    await run(env);
+    const form = await openForm(env);
+    const submit = interaction(env, form.customId);
+    if (change === 'revoked') { env.guild.ownerId = ADMIN2; env.administrators.delete(ADMIN); }
+    if (change === 'member-missing') env.memberError = { code: 10007, status: 404 };
+    if (change === 'authority-unavailable') env.authorityError = new Error('Offline');
+    if (change === 'private') env.private = true;
+    if (change === 'deleted') env.channel.messages.cache.clear();
+    await handle(env, submit);
+    assert.equal(env.requests.length, 0, change);
+    const state = await readState(env);
+    assert.equal(state.config, null, change);
+    assert.equal(state.requestBudget, undefined, 'A rejected preflight has not spent a Roblox attempt.');
+    assert.equal(submit.calls[0].method, 'defer');
+    assert.doesNotMatch(content(submit.calls.at(-1).payload), /Game connected/);
+  }
+});
+
+test('connection rechecks authority, source, expiry, nonce and revision after Roblox without replacing saved values', async t => {
+  for (const change of ['revoked', 'authority-unavailable', 'private', 'deleted', 'edited', 'expiry', 'new-form', 'revision']) {
+    const env = await environment(t);
+    await run(env);
+    await connectGame(env);
+    env.clock += REFRESH_MS;
+    let preserved = await readState(env);
+    env.game.playing = 99;
+    const form = await openForm(env);
+    const submit = interaction(env, form.customId);
+    env.beforeNetwork = async url => {
+      if (!url.startsWith('https://games.roblox.com/')) return;
+      env.beforeNetwork = null;
+      if (change === 'revoked') { env.guild.ownerId = ADMIN2; env.administrators.delete(ADMIN); }
+      if (change === 'authority-unavailable') env.authorityError = new Error('Offline');
+      if (change === 'private') env.private = true;
+      if (change === 'deleted') env.channel.messages.cache.clear();
+      if (change === 'edited') env.channel.messages.cache.first().components = [];
+      if (change === 'expiry') env.clock += FORM_TTL_FOR_TEST;
+      if (change === 'new-form') await openForm(env);
+      if (change === 'revision') {
+        const current = await readState(env);
+        current.configRevision++;
+        await fs.writeFile(statePath(env), JSON.stringify(current));
+        preserved = current;
+      }
+    };
+    await handle(env, submit);
+    const state = await readState(env);
+    assert.equal(env.requests.length, 4, change);
+    assert.deepEqual(state.config, preserved.config, change);
+    assert.deepEqual(state.snapshot, preserved.snapshot, change);
+    assert.equal(state.configRevision, preserved.configRevision, change);
+    assert.doesNotMatch(content(submit.calls.at(-1).payload), /Game connected/, change);
+  }
+});
+
+test('a source changed during the final administrator lookup is rechecked before a connection commits', async t => {
+  for (const change of ['private', 'deleted']) {
+    const env = await environment(t);
+    await run(env);
+    const form = await openForm(env);
+    const submit = interaction(env, form.customId);
+    env.afterMemberFetch = async () => {
+      if (env.authorityChecks !== 2) return;
+      if (change === 'private') env.private = true;
+      else env.channel.messages.cache.clear();
+    };
+    await handle(env, submit);
+    assert.equal((await readState(env)).config, null, change);
+    assert.equal(env.requests.length, 2, change);
+    assert.doesNotMatch(content(submit.calls.at(-1).payload), /Game connected/);
+  }
+});
+
+test('a same-actor newer form opens while authority waits and prevents the older attempt from reaching Roblox', { timeout: 3000 }, async t => {
+  const env = await environment(t);
+  await run(env);
+  const old = await openForm(env);
+  let release;
+  let entered;
+  const started = new Promise(resolve => { entered = resolve; });
+  env.beforeGuildFetch = async () => {
+    env.beforeGuildFetch = null;
+    entered();
+    await new Promise(resolve => { release = resolve; });
+  };
+  const submit = interaction(env, old.customId);
+  const pending = handle(env, submit);
+  await started;
+  t.after(() => release?.());
+  const replacement = await openForm(env);
+  assert.notEqual(replacement.customId, old.customId);
+  release();
+  await pending;
+  assert.equal(env.requests.length, 0);
+  assert.equal((await readState(env)).config, null);
+  assert.match(content(submit.calls.at(-1).payload), /form expired/);
+});
+
+test('connection attempts share one persisted server-wide cooldown across actors, new forms and restart', async t => {
+  const env = await environment(t);
+  await run(env);
+  env.responseOverride = () => json({}, 404);
+  await connectGame(env);
+  assert.equal(env.requests.length, 1);
+  let state = await readState(env);
+  assert.equal(state.requestBudget.connectAttemptAt, TIME);
+  assert.equal(state.requestBudget.connectNextAt, TIME + REFRESH_MS);
+  const failures = await Promise.all([
+    connectGame(env), connectGame(env, PLACE, { user: { id: ADMIN2, bot: false } }),
+  ]);
+  for (const submit of failures) assert.match(content(submit.calls.at(-1).payload), /one attempt every 2 minutes/);
+  assert.equal(env.requests.length, 1);
+  const freshClient = { user: { id: BOT }, guilds: { cache: new Collection([[GUILD, env.guild]]) } };
+  env.client = freshClient;
+  await run(env);
+  env.clock += REFRESH_MS - 1;
+  await connectGame(env, PLACE, { user: { id: ADMIN2, bot: false } });
+  assert.equal(env.requests.length, 1);
+  env.clock++;
+  env.responseOverride = null;
+  await connectGame(env, PLACE, { user: { id: ADMIN2, bot: false } });
+  state = await readState(env);
+  assert.equal(env.requests.length, 3);
+  assert.equal(state.config.connectedBy, ADMIN2);
+  assert.equal(state.requestBudget.connectAttemptAt, TIME + REFRESH_MS);
+});
+
+test('invalid Roblox data and failed network attempts spend the connection budget without consuming the form', async t => {
+  for (const change of ['network', 'invalid-game']) {
+    const env = await environment(t);
+    await run(env);
+    const form = await openForm(env);
+    if (change === 'network') env.networkError = new Error('Offline');
+    else env.resolvedUniverse = 0;
+    const submit = interaction(env, form.customId);
+    await handle(env, submit);
+    const state = await readState(env);
+    assert.equal(state.config, null);
+    assert.equal(state.requestBudget.connectNextAt, TIME + REFRESH_MS);
+    const saved = JSON.parse(await fs.readFile(path.join(env.dataDir, 'game-stats', 'forms', ADMIN + '.json'), 'utf8'));
+    assert.equal(saved.usedAt, null);
+    assert.equal(env.requests.length, 1);
+    env.networkError = null;
+    delete env.resolvedUniverse;
+    env.clock += REFRESH_MS;
+    const retried = interaction(env, form.customId);
+    await handle(env, retried);
+    assert.equal((await readState(env)).configRevision, 1);
+    assert.equal(env.requests.length, 3);
+    assert.match(content(retried.calls.at(-1).payload), /Game connected/);
+  }
+});
+
+test('automatic polling cannot starve a valid connection attempt and both lanes remain bounded', async t => {
+  const env = await environment(t);
+  await run(env);
+  await connectGame(env);
+  env.clock += REFRESH_MS;
+  await run(env);
+  assert.equal(env.requests.length, 3);
+  await connectGame(env, PLACE, { user: { id: ADMIN2, bot: false } });
+  assert.equal(env.requests.length, 5, 'One poll GET and one two-GET validation may run in this window.');
+  await Promise.all([run(env), handle(env, interaction(env, IDS.refresh)), connectGame(env)]);
+  assert.equal(env.requests.length, 5);
+});
+
+test('a Roblox rate limit in either lane persists a shared backoff across new forms and automatic refreshes', async t => {
+  for (const lane of ['poll', 'connect']) {
+    const env = await environment(t);
+    await run(env);
+    await connectGame(env);
+    const before = await readState(env);
+    env.clock += REFRESH_MS;
+    env.responseOverride = () => json({}, 429);
+    if (lane === 'poll') await run(env);
+    else await connectGame(env, PLACE, { user: { id: ADMIN2, bot: false } });
+    const limited = await readState(env);
+    assert.equal(limited.requestBudget.rateLimitUntil, env.clock + REFRESH_MS);
+    assert.equal(limited.requestBudget.rateLimitFailures, 1);
+    assert.deepEqual(limited.config, before.config);
+    assert.deepEqual(limited.snapshot, before.snapshot);
+    const count = env.requests.length;
+    env.responseOverride = null;
+    await Promise.all([run(env), handle(env, interaction(env, IDS.refresh)), connectGame(env)]);
+    assert.equal(env.requests.length, count, lane);
+    env.clock = limited.requestBudget.rateLimitUntil;
+    await connectGame(env);
+    const recovered = await readState(env);
+    assert.equal(env.requests.length, count + 2);
+    assert.equal(recovered.requestBudget.rateLimitUntil, 0);
+    assert.equal(recovered.requestBudget.rateLimitFailures, 0);
+    assert.equal(recovered.configRevision, before.configRevision + 1);
+  }
+});
+
+test('repeated Roblox rate limits increase a capped shared delay even when actors switch request lanes', async t => {
+  const env = await environment(t);
+  await run(env);
+  await connectGame(env);
+  env.clock += REFRESH_MS;
+  env.responseOverride = () => json({}, 429);
+  for (let attempt = 1; attempt <= 7; attempt++) {
+    if (attempt % 2) await connectGame(env);
+    else await run(env);
+    const state = await readState(env);
+    assert.equal(state.requestBudget.rateLimitFailures, Math.min(6, attempt));
+    assert.equal(state.requestBudget.rateLimitUntil - env.clock, Math.min(900000, REFRESH_MS * 2 ** (Math.min(6, attempt) - 1)));
+    const count = env.requests.length;
+    await Promise.all([run(env), connectGame(env, PLACE, { user: { id: ADMIN2, bot: false } })]);
+    assert.equal(env.requests.length, count);
+    env.clock = state.requestBudget.rateLimitUntil;
+  }
+});
+
+test('clock correction rebases persisted connection and shared rate-limit gates once without bypass', async t => {
+  const env = await environment(t);
+  await run(env);
+  env.responseOverride = () => json({}, 429);
+  await connectGame(env);
+  env.clock -= 3600000;
+  const corrected = env.clock;
+  await connectGame(env);
+  let state = await readState(env);
+  assert.equal(env.requests.length, 1);
+  assert.equal(state.requestBudget.connectNextAt, corrected + REFRESH_MS);
+  assert.equal(state.requestBudget.rateLimitUntil, corrected + REFRESH_MS);
+  env.clock += 1000;
+  await connectGame(env);
+  state = await readState(env);
+  assert.equal(state.requestBudget.connectNextAt, corrected + REFRESH_MS);
+  assert.equal(state.requestBudget.rateLimitUntil, corrected + REFRESH_MS);
+  assert.equal(env.requests.length, 1);
+  env.clock = corrected + REFRESH_MS;
+  env.responseOverride = null;
+  await connectGame(env);
+  assert.equal((await readState(env)).configRevision, 1);
+});
+
+test('a malformed present request budget is preserved and blocks requests instead of resetting limits', async t => {
+  for (const invalid of [null, {}, { schema: 1, connectAttemptAt: TIME, connectNextAt: TIME,
+    rateLimitedAt: null, rateLimitUntil: 0, rateLimitFailures: 0 }]) {
+    const env = await environment(t);
+    await run(env);
+    const form = await openForm(env);
+    const state = await readState(env);
+    state.requestBudget = invalid;
+    const bytes = JSON.stringify(state);
+    await fs.writeFile(statePath(env), bytes);
+    assert.equal((await run(env)).code, 'STATE_INVALID');
+    await handle(env, interaction(env, form.customId));
+    assert.equal(await fs.readFile(statePath(env), 'utf8'), bytes);
+    assert.equal(env.requests.length, 0);
+  }
+});
+
+test('failed attempt reservation reaches no API and a lost form-consumption write cannot undo a committed connection', async t => {
+  const env = await environment(t);
+  await run(env);
+  const form = await openForm(env);
+  const formFilename = path.join(env.dataDir, 'game-stats', 'forms', ADMIN + '.json');
+  const originalRename = fs.rename;
+  let failReservation = true;
+  let failConsumption = false;
+  t.mock.method(fs, 'rename', async (from, to) => {
+    if (failReservation && to === statePath(env)) throw Object.assign(new Error('Cannot persist attempt'), { code: 'EIO' });
+    if (failConsumption && to === formFilename) throw Object.assign(new Error('Cannot mark form used'), { code: 'EIO' });
+    return originalRename(from, to);
+  });
+  await handle(env, interaction(env, form.customId));
+  assert.equal(env.requests.length, 0);
+  assert.equal((await readState(env)).requestBudget, undefined);
+  failReservation = false;
+  failConsumption = true;
+  const submit = interaction(env, form.customId);
+  await handle(env, submit);
+  assert.equal((await readState(env)).configRevision, 1);
+  assert.equal(JSON.parse(await fs.readFile(formFilename, 'utf8')).usedAt, null);
+  assert.match(content(submit.calls.at(-1).payload), /Game connected/);
+  failConsumption = false;
+  await handle(env, interaction(env, form.customId));
+  assert.equal(env.requests.length, 2);
+  assert.equal((await readState(env)).configRevision, 1);
+});
+
+test('a failed configuration commit preserves the previous game and leaves only the durable attempt reservation', async t => {
+  const env = await environment(t);
+  await run(env);
+  await connectGame(env);
+  const previous = await readState(env);
+  env.clock += REFRESH_MS;
+  env.game.playing = 88;
+  const form = await openForm(env);
+  const originalRename = fs.rename;
+  t.mock.method(fs, 'rename', async (from, to) => {
+    if (to === statePath(env)) {
+      const candidate = JSON.parse(await fs.readFile(from, 'utf8'));
+      if (candidate.configRevision === previous.configRevision + 1) throw Object.assign(new Error('Commit unavailable'), { code: 'EIO' });
+    }
+    return originalRename(from, to);
+  });
+  const submit = interaction(env, form.customId);
+  await handle(env, submit);
+  const current = await readState(env);
+  assert.deepEqual(current.config, previous.config);
+  assert.deepEqual(current.snapshot, previous.snapshot);
+  assert.equal(current.configRevision, previous.configRevision);
+  assert.equal(current.requestBudget.connectAttemptAt, env.clock);
+  assert.equal(current.requestBudget.connectNextAt, env.clock + REFRESH_MS);
+  const saved = JSON.parse(await fs.readFile(path.join(env.dataDir, 'game-stats', 'forms', ADMIN + '.json'), 'utf8'));
+  assert.equal(saved.usedAt, null);
+  assert.doesNotMatch(content(submit.calls.at(-1).payload), /Game connected/);
+  const count = env.requests.length;
+  await handle(env, interaction(env, form.customId));
+  assert.equal(env.requests.length, count);
 });

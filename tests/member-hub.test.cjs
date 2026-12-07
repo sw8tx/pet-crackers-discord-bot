@@ -8,8 +8,9 @@ const path = require('node:path');
 const { ChannelType, Collection, ComponentType, MessageFlags, MessageFlagsBitField, PermissionsBitField,
   PermissionFlagsBits: P, createComponentBuilder } = require('../bot/node_modules/discord.js');
 const { HUB_IDS: IDS, ROLE_SPECS, SELECTABLE, buildMemberHub, buildRolePicker, buildMemberStatus,
-  buildServerGuide, buildIconGuide } = require('../bot/member-hub-content.cjs');
+  buildMemberProfile, buildServerGuide, buildIconGuide } = require('../bot/member-hub-content.cjs');
 const { provisionMemberHub, handleMemberHubInteraction } = require('../bot/member-hub.cjs');
+const { LEVELING_VERSION } = require('../bot/leveling.cjs');
 
 const GUILD = '100000000000000001';
 const CHANNEL = '200000000000000001';
@@ -180,6 +181,17 @@ async function select(env, values, userId = USER) {
   const submitted = interaction(env, form.customId, { user: { id: userId, bot: false }, message: form.message, values });
   await handle(env, submitted);
   return submitted;
+}
+function memberRecord(changes = {}) {
+  return { selection: [], rulesReadAt: null, lastInteractionId: null, pending: null, retryAt: 0, failures: 0, ...changes };
+}
+async function seedProgress(env, xp, changes = {}) {
+  const member = amount => ({ xp: amount, lastMessageId: null, lastAwardAt: 0, ownedRoleIds: [], roleAttempt: null,
+    roleWork: false, nextRoleRetryAt: 0, roleFailures: 0 });
+  const saved = { schema: 1, version: LEVELING_VERSION, guildId: GUILD, botId: BOT, activatedAt: TIME,
+    commands: {}, members: { [USER]: { ...member(xp), ...changes }, [OTHER]: member(9999) } };
+  await fs.writeFile(path.join(env.dataDir, 'leveling.json'), JSON.stringify(saved));
+  return saved;
 }
 
 test('real SDK hub, role picker, guide and 25-icon gallery are flat V2 with bounded selectable roles', () => {
@@ -539,4 +551,142 @@ test('a removed index with a surviving panel or corrupt saved state cannot reset
   await fs.writeFile(statePath(env), '{broken');
   assert.equal((await run(env)).code, 'STATE_INVALID');
   assert.equal(await fs.readFile(statePath(env), 'utf8'), '{broken');
+});
+
+test('real SDK private profile keeps maximum current role names, pending choices and progress inside flat V2 limits', () => {
+  const roles = ROLE_SPECS.map(spec => ({ key: spec.key, name: '@**[]<>\\'.repeat(12), state: 'held', changed: true }));
+  const emojiIds = Object.fromEntries([...new Set([...ROLE_SPECS.map(spec => spec.icon), 'pc_star', 'pc_trophy', 'pc_book', 'pc_refresh'])]
+    .map(name => [name, '800000000000000001']));
+  const progress = { userId: USER, xp: 105, level: 1, levelProgressPercent: 1, nextLevel: 2, xpToNextLevel: 295,
+    earnedMilestone: 1, nextMilestone: 5, xpToNextMilestone: 2395, roleUpdatePending: true };
+  for (const payload of [
+    buildMemberProfile({ userId: USER, roles, progress, rulesReadAt: TIME, emojiIds,
+      pending: { kind: 'preferences', selection: SELECTABLE.map(spec => spec.key) } }),
+    buildMemberProfile({ userId: USER }),
+  ]) {
+    validateV2(payload); assert.ok(Number(payload.flags) & MessageFlags.Ephemeral);
+    assert.equal(components(payload).some(item => item.custom_id), false, 'Keep actions on the already owned public hub.');
+  }
+  const payload = buildMemberProfile({ userId: USER, roles, progress });
+  assert.match(content(payload), /@\u200B/); assert.match(content(payload), /\\\*/);
+  assert.match(content(payload), /renamed from Game Updates/);
+  assert.throws(() => buildMemberProfile({ userId: OTHER, progress }), TypeError);
+});
+
+test('My Profile shows only the caller’s real 105 XP, current roles and separate pending choice without writes or retries', async t => {
+  const env = await environment(t); await run(env); const state = await readState(env);
+  const requestId = '700000000000000001';
+  state.members[USER] = memberRecord({ rulesReadAt: TIME, lastInteractionId: requestId,
+    pending: { kind: 'preferences', selection: ['playtests', 'mobile'], interactionId: requestId, requestedAt: TIME } });
+  await fs.writeFile(statePath(env), JSON.stringify(state));
+  for (const key of ['member', 'updates', 'pc']) env.members.get(USER).add(state.roleIds[key]);
+  await seedProgress(env, 105, { roleWork: true });
+  env.me.permissions = new PermissionsBitField();
+  const before = await fs.readFile(statePath(env), 'utf8');
+  const xpBefore = await fs.readFile(path.join(env.dataDir, 'leveling.json'), 'utf8');
+  const mutations = env.mutations.length; const creates = env.creates.length; const sends = env.sends; const edits = env.edits;
+  let writes = 0;
+  t.mock.method(fs, 'writeFile', async () => { writes++; throw new Error('Viewing a profile cannot write.'); });
+  const click = interaction(env, IDS.profile); await handle(env, click);
+  const result = content(click.calls.at(-1).payload);
+  assert.match(result, /Level 1.*105 XP/); assert.match(result, /295 XP until \*\*Level 2/);
+  assert.match(result, /Level 5 · 2,395 XP/); assert.match(result, /level role update is waiting/);
+  assert.match(result, /Community Badge & Rules/); assert.match(result, /Community Member\*\* · Held/);
+  assert.match(result, /Current Notification Roles[\s\S]*Game Updates/);
+  assert.match(result, /Current Platform Roles[\s\S]*PC Player/);
+  assert.match(result, /Saved Change Pending[\s\S]*Playtest Ping · Mobile Player/);
+  assert.equal(result.includes(OTHER), false); assert.equal(result.includes('9,999'), false); assert.equal(result.includes('Moderator'), false);
+  assert.equal(click.calls[0].method, 'defer'); assert.equal(writes, 0);
+  assert.equal(await fs.readFile(statePath(env), 'utf8'), before);
+  assert.equal(await fs.readFile(path.join(env.dataDir, 'leveling.json'), 'utf8'), xpBefore);
+  assert.equal(env.mutations.length, mutations); assert.equal(env.creates.length, creates);
+  assert.equal(env.sends, sends); assert.equal(env.edits, edits);
+});
+
+test('My Profile handles a genuine new-member zero and maximum level without promising another milestone', async t => {
+  const env = await environment(t); await run(env);
+  const saved = await seedProgress(env, 105); delete saved.members[USER];
+  await fs.writeFile(path.join(env.dataDir, 'leveling.json'), JSON.stringify(saved));
+  const start = interaction(env, IDS.profile); await handle(env, start);
+  assert.match(content(start.calls.at(-1).payload), /Level 0.*0 XP/);
+  assert.match(content(start.calls.at(-1).payload), /100 XP until \*\*Level 1/);
+  await seedProgress(env, 1_000_000);
+  const maximum = interaction(env, IDS.profile); await handle(env, maximum); const text = content(maximum.calls.at(-1).payload);
+  assert.match(text, /Level 100.*1,000,000 XP/); assert.match(text, /Maximum level reached/);
+  assert.doesNotMatch(text, /Level 101|Next role milestone/);
+  assert.deepEqual(env.mutations, []);
+});
+
+test('unavailable, corrupt or foreign-bound XP remains unavailable while the caller’s current roles stay visible', async t => {
+  const env = await environment(t); await run(env); const state = await readState(env);
+  env.members.get(USER).add(state.roleIds.updates);
+  const valid = await seedProgress(env, 105); const filename = path.join(env.dataDir, 'leveling.json');
+  for (const saved of [null, '{broken', JSON.stringify({ ...valid, guildId: '100000000000000002' }), JSON.stringify({ ...valid, botId: OTHER })]) {
+    if (saved === null) await fs.unlink(filename); else await fs.writeFile(filename, saved);
+    const click = interaction(env, IDS.profile); await handle(env, click); const text = content(click.calls.at(-1).payload);
+    assert.match(text, /saved progress is unavailable/); assert.match(text, /Game Updates/);
+    assert.doesNotMatch(text, /0 XP|Level 0|105 XP/);
+    if (saved === null) await assert.rejects(() => fs.stat(filename), { code: 'ENOENT' });
+    else assert.equal(await fs.readFile(filename, 'utf8'), saved);
+  }
+  assert.deepEqual(env.mutations, []); assert.equal(env.creates.length, 8);
+});
+
+test('My Profile uses current names and exact saved role IDs without adopting replacements or repairing manual membership', async t => {
+  const env = await environment(t); await run(env); const state = await readState(env); await seedProgress(env, 105);
+  const renamed = env.roles.get(state.roleIds.updates); renamed.name = 'News @everyone **';
+  env.members.get(USER).add(renamed.id);
+  const replacement = env.addRole('Game Updates'); env.members.get(USER).add(replacement.id);
+  env.roles.delete(state.roleIds.pc);
+  const pcReplacement = env.addRole('PC Player'); env.members.get(USER).add(pcReplacement.id);
+  env.roles.get(state.roleIds.giveaways).permissions = new PermissionsBitField([P.ManageMessages]);
+  env.members.get(USER).add(state.roleIds.giveaways);
+  const before = await fs.readFile(statePath(env), 'utf8'); const membership = [...env.members.get(USER)];
+  const created = env.creates.length; const mutations = env.mutations.length;
+  const click = interaction(env, IDS.profile); await handle(env, click); const text = content(click.calls.at(-1).payload);
+  assert.match(text, /News @\u200Beveryone \\\*\\\*/); assert.match(text, /renamed from Game Updates/);
+  assert.match(text, /PC Player\*\* — no longer available/);
+  assert.match(text, /Giveaway Ping\*\* \(configuration changed\)/);
+  assert.match(text, /Community Member\*\* · Not currently held/);
+  assert.equal(text.includes(replacement.id), false); assert.equal(text.includes(pcReplacement.id), false);
+  assert.equal(await fs.readFile(statePath(env), 'utf8'), before);
+  assert.deepEqual([...env.members.get(USER)], membership);
+  assert.equal(env.creates.length, created); assert.equal(env.mutations.length, mutations);
+});
+
+test('unavailable or malformed fresh roles never hide valid XP or claim that cached membership is current', async t => {
+  const env = await environment(t); await run(env); await seedProgress(env, 105);
+  for (const configure of [
+    () => { env.rolesError = new Error('Role endpoint unavailable'); },
+    () => { env.rolesResult = new Collection(); },
+    () => { env.memberError = Object.assign(new Error('Unknown member'), { code: 10007 }); },
+    () => { env.rolesResult = new Collection([...env.roles].map(([id, role]) => [id, { ...role, guild: { id: OTHER } }])); },
+  ]) {
+    env.rolesError = null; env.rolesResult = null; env.memberError = null; configure();
+    const click = interaction(env, IDS.profile); await handle(env, click); const text = content(click.calls.at(-1).payload);
+    assert.match(text, /Level 1.*105 XP/); assert.match(text, /current roles could not be verified/);
+    assert.doesNotMatch(text, /No notification roles currently held|No platform roles currently held/);
+  }
+  assert.deepEqual(env.mutations, []);
+});
+
+test('profile ACK precedes slow role reads and uncertain acknowledgements or foreign sources never read a profile', async t => {
+  const env = await environment(t); await run(env); await seedProgress(env, 105);
+  let release; let entered;
+  const started = new Promise(resolve => { entered = resolve; });
+  const held = new Promise(resolve => { release = resolve; });
+  env.beforeFetch = async kind => { if (kind === 'roles') { entered(); await held; } };
+  const click = interaction(env, IDS.profile); const reading = handle(env, click); await started;
+  assert.equal(click.deferred, true); assert.equal(click.calls[0].method, 'defer');
+  release(); await reading; env.beforeFetch = null;
+  assert.match(content(click.calls.at(-1).payload), /105 XP/);
+
+  const fetches = env.fetches; env.beforeAck = async () => { throw new Error('Lost initial acknowledgement'); };
+  const uncertain = interaction(env, IDS.profile); await handle(env, uncertain);
+  assert.equal(uncertain.calls.length, 1); assert.equal(env.fetches, fetches); env.beforeAck = null;
+  const foreign = interaction(env, IDS.profile, { message: { ...click.message, author: { id: OTHER } } });
+  await handle(env, foreign);
+  assert.match(content(foreign.calls.at(-1).payload), /current welcome panel/);
+  assert.doesNotMatch(content(foreign.calls.at(-1).payload), /105 XP/); assert.equal(env.fetches, fetches);
+  assert.deepEqual(env.mutations, []);
 });

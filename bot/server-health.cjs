@@ -5,6 +5,7 @@ const crypto = require('node:crypto');
 const { ApplicationCommandManager, ApplicationCommandType, ChannelType, MessageFlags, PermissionFlagsBits: P } = require('discord.js');
 const { dataDirectory, readJson, writeJson, lock, problem, safeCode, snowflake, nonce, object, now, loadLayout, isOwnedInteractionReply, componentIds } = require('./community-core.cjs');
 const { readEmojiIds } = require('./community-theme.cjs');
+const { assertCurrentAdministrator } = require('./admin-authority.cjs');
 const { HEALTH_VERSION: VERSION, HEALTH_PREFIX: PREFIX, HEALTH_PERMISSIONS_PREFIX: PERMISSIONS_PREFIX,
   HEALTH_OVERVIEW_PREFIX: OVERVIEW_PREFIX, buildHealthDashboard, buildHealthNotice } = require('./server-health-content.cjs');
 
@@ -58,7 +59,7 @@ const PERMISSION_PROFILES = Object.freeze({
   'game-codes-status.json': { channel: ['codes', 'Game Codes'] },
 });
 const EXTRA_CODES = ['COMMAND_NAME_CONFLICT', 'SAVED_COMMAND_UNAVAILABLE', 'COMMAND_STATE_UNCERTAIN', 'BOT_BINDING_CONFLICT',
-  'ACTION_FORBIDDEN', 'VIEW_INVALID', 'VIEW_EXPIRED'];
+  'ACTION_FORBIDDEN', 'ADMIN_REQUIRED', 'ADMIN_STATE_UNCERTAIN', 'VIEW_INVALID', 'VIEW_EXPIRED'];
 const RUNNER_STATES = new Set(['online', 'offline', 'starting', 'preparing', 'recovering', 'restarting', 'stopping', 'stopped', 'error']);
 const HELP = Object.freeze({
   MISSING_PERMISSIONS: 'Check the bot’s permissions in the affected channel.',
@@ -400,10 +401,15 @@ async function showDashboard(dir, interaction, options, acknowledgement, id = nu
         guildId: context.guild.id, botId: context.botId, channelId: interaction.channelId, messageId: null,
         lastInteractionId: interaction.id, expiresAt: now(options) + VIEW_TTL, page: 'overview' };
     }
-    await writeJson(viewPath(dir, interaction.user.id), view);
     const [snapshot, emojiIds] = await Promise.all([
       readHealthSnapshot(interaction.client, dir, context, { ...options, includePermissions: view.page === 'permissions' }), readEmojiIds(dir, context.guild),
     ]);
+    // A permission probe or queued refresh can outlive the interaction's old
+    // administrator snapshot. Validate current authority immediately before
+    // saving the private view and releasing the allowlisted status projection.
+    // Diagnostic caching never caches the caller's authority.
+    await assertCurrentAdministrator(context.guild, interaction.user.id);
+    await writeJson(viewPath(dir, interaction.user.id), view);
     const payload = buildHealthDashboard({ snapshot, nonce: view.nonce, emojiIds, page: view.page });
     const reply = await interaction.editReply(payload);
     if (!isOwnedInteractionReply(reply, context.botId, viewMessageIds(view.nonce, view.page)) ||
@@ -441,7 +447,8 @@ async function handleServerHealthInteraction(interaction, options = {}) {
   } catch (error) {
     if (acknowledgementStarted && !acknowledgementConfirmed) return true;
     const code = safeCode(error, EXTRA_CODES);
-    const text = code === 'ACTION_FORBIDDEN' ? 'Only server administrators can view this dashboard.'
+    const text = ['ACTION_FORBIDDEN', 'ADMIN_REQUIRED'].includes(code) ? 'Only server administrators can view this dashboard.'
+      : code === 'ADMIN_STATE_UNCERTAIN' ? 'Your current administrator access could not be verified. Run /server-status again shortly.'
       : ['VIEW_INVALID', 'VIEW_EXPIRED'].includes(code) ? 'This private view is expired or has been replaced. Run /server-status for a new dashboard.'
       : 'The dashboard could not be loaded. Run /server-status again shortly; no server settings were changed.';
     const payload = buildHealthNotice(text);

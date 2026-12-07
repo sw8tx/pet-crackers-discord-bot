@@ -44,7 +44,7 @@ async function environment(t, setup = true) {
     async fetch() { env.beforeIo?.(); await env.beforeGuildFetch?.(); return this; } };
   const me = { id: BOT, permissions: new PermissionsBitField(PermissionsBitField.All),
     roles: { highest: { comparePositionTo: role => 100 - role.position } } };
-  guild.roles = { everyone: { id: GUILD, name: '@everyone', permissions: new PermissionsBitField(0n) },
+  guild.roles = { everyone: { id: GUILD, name: '@everyone', guild, permissions: new PermissionsBitField(0n) },
     async fetch() { env.beforeIo?.(); await env.beforeRolesFetch?.(); return new Collection([[GUILD, this.everyone]]); } };
   guild.members = {
     me, fetchMe: async () => { env.beforeIo?.(); return me; },
@@ -168,6 +168,22 @@ async function interaction(env, action, changes = {}) {
   };
 }
 const act = (env, action) => handleGuardInteraction(action, opt(env));
+const caseText = record => buildGuardCase(record).components.filter(component => component.type === 10).map(component => component.content).join('\n');
+async function savePendingAction(env, kind = 'timeout', attempted = false) {
+  const state = await read(env);
+  const record = Object.values(state.cases).at(-1);
+  record.timeoutAttempted = true;
+  record.action = { kind, actorId: ADMIN, interactionId: (++env.nextId).toString(), at: TIME,
+    until: TIME + 600000, attempted };
+  record.lastActorId = ADMIN; record.lastInteractionId = record.action.interactionId;
+  record.revision++;
+  if (kind === 'clear') {
+    record.stage = 'timed_out'; record.timeoutUntil = record.action.until; record.timeoutActorId = ADMIN;
+    env.timeouts.set(USER, record.timeoutUntil);
+  }
+  await fs.writeFile(path.join(env.dataDir, 'server-guard.json'), JSON.stringify(state));
+  return record;
+}
 function nativeRules(env) {
   const rules = new Collection();
   env.guild.roles.cache = new Collection([[GUILD, env.guild.roles.everyone]]);
@@ -378,7 +394,7 @@ test('a matching staff timeout appearing before the first PATCH is never claimed
   assert.equal((await caseRecord(env)).stage, 'review');
 });
 
-test('ambiguous absent timeout is never resent and expires at its original deadline', async t => {
+test('ambiguous absent timeout is never resent and ends as unconfirmed at its original deadline', async t => {
   const env = await environment(t); await post(env);
   env.timeoutAbsentOnce = true;
   await act(env, await interaction(env, 'timeout'));
@@ -387,7 +403,180 @@ test('ambiguous absent timeout is never resent and expires at its original deadl
   assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 1);
   env.clock = TIME + 600001;
   await run(env);
-  assert.equal((await caseRecord(env)).stage, 'expired');
+  const ended = await caseRecord(env);
+  assert.equal(ended.stage, 'unconfirmed'); assert.equal(ended.notice, 'uncertain_expired');
+  assert.equal(ended.timeoutUntil, null); assert.equal(ended.timeoutActorId, null);
+  assert.equal(ended.requestUntil, TIME + 600000);
+  assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 1);
+  assert.match(caseText(ended), /Outcome unconfirmed/);
+  assert.match(caseText(ended), /Requested timeout end/);
+  assert.doesNotMatch(caseText(ended), /Recorded timeout end|Timeout expired|Timeout window ended/);
+  validateV2(buildGuardCase(ended));
+  await run(env);
+  await act(env, await interaction(env, 'timeout'));
+  await act(env, await interaction(env, 'clear'));
+  assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 1);
+});
+
+test('a failed target read preserves an unattempted request and expiry never invents timeout ownership', async t => {
+  const env = await environment(t); await post(env);
+  const fetchMember = env.guild.members.fetch; let targetReads = 0;
+  env.guild.members.fetch = async options => {
+    if (options.user === USER && ++targetReads === 2) throw Object.assign(new Error('Read unavailable'), { code: 'ECONNRESET' });
+    return fetchMember(options);
+  };
+  await act(env, await interaction(env, 'timeout'));
+  assert.equal((await caseRecord(env)).action.attempted, false);
+  assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0);
+  env.guild.members.fetch = fetchMember; env.clock = TIME + 600001;
+  await run(env);
+  const expired = await caseRecord(env);
+  assert.equal(expired.stage, 'review'); assert.equal(expired.action, null);
+  assert.equal(expired.notice, 'request_expired'); assert.equal(expired.timeoutAttempted, false);
+  assert.equal(expired.timeoutUntil, null); assert.equal(expired.timeoutActorId, null);
+  assert.match(caseText(expired), /No timeout was sent/);
+  assert.doesNotMatch(caseText(expired), /Recorded timeout end|Requested timeout end|Outcome unconfirmed/);
+  const controls = buildGuardCase(expired).components.find(component => component.type === 1).components;
+  assert.equal(controls[0].disabled, false); assert.equal(controls[1].disabled, false); assert.equal(controls[2].disabled, true);
+  await run(env);
+  assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0, 'Expiry does not itself retry the timeout.');
+  await act(env, await interaction(env, 'timeout'));
+  assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 1, 'Only a new explicit review can start a new request.');
+  assert.equal((await caseRecord(env)).timeoutUntil, TIME + 1200000);
+});
+
+test('deadline crossing during target, reviewer or source reads retires only an unattempted request', async t => {
+  for (const phase of ['target-preflight', 'reviewer', 'source', 'target-final']) {
+    const env = await environment(t); await post(env); await savePendingAction(env);
+    env.clock = TIME + 599999;
+    const fetchMember = env.guild.members.fetch; let targetReads = 0;
+    env.guild.members.fetch = async options => {
+      if (options.user === USER) {
+        targetReads++;
+        if ((phase === 'target-preflight' && targetReads === 1) || (phase === 'target-final' && targetReads === 2)) env.clock = TIME + 600001;
+      } else if (options.user === ADMIN && phase === 'reviewer') env.clock = TIME + 600001;
+      return fetchMember(options);
+    };
+    if (phase === 'source') {
+      const { channels } = await read(env);
+      const messages = env.guild.channels.cache.get(channels.log).messages;
+      const fetchMessage = messages.fetch; let sourceReads = 0;
+      messages.fetch = async options => {
+        if (options.message && ++sourceReads === 2) env.clock = TIME + 600001;
+        return fetchMessage(options);
+      };
+    }
+    await run(env);
+    const record = await caseRecord(env);
+    assert.equal(record.stage, 'review', phase); assert.equal(record.notice, 'request_expired', phase);
+    assert.equal(record.timeoutAttempted, false, phase); assert.equal(record.timeoutUntil, null, phase);
+    assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0, phase);
+    await run(env);
+    assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0, phase + ' restart');
+  }
+});
+
+test('deadline crossing while persisting the attempt marker never sends a late timeout or clear', async t => {
+  const rename = fs.rename;
+  let observed = null;
+  t.mock.method(fs, 'rename', async (source, destination) => {
+    const result = await rename(source, destination);
+    if (observed && destination === path.join(observed.dataDir, 'server-guard.json')) {
+      const record = await caseRecord(observed);
+      if (record.action?.attempted) observed.clock = TIME + 600001;
+    }
+    return result;
+  });
+  for (const kind of ['timeout', 'clear']) {
+    const env = await environment(t); await post(env); await savePendingAction(env, kind);
+    env.clock = TIME + 599999; observed = env;
+    await run(env); observed = null;
+    const after = await caseRecord(env);
+    assert.equal(after.action, null, kind);
+    assert.equal(after.stage, kind === 'timeout' ? 'review' : 'expired', kind);
+    assert.equal(after.notice, kind === 'timeout' ? 'request_expired' : 'clear_expired', kind);
+    assert.equal(after.timeoutUntil, kind === 'timeout' ? null : TIME + 600000, kind);
+    assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0, kind);
+    await run(env);
+    assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0, kind + ' restart');
+  }
+});
+
+test('a lost retirement write remains conservative after the durable attempt marker', async t => {
+  const env = await environment(t); await post(env); await savePendingAction(env);
+  env.clock = TIME + 599999;
+  const rename = fs.rename; let markerSaved = false;
+  const replacement = t.mock.method(fs, 'rename', async (source, destination) => {
+    if (destination === path.join(env.dataDir, 'server-guard.json') && markerSaved) throw Object.assign(new Error('Disk unavailable'), { code: 'EIO' });
+    const result = await rename(source, destination);
+    if (destination === path.join(env.dataDir, 'server-guard.json') && (await caseRecord(env)).action?.attempted) {
+      markerSaved = true; env.clock = TIME + 600001;
+    }
+    return result;
+  });
+  assert.equal((await run(env)).status, 'pending');
+  assert.equal((await caseRecord(env)).action.attempted, true);
+  assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0);
+  replacement.mock.restore();
+  await run(env);
+  const after = await caseRecord(env);
+  assert.equal(after.stage, 'unconfirmed'); assert.equal(after.timeoutUntil, null);
+  assert.equal(after.timeoutActorId, null); assert.equal(after.timeoutAttempted, true);
+  await run(env);
+  assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0, 'A restart cannot infer that the saved attempted write was never sent.');
+});
+
+test('timeout expiry responses describe the saved outcome instead of claiming active moderation', async t => {
+  for (const phase of ['before-start', 'confirmation']) {
+    const env = await environment(t); await post(env);
+    const fetchMember = env.guild.members.fetch; let targetReads = 0;
+    env.guild.members.fetch = async options => {
+      if (options.user === USER && ++targetReads === (phase === 'before-start' ? 2 : 4)) env.clock = TIME + 600001;
+      return fetchMember(options);
+    };
+    const click = await interaction(env, 'timeout'); await act(env, click);
+    const response = JSON.stringify(click.responses);
+    if (phase === 'before-start') {
+      assert.match(response, /expired before it could start/); assert.doesNotMatch(response, /has been confirmed/);
+      assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0);
+    } else {
+      assert.match(response, /original timeout window has ended/); assert.doesNotMatch(response, /has been confirmed/);
+      const record = await caseRecord(env);
+      assert.equal(record.stage, 'expired'); assert.equal(record.timeoutUntil, TIME + 600000); assert.equal(record.timeoutActorId, ADMIN);
+      assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 1);
+    }
+  }
+});
+
+test('expired clear requests preserve confirmed ownership and never touch a later manual timeout', async t => {
+  for (const attempted of [false, true]) {
+    const env = await environment(t); await post(env);
+    await savePendingAction(env, 'clear', attempted);
+    env.clock = TIME + 600001; env.timeouts.set(USER, TIME + 1200000);
+    await run(env);
+    const after = await caseRecord(env);
+    assert.equal(after.stage, 'expired'); assert.equal(after.action, null);
+    assert.equal(after.timeoutUntil, TIME + 600000); assert.equal(after.timeoutActorId, ADMIN);
+    assert.equal(after.notice, attempted ? 'clear_unconfirmed' : 'clear_expired');
+    assert.match(caseText(after), attempted ? /result was not confirmed/ : /No clear request was sent/);
+    await run(env);
+    assert.equal(env.timeouts.get(USER), TIME + 1200000);
+    assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0);
+  }
+});
+
+test('an already inactive owned timeout is reported honestly without an unnecessary clear', async t => {
+  const env = await environment(t); await post(env);
+  await act(env, await interaction(env, 'timeout'));
+  const fetchMember = env.guild.members.fetch; let targetReads = 0;
+  env.guild.members.fetch = async options => {
+    if (options.user === USER && ++targetReads === 2) env.timeouts.delete(USER);
+    return fetchMember(options);
+  };
+  const click = await interaction(env, 'clear'); await act(env, click);
+  const after = await caseRecord(env);
+  assert.equal(after.stage, 'cleared'); assert.equal(after.notice, 'already_cleared');
+  assert.match(JSON.stringify(click.responses), /No clear request was needed or sent/);
   assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 1);
 });
 
@@ -491,6 +680,146 @@ test('restart cancels an unattempted moderation intent when the original reviewe
   env.members.get(ADMIN).permissions = P.Administrator;
   await run(env);
   assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0, 'Re-granting rights does not resume a cancelled action.');
+});
+
+test('revocation during the target preflight cancels unattempted timeout and clear intents before PATCH', async t => {
+  for (const kind of ['timeout', 'clear']) {
+    for (const revoked of ['permissions', 'departed']) {
+      const env = await environment(t); await post(env); await savePendingAction(env, kind);
+      const fetchMember = env.guild.members.fetch; let revokedOnce = false;
+      env.guild.members.fetch = async options => {
+        if (options.user === USER && !revokedOnce) {
+          revokedOnce = true;
+          if (revoked === 'permissions') env.members.get(ADMIN).permissions = 0n;
+          else env.members.delete(ADMIN);
+        }
+        return fetchMember(options);
+      };
+      await run(env);
+      const after = await caseRecord(env);
+      assert.equal(after.action, null); assert.equal(after.notice, 'reviewer_changed');
+      assert.equal(after.stage, kind === 'timeout' ? 'review' : 'timed_out');
+      assert.equal(after.timeoutUntil, kind === 'timeout' ? null : TIME + 600000);
+      assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0);
+      if (kind === 'clear') assert.equal(env.timeouts.get(USER), TIME + 600000);
+      env.members.set(ADMIN, { permissions: P.Administrator, position: 10 });
+      await run(env);
+      assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0, 'A later administrator grant cannot revive the cancelled request.');
+    }
+  }
+});
+
+test('uncertain reviewer reads preserve an unattempted action but cannot authorize a timeout', async t => {
+  const env = await environment(t); await post(env); await savePendingAction(env);
+  env.beforeRolesFetch = () => { throw Object.assign(new Error('Uncertain role response'), { code: 'ECONNRESET' }); };
+  assert.equal((await run(env)).code, 'GUARD_MEMBER_UNAVAILABLE');
+  assert.equal((await caseRecord(env)).action.attempted, false);
+  assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0);
+  env.clock = TIME + 600001;
+  await run(env);
+  assert.equal((await caseRecord(env)).notice, 'request_expired');
+  assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0);
+});
+
+test('the final target read protects manual timeouts appearing during fresh reviewer checks', async t => {
+  for (const kind of ['timeout', 'clear']) {
+    const env = await environment(t); await post(env); await savePendingAction(env, kind);
+    const manualUntil = kind === 'timeout' ? TIME + 600000 : TIME + 1200000;
+    env.beforeGuildFetch = () => { env.timeouts.set(USER, manualUntil); };
+    await run(env);
+    const after = await caseRecord(env);
+    assert.equal(after.action, null); assert.equal(after.notice, 'existing_timeout');
+    assert.equal(after.timeoutUntil, kind === 'timeout' ? null : TIME + 600000);
+    assert.equal(after.timeoutActorId, kind === 'timeout' ? null : ADMIN);
+    assert.equal(env.timeouts.get(USER), manualUntil);
+    assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0);
+    await run(env);
+    assert.equal(env.timeouts.get(USER), manualUntil);
+    assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0);
+  }
+});
+
+test('source privacy and deletion changes during reviewer reads prevent a new moderation write', async t => {
+  for (const change of ['public', 'deleted']) {
+    const env = await environment(t); await post(env); const before = await savePendingAction(env);
+    const state = await read(env); const log = env.guild.channels.cache.get(state.channels.log);
+    const fetchMember = env.guild.members.fetch;
+    env.guild.members.fetch = async options => {
+      if (options.user === ADMIN) {
+        if (change === 'public') log.permissionOverwrites.cache.get(GUILD).deny.remove(P.ViewChannel);
+        else log.messages.cache.delete(before.messageId);
+      }
+      return fetchMember(options);
+    };
+    const beforeEdits = env.mutations.filter(x => x.kind === 'edit' && x.channelId === log.id).length;
+    await run(env);
+    assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0, change);
+    assert.equal(env.mutations.filter(x => x.kind === 'edit' && x.channelId === log.id).length, beforeEdits, change);
+    assert.equal((await caseRecord(env)).action.attempted, false, change);
+    assert.equal((await caseRecord(env)).unavailable, change === 'deleted', change);
+    await run(env);
+    assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0, change + ' retry');
+  }
+});
+
+test('legacy completed cases keep their recorded decisions and confirmed timeouts expire without another PATCH', async t => {
+  for (const stage of ['review', 'dismissed', 'cleared', 'expired']) {
+    const env = await environment(t); await post(env);
+    const state = await read(env); const record = Object.values(state.cases)[0];
+    record.stage = stage;
+    if (['cleared', 'expired'].includes(stage)) {
+      record.timeoutAttempted = true; record.timeoutUntil = TIME + 600000; record.timeoutActorId = ADMIN;
+    }
+    await fs.writeFile(path.join(env.dataDir, 'server-guard.json'), JSON.stringify(state));
+    env.clock = TIME + 600001;
+    await run(env);
+    assert.deepEqual(await caseRecord(env), record, stage);
+    assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0, stage);
+  }
+  const env = await environment(t); await post(env); await act(env, await interaction(env, 'timeout'));
+  env.clock = TIME + 600001;
+  await run(env);
+  const expired = await caseRecord(env);
+  assert.equal(expired.stage, 'expired'); assert.equal(expired.notice, null);
+  assert.equal(expired.timeoutUntil, TIME + 600000); assert.equal(expired.timeoutActorId, ADMIN);
+  assert.equal(expired.requestUntil, undefined);
+  assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 1);
+});
+
+test('an unconfirmed record cannot also claim confirmed timeout ownership', async t => {
+  const env = await environment(t); await post(env); await savePendingAction(env, 'timeout', true);
+  env.clock = TIME + 600001; await run(env);
+  const state = await read(env); const record = Object.values(state.cases)[0];
+  assert.equal(record.stage, 'unconfirmed');
+  record.timeoutUntil = TIME + 600000; record.timeoutActorId = ADMIN;
+  const corrupt = JSON.stringify(state);
+  await fs.writeFile(path.join(env.dataDir, 'server-guard.json'), corrupt);
+  const before = env.mutations.length;
+  assert.equal((await run(env)).code, 'STATE_INVALID');
+  assert.equal(env.mutations.length, before);
+  assert.equal(await fs.readFile(path.join(env.dataDir, 'server-guard.json'), 'utf8'), corrupt);
+});
+
+test('damaged pending moderation intent cannot change its original deadline, decision or ownership', async t => {
+  const cases = [
+    { name: 'extended timeout', kind: 'timeout', damage: record => { record.action.until += 600000; } },
+    { name: 'clear deadline differs from owned timeout', kind: 'clear', damage: record => { record.action.until += 600000; } },
+    { name: 'dismissed decision with pending timeout', kind: 'timeout', damage: record => { record.stage = 'dismissed'; } },
+    { name: 'unconfirmed ownership for clear', kind: 'clear', damage: record => { record.stage = 'review'; } },
+    { name: 'changed reviewer binding', kind: 'timeout', damage: record => { record.lastActorId = USER2; } },
+    { name: 'changed interaction binding', kind: 'timeout', damage: (record, env) => { record.lastInteractionId = (++env.nextId).toString(); } },
+  ];
+  for (const scenario of cases) {
+    const env = await environment(t); await post(env); await savePendingAction(env, scenario.kind);
+    const saved = await read(env); const record = Object.values(saved.cases).at(-1);
+    scenario.damage(record, env);
+    const bytes = JSON.stringify(saved);
+    await fs.writeFile(path.join(env.dataDir, 'server-guard.json'), bytes);
+    const before = env.mutations.length;
+    assert.equal((await run(env)).code, 'STATE_INVALID', scenario.name);
+    assert.equal(env.mutations.length, before, scenario.name);
+    assert.equal(await fs.readFile(path.join(env.dataDir, 'server-guard.json'), 'utf8'), bytes, scenario.name);
+  }
 });
 
 test('lost successful moderation is still reconciled after its reviewer leaves, with no second write', async t => {

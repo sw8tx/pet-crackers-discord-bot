@@ -12,7 +12,7 @@ const {
 const { LEVEL_ROLES_VERSION, LEVEL_ROLES } = require('../bot/level-roles.cjs');
 const {
   LEVELING_VERSION, COMMANDS, levelForXp, xpForLevel, milestoneForLevel,
-  buildRank, buildLeaderboard, provisionLeveling, handleXpMessage, handleLevelInteraction,
+  buildRank, buildLeaderboard, provisionLeveling, handleXpMessage, handleLevelInteraction, readMemberProgress,
 } = require('../bot/leveling.cjs');
 
 const GUILD_ID = '100000000000000001';
@@ -656,4 +656,83 @@ test('slash commands acknowledge ephemerally before I/O, bind exact command/guil
   await handleLevelInteraction(elsewhere, options(env));
   assert.match(allText(elsewhere.trace[1][1]), /Use this command in the Pet Crackers server/);
   assert.equal(await handleLevelInteraction(interaction('help'), options(env)), false);
+});
+
+test('member progress exposes only one saved XP projection with exact next levels, milestones and cap', async t => {
+  const env = await environment(t); await seedXp(env, 105); await seedXp(env, 9999, {}, USER_2);
+  const progress = await readMemberProgress(env.client, { ...options(env), userId: USER_ID });
+  assert.deepEqual(progress, { guildId: GUILD_ID, userId: USER_ID, xp: 105, level: 1, levelStartXp: 100,
+    nextLevel: 2, nextLevelXp: 400, xpToNextLevel: 295, levelProgressPercent: 1,
+    earnedMilestone: 1, nextMilestone: 5, xpToNextMilestone: 2395, roleUpdatePending: false });
+  assert.equal(Object.isFrozen(progress), true);
+  assert.equal(JSON.stringify(progress).includes(USER_2), false);
+  assert.equal(progress.lastMessageId, undefined); assert.equal(progress.ownedRoleIds, undefined);
+
+  const newcomer = await readMemberProgress(env.client, { ...options(env), userId: '500000000000000099' });
+  assert.equal(newcomer.xp, 0); assert.equal(newcomer.level, 0); assert.equal(newcomer.xpToNextLevel, 100);
+  assert.equal(newcomer.earnedMilestone, null); assert.equal(newcomer.nextMilestone, 1);
+  await seedXp(env, 1_000_000);
+  const maximum = await readMemberProgress(env.client, { ...options(env), userId: USER_ID });
+  assert.equal(maximum.level, 100); assert.equal(maximum.levelProgressPercent, 100);
+  assert.equal(maximum.earnedMilestone, 100); assert.equal(maximum.nextMilestone, null);
+  assert.equal(maximum.nextLevel, null); assert.equal(maximum.nextLevelXp, null);
+  assert.equal(maximum.xpToNextLevel, null); assert.equal(maximum.xpToNextMilestone, null);
+});
+
+test('member progress never creates, repairs or resets missing, corrupt or foreign-bound XP data', async t => {
+  const env = await environment(t); await seedXp(env, 105); const valid = await readState(env);
+  const cases = [
+    { saved: null, code: 'LAYOUT_PENDING' },
+    { saved: '{broken', code: 'STATE_INVALID' },
+    { saved: JSON.stringify({ ...valid, guildId: OTHER_GUILD_ID }), code: 'GUILD_BINDING_CONFLICT' },
+    { saved: JSON.stringify({ ...valid, botId: USER_2 }), code: 'BOT_BINDING_CONFLICT' },
+    { saved: JSON.stringify({ ...valid, members: { [USER_ID]: { ...valid.members[USER_ID], xp: -1 } } }), code: 'STATE_INVALID' },
+  ];
+  const commands = env.commandMutations.length; const mutations = env.mutations.length;
+  for (const item of cases) {
+    if (item.saved === null) await fs.unlink(statePath(env)); else await fs.writeFile(statePath(env), item.saved);
+    await assert.rejects(() => readMemberProgress(env.client, { ...options(env), userId: USER_ID }), { code: item.code });
+    if (item.saved === null) await assert.rejects(() => fs.stat(statePath(env)), { code: 'ENOENT' });
+    else assert.equal(await fs.readFile(statePath(env), 'utf8'), item.saved);
+  }
+  for (const userId of [undefined, '../someone', BOT_ID]) {
+    await assert.rejects(() => readMemberProgress(env.client, { ...options(env), userId }), { code: 'STATE_INVALID' });
+  }
+  assert.equal(env.commandMutations.length, commands); assert.equal(env.mutations.length, mutations);
+});
+
+test('reading pending member progress performs no writes, Discord requests or role recovery', async t => {
+  const env = await environment(t);
+  await seedXp(env, 105, { roleWork: true, roleAttempt: { kind: 'add', roleId: env.roleIds[1], issuedAt: TIME },
+    nextRoleRetryAt: 0, roleFailures: 1 });
+  const before = await fs.readFile(statePath(env), 'utf8'); const roleFetches = env.roleFetches; const memberFetches = env.memberFetches;
+  const commandMutations = env.commandMutations.length; const channelFetches = env.channelFetches;
+  let writes = 0;
+  t.mock.method(fs, 'writeFile', async () => { writes++; throw new Error('A progress read cannot write.'); });
+  env.rolesError = new Error('No Discord reads are needed.'); env.memberError = env.rolesError; env.commandFetchError = env.rolesError;
+  const progress = await readMemberProgress(env.client, { ...options(env), userId: USER_ID });
+  assert.equal(progress.xp, 105); assert.equal(progress.roleUpdatePending, true);
+  assert.equal(writes, 0); assert.equal(await fs.readFile(statePath(env), 'utf8'), before);
+  assert.equal(env.roleFetches, roleFetches); assert.equal(env.memberFetches, memberFetches);
+  assert.equal(env.channelFetches, channelFetches); assert.equal(env.commandMutations.length, commandMutations);
+  assert.deepEqual(env.mutations, []);
+});
+
+test('member progress reads the saved XP while its role grant is waiting without joining the mutation queue', async t => {
+  const env = await environment(t); await seedXp(env, 90);
+  let release; let entered;
+  const started = new Promise(resolve => { entered = resolve; });
+  const held = new Promise(resolve => { release = resolve; });
+  env.beforeRoleMutation = async () => { entered(); await held; };
+  const earning = xp(env, message(env)); await started;
+  let deadline;
+  try {
+    const progress = await Promise.race([
+      readMemberProgress(env.client, { ...options(env), userId: USER_ID }),
+      new Promise((_, reject) => { deadline = setTimeout(() => reject(new Error('The saved projection waited behind role I/O.')), 1000); }),
+    ]);
+    assert.equal(progress.xp, 105); assert.equal(progress.roleUpdatePending, true);
+    assert.equal(env.mutations.length, 0);
+  } finally { clearTimeout(deadline); release(); await earning; }
+  assert.equal(env.mutations.length, 1);
 });

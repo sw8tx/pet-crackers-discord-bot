@@ -49,6 +49,22 @@ async function environment(t) {
   guild.client = client;
   const commands = new Collection();
   const env = { dir, guild, client, commands, time: TIME, mutations: [], messages: new Collection(), nextInteraction: 500000000000000000n, nextMessage: 600000000000000000n };
+  env.currentAdmin = true;
+  env.authorityReads = [];
+  const authorityRead = async stage => { env.authorityReads.push(stage); await env.authorityGuard?.(stage); };
+  const everyone = { id: GUILD, guild, permissions: new PermissionsBitField() };
+  guild.fetch = async () => { await authorityRead('guild'); return guild; };
+  guild.roles = { everyone, fetch: async () => {
+    await authorityRead('roles');
+    return new Collection([[GUILD, everyone]]);
+  } };
+  guild.members = { fetch: async options => {
+    assert.deepEqual(options, { user: ADMIN, force: true, cache: false });
+    await authorityRead('member');
+    if (env.authorityError) throw env.authorityError;
+    return { id: ADMIN, guild, user: { id: ADMIN, bot: false },
+      permissions: new PermissionsBitField(env.currentAdmin ? P.Administrator : 0n) };
+  } };
   let nextCommand = 700000000000000000n;
   env.addCommand = (data, id = (++nextCommand).toString()) => {
     const raw = ApplicationCommandManager.transformCommand(data);
@@ -140,7 +156,7 @@ async function permissionEnvironment(t) {
     if (env.rolesError) throw env.rolesError;
     return env.freshRoles;
   } };
-  env.guild.members = { me: { id: BOT, permissions: new PermissionsBitField() }, fetchMe: async options => {
+  env.guild.members = { ...env.guild.members, me: { id: BOT, permissions: new PermissionsBitField() }, fetchMe: async options => {
     assert.deepEqual(options, { force: true });
     env.permissionReads.push('member');
     await env.permissionGuard?.('member');
@@ -257,6 +273,49 @@ test('private dashboard acknowledges before local I/O and uses real SDK V2 compo
   const view = await readView(env);
   assert.equal(view.messageId, event.replyMessage.id);
   assert.equal(view.userId, ADMIN);
+});
+
+test('a queued dashboard checks current authority instead of the old interaction permission snapshot', async t => {
+  const env = await prepared(t);
+  await writeStatuses(env);
+  const event = interaction(env);
+  env.guild.ownerId = OTHER;
+  env.currentAdmin = false;
+  env.authorityGuard = async () => assert.equal(event.deferred, true);
+  await handle(env, event);
+  assert.match(responseText(event), /Only server administrators/);
+  assert.doesNotMatch(responseText(event), /Connected|XP & ranks/);
+  await assert.rejects(readView(env), { code: 'ENOENT' });
+  assert.deepEqual(env.authorityReads, ['guild', 'roles', 'member']);
+});
+
+test('administrator revocation during a permission probe withholds the new page and preserves the saved view', async t => {
+  const env = await permissionEnvironment(t);
+  await permissionFailure(env, 'support-desk-status.json');
+  await dashboard(env);
+  const before = await readView(env);
+  const messageBefore = clone(env.messages.get(before.messageId).components);
+  const event = refresh(env, before, { customId: PERMISSIONS_PREFIX + before.nonce });
+  env.permissionGuard = async stage => {
+    if (stage === env.layout.channelIds.support) {
+      env.guild.ownerId = OTHER;
+      env.currentAdmin = false;
+    }
+  };
+  await handle(env, event);
+  assert.match(responseText(event), /Only server administrators/);
+  assert.equal(event.calls.some(call => call.action === 'edit'), false);
+  assert.deepEqual(await readView(env), before);
+  assert.deepEqual(env.messages.get(before.messageId).components, messageBefore);
+});
+
+test('unavailable current administrator evidence exposes no dashboard, raw error or new view state', async t => {
+  const env = await prepared(t);
+  env.authorityError = new Error('PRIVATE_DISCORD_ERROR');
+  const event = await dashboard(env);
+  assert.match(responseText(event), /administrator access could not be verified/i);
+  assert.doesNotMatch(responseText(event), /PRIVATE_DISCORD_ERROR|Connected|XP & ranks/);
+  await assert.rejects(readView(env), { code: 'ENOENT' });
 });
 
 test('uncertain initial health acknowledgements never trigger another response or change the saved private view', async t => {
@@ -501,13 +560,14 @@ test('a replaced command identity cannot open a dashboard and unknown interactio
   assert.deepEqual(unknown.calls, []);
 });
 
-test('permission checks are explicitly opened inside the same private SDK view; Overview performs no extra Discord reads', async t => {
+test('permission checks are explicit; Overview only reads current administrator authority and never probes bot permissions', async t => {
   const env = await permissionEnvironment(t);
   await permissionFailure(env, 'support-desk-status.json');
   env.rolePermissions = new PermissionsBitField(PermissionsBitField.All & ~P.Administrator & ~P.ManageRoles);
   env.publicPermissions = new PermissionsBitField([P.ViewChannel, P.ReadMessageHistory]);
   const original = await dashboard(env);
-  assert.deepEqual(env.permissionReads, []);
+  assert.deepEqual(env.permissionReads, ['roles'], 'Overview still verifies the caller, without probing the bot or channels.');
+  env.permissionReads.length = 0;
   const view = await readView(env);
   const checks = refresh(env, view, { customId: PERMISSIONS_PREFIX + view.nonce });
   env.permissionGuard = async () => assert.equal(checks.deferred, true);
@@ -515,7 +575,7 @@ test('permission checks are explicitly opened inside the same private SDK view; 
   assert.equal(checks.calls[0].action, 'update-defer');
   assert.equal(checks.replyMessage.id, original.replyMessage.id);
   assert.equal((await readView(env)).page, 'permissions');
-  assert.deepEqual(env.permissionReads, ['roles', 'member', env.layout.channelIds.support]);
+  assert.deepEqual(env.permissionReads, ['roles', 'member', env.layout.channelIds.support, 'roles']);
   assert.match(responseText(checks), /Missing:\*\* Manage Roles/);
   assert.match(responseText(checks), /Missing: Send Messages/);
   assert.doesNotMatch(responseText(checks), /SECRET|Administrator access/);
@@ -526,7 +586,7 @@ test('permission checks are explicitly opened inside the same private SDK view; 
   assert.equal(back.replyMessage.id, original.replyMessage.id);
   assert.equal((await readView(env)).page, 'overview');
   assert.equal(env.messages.size, 1);
-  assert.equal(env.permissionReads.length, 3);
+  assert.equal(env.permissionReads.length, 5, 'Returning to Overview rechecks the caller but runs no bot permission probe.');
 });
 
 test('permission diagnostics deduplicate shared sources, share a bounded cache and never read private records', async t => {
@@ -640,6 +700,7 @@ test('permission page authorization and source checks run before fresh permissio
     const env = await permissionEnvironment(t);
     await permissionFailure(env, 'support-desk-status.json');
     await dashboard(env);
+    env.permissionReads.length = 0;
     const view = await readView(env);
     const event = refresh(env, view, { customId: PERMISSIONS_PREFIX + view.nonce });
     if (kind === 'actor') event.user = { id: OTHER, bot: false };
@@ -665,7 +726,8 @@ test('old refresh-only private views upgrade within their original binding and p
   await handle(env, migrated);
   assert.equal(migrated.replyMessage.id, oldMessage.id);
   assert.equal((await readView(env)).page, 'overview');
-  assert.deepEqual(env.permissionReads, []);
+  assert.deepEqual(env.permissionReads, ['roles', 'roles']);
+  env.permissionReads.length = 0;
   env.rolePermissions = new PermissionsBitField();
   env.publicPermissions = new PermissionsBitField();
   const snapshot = await permissionSnapshot(env);

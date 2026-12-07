@@ -8,6 +8,7 @@ const { dataDirectory, readJson, writeJson, lock, problem, safeCode, snowflake, 
   loadLayout, isOwnedMessage, fetchOwnedMessage, findOwnedMessage } = require('./community-core.cjs');
 const { GUARD_VERSION: VERSION, GUARD_IDS: IDS, caseIds, buildGuardPanel, buildGuardHelp, buildGuardCase, buildGuardStatus } = require('./guard-content.cjs');
 const { readEmojiIds } = require('./community-theme.cjs');
+const { assertCurrentAdministrator } = require('./admin-authority.cjs');
 
 const READ = P.ViewChannel | P.ReadMessageHistory;
 const THREADS = P.CreatePublicThreads | P.CreatePrivateThreads | P.SendMessagesInThreads;
@@ -56,19 +57,34 @@ function validateState(state, context) {
     if (!nonce(id) || !object(record) || record.nonce !== id || record.guildId !== state.guildId || record.trapId !== state.channels.trap ||
         !snowflake(record.userId) || !snowflake(record.firstMessageId) || !snowflake(record.lastMessageId) || !timestamp(record.createdAt) ||
         !timestamp(record.lastAt) || !Number.isSafeInteger(record.count) || record.count < 1 || record.count > 1_000_000 ||
-        !['review', 'dismissed', 'timed_out', 'cleared', 'expired'].includes(record.stage) ||
+        !['review', 'dismissed', 'timed_out', 'cleared', 'expired', 'unconfirmed'].includes(record.stage) ||
         !nullableId(record.messageId) || typeof record.messageAttempted !== 'boolean' || (record.messageId && !record.messageAttempted) ||
         typeof record.unavailable !== 'boolean' || (record.unavailable && !record.messageId) || typeof record.timeoutAttempted !== 'boolean' ||
         !nullableId(record.lastActorId) || !nullableId(record.lastInteractionId) ||
         (record.timeoutUntil !== null && !timestamp(record.timeoutUntil)) ||
         (record.timeoutActorId !== null && !snowflake(record.timeoutActorId)) ||
-        ![null, 'existing_timeout', 'uncertain', 'rejected', 'reviewer_changed'].includes(record.notice) ||
+        (record.requestUntil !== undefined && !timestamp(record.requestUntil)) ||
+        ![null, 'existing_timeout', 'uncertain', 'rejected', 'reviewer_changed', 'request_expired',
+          'uncertain_expired', 'clear_expired', 'clear_unconfirmed', 'already_cleared'].includes(record.notice) ||
         !Number.isSafeInteger(record.revision) || record.revision < 0 ||
         (record.renderedRevision !== null && (!Number.isSafeInteger(record.renderedRevision) || record.renderedRevision < 0 || record.renderedRevision > record.revision))) throw problem('STATE_INVALID');
     if (record.action !== null && (!object(record.action) || !['timeout', 'clear'].includes(record.action.kind) ||
         !snowflake(record.action.actorId) || !snowflake(record.action.interactionId) || !timestamp(record.action.at) ||
         !timestamp(record.action.until) || typeof record.action.attempted !== 'boolean')) throw problem('STATE_INVALID');
     if (['timed_out', 'cleared', 'expired'].includes(record.stage) && (!timestamp(record.timeoutUntil) || !snowflake(record.timeoutActorId))) throw problem('STATE_INVALID');
+    if (record.action !== null) {
+      const action = record.action;
+      // Recovery may resume a saved action, but damaged fields must never turn
+      // a completed decision into a new request or change its fixed deadline.
+      if (!record.messageId || !record.timeoutAttempted || action.actorId !== record.lastActorId ||
+          action.interactionId !== record.lastInteractionId || action.at >= action.until) throw problem('STATE_INVALID');
+      if (action.kind === 'timeout' && (record.stage !== 'review' || record.timeoutUntil !== null ||
+          record.timeoutActorId !== null || action.until !== Math.floor((action.at + TIMEOUT_MS) / 1000) * 1000)) throw problem('STATE_INVALID');
+      if (action.kind === 'clear' && (record.stage !== 'timed_out' || action.until !== record.timeoutUntil)) throw problem('STATE_INVALID');
+    }
+    if (record.stage === 'unconfirmed' && (record.action !== null || !record.timeoutAttempted ||
+        record.timeoutUntil !== null || record.timeoutActorId !== null || !timestamp(record.requestUntil) ||
+        record.notice !== 'uncertain_expired')) throw problem('STATE_INVALID');
   }
   return state;
 }
@@ -260,6 +276,9 @@ async function panel(dir, context, trap, options) {
 }
 async function renderCase(dir, context, record, log, options) {
   if (record.unavailable) return;
+  // Moderation and recovery may have waited on member reads since the original
+  // channel check. Never add review metadata to a log that became public.
+  log = (await getChannels(context)).log;
   const ids = caseIds(record.nonce);
   let message;
   try {
@@ -295,23 +314,11 @@ async function reviewerFor(context, id) {
   // Interaction permissions describe the original click, not necessarily the
   // member at the time a queued or recovered moderation action is performed.
   // Refresh ownership, roles and this one reviewer; no privileged intent is used.
-  if (!snowflake(id) || typeof context.guild.fetch !== 'function' || typeof context.guild.roles?.fetch !== 'function') throw problem('GUARD_MEMBER_UNAVAILABLE');
-  const guild = await context.guild.fetch();
-  if (guild?.id !== context.guild.id || !snowflake(guild.ownerId)) throw problem('GUARD_MEMBER_UNAVAILABLE');
-  const roles = await context.guild.roles.fetch();
-  if (!roles || typeof roles.entries !== 'function' || !roles.has?.(guild.id)) throw problem('GUARD_MEMBER_UNAVAILABLE');
-  for (const [roleId, role] of roles) {
-    if (!snowflake(roleId) || role?.id !== roleId || typeof role.permissions?.bitfield !== 'bigint' ||
-        role.permissions.bitfield < 0n || (role.guild?.id !== undefined && role.guild.id !== guild.id)) throw problem('GUARD_MEMBER_UNAVAILABLE');
-  }
-  let member;
-  try { member = await memberFor(context, id); }
+  try { return await assertCurrentAdministrator(context.guild, id); }
   catch (error) {
-    if (error?.code === 10007) throw problem('GUARD_ACTION_FORBIDDEN');
-    throw error;
+    if (error?.code === 'ADMIN_REQUIRED') throw problem('GUARD_ACTION_FORBIDDEN');
+    throw problem('GUARD_MEMBER_UNAVAILABLE');
   }
-  if (!admin(member, guild)) throw problem('GUARD_ACTION_FORBIDDEN');
-  return member;
 }
 async function memberFor(context, id, moderate = false) {
   const me = moderate ? await context.guild.members.fetchMe({ force: true }) : null;
@@ -331,48 +338,100 @@ function timeoutOf(member) {
   return value;
 }
 function update(record) { record.revision++; }
+async function actionSource(dir, context, record) {
+  const { log } = await getChannels(context);
+  try { await fetchOwnedMessage(log, record.messageId, context.botId, caseIds(record.nonce)); }
+  catch (error) {
+    if (error?.code === 'MESSAGE_UNAVAILABLE') { record.unavailable = true; await save(dir, context.state); }
+    throw error;
+  }
+}
+async function expireAction(dir, context, record, options, knownUnsent = false) {
+  const action = record.action;
+  if (!action || action.until > now(options)) return false;
+  if (action.kind === 'timeout') {
+    if (action.attempted && !knownUnsent) {
+      // An attempted write is not evidence that Discord applied it. Keep the
+      // requested deadline separate from confirmed timeout ownership.
+      record.stage = 'unconfirmed'; record.requestUntil = action.until;
+      record.notice = 'uncertain_expired';
+    } else {
+      record.stage = 'review'; record.timeoutAttempted = false;
+      record.notice = 'request_expired';
+    }
+  } else {
+    // This case already owns the original timeout. Its fixed window has ended,
+    // which says nothing about whether an earlier clear request succeeded.
+    record.stage = 'expired';
+    record.notice = action.attempted && !knownUnsent ? 'clear_unconfirmed' : 'clear_expired';
+  }
+  record.action = null; update(record); await save(dir, context.state); return true;
+}
+async function cancelUnattempted(dir, context, record, notice) {
+  if (record.action?.kind === 'timeout') record.timeoutAttempted = false;
+  record.action = null; record.notice = notice; update(record); await save(dir, context.state);
+}
+async function reconcileAction(dir, context, record, member, options) {
+  const action = record.action;
+  const at = now(options);
+  const current = timeoutOf(member);
+  if (action.kind === 'timeout' && action.attempted && current === action.until) {
+    record.stage = action.until <= at ? 'expired' : 'timed_out';
+    record.timeoutUntil = action.until; record.timeoutActorId = action.actorId;
+    record.action = null; record.notice = null; update(record); await save(dir, context.state); return true;
+  }
+  if (await expireAction(dir, context, record, options)) return true;
+  if (action.kind === 'clear' && (!current || current <= at)) {
+    record.stage = 'cleared'; record.action = null;
+    record.notice = action.attempted ? null : 'already_cleared';
+    update(record); await save(dir, context.state); return true;
+  }
+  if ((action.kind === 'timeout' && current && current > at) || (action.kind === 'clear' && current !== record.timeoutUntil)) {
+    if (!action.attempted) await cancelUnattempted(dir, context, record, 'existing_timeout');
+    else { record.action = null; record.notice = 'existing_timeout'; update(record); await save(dir, context.state); }
+    throw problem('GUARD_EXISTING_TIMEOUT');
+  }
+  return false;
+}
 async function resumeAction(dir, context, record, options) {
   const at = now(options);
   if (!record.action) {
     if (record.stage === 'timed_out' && record.timeoutUntil <= at) { record.stage = 'expired'; update(record); await save(dir, context.state); }
     return;
   }
-  const action = record.action;
   // A fixed absolute deadline never becomes a new ten-minute punishment on retry.
-  if (action.until <= at) {
-    record.stage = 'expired'; record.timeoutUntil = action.until; record.timeoutActorId ||= action.actorId;
-    record.action = null; record.notice = null; update(record); await save(dir, context.state); return;
-  }
+  if (await expireAction(dir, context, record, options)) return;
+  const action = record.action;
+  let member = await memberFor(context, record.userId, true);
+  if (await reconcileAction(dir, context, record, member, options)) return;
   if (!action.attempted) {
     try { await reviewerFor(context, action.actorId); }
     catch (error) {
       if (error?.code === 'GUARD_ACTION_FORBIDDEN') {
         // A definite authorization loss cancels only the not-yet-attempted
         // intent. A later role grant must not silently revive this request.
-        record.action = null; record.notice = 'reviewer_changed';
-        if (action.kind === 'timeout') record.timeoutAttempted = false;
-        update(record); await save(dir, context.state);
+        await cancelUnattempted(dir, context, record, 'reviewer_changed');
       }
       throw error;
     }
-  }
-  let member = await memberFor(context, record.userId, true);
-  const current = timeoutOf(member);
-  if (action.kind === 'timeout' && action.attempted && current === action.until) {
-    record.stage = 'timed_out'; record.timeoutUntil = action.until; record.timeoutActorId = action.actorId;
-    record.action = null; record.notice = null; update(record); await save(dir, context.state); return;
-  }
-  if (action.kind === 'clear' && (!current || current <= at)) {
-    record.stage = 'cleared'; record.action = null; record.notice = null; update(record); await save(dir, context.state); return;
-  }
-  if ((action.kind === 'timeout' && current && current > at) || (action.kind === 'clear' && current !== record.timeoutUntil)) {
-    record.action = null; record.notice = 'existing_timeout'; update(record); await save(dir, context.state); throw problem('GUARD_EXISTING_TIMEOUT');
+    if (await expireAction(dir, context, record, options)) return;
+    await actionSource(dir, context, record);
+    if (await expireAction(dir, context, record, options)) return;
+    // A bounded second target read protects against another moderator's change
+    // during the reviewer/source checks. Discord provides no atomic conditional
+    // PATCH across these separate resources; do not loop or promise atomicity.
+    member = await memberFor(context, record.userId, true);
+    if (await reconcileAction(dir, context, record, member, options)) return;
   }
   if (action.attempted) {
     record.notice = 'uncertain'; update(record); await save(dir, context.state); throw problem('GUARD_TIMEOUT_UNCERTAIN');
   }
+  if (await expireAction(dir, context, record, options)) return;
   action.attempted = true;
   await save(dir, context.state);
+  // No request has been sent yet in this invocation. If persistence used up the
+  // remaining window, safely retire this marker instead of sending a late PATCH.
+  if (action.until <= now(options)) { await expireAction(dir, context, record, options, true); return; }
   try { await member.disableCommunicationUntil(action.kind === 'timeout' ? action.until : null, 'Pet Crackers safety review by ' + action.actorId); }
   catch (error) {
     if (rejected(error)) {
@@ -386,10 +445,12 @@ async function resumeAction(dir, context, record, options) {
   // member object. If this read fails, the persisted intent recovers next poll.
   member = await memberFor(context, record.userId, true);
   const after = timeoutOf(member);
-  if (action.kind === 'timeout' ? after !== action.until : after && after > at) {
+  const checkedAt = now(options);
+  if (action.kind === 'timeout' ? after !== action.until : after && after > checkedAt) {
+    if (await expireAction(dir, context, record, options)) return;
     record.notice = 'uncertain'; update(record); await save(dir, context.state); throw problem('GUARD_TIMEOUT_UNCERTAIN');
   }
-  record.stage = action.kind === 'timeout' ? 'timed_out' : 'cleared';
+  record.stage = action.until <= checkedAt ? 'expired' : action.kind === 'timeout' ? 'timed_out' : 'cleared';
   if (action.kind === 'timeout') { record.timeoutUntil = action.until; record.timeoutActorId = action.actorId; }
   record.action = null; record.notice = null; update(record); await save(dir, context.state);
 }
@@ -493,6 +554,16 @@ async function answer(interaction, value) {
   if (interaction.deferred) { payload.flags = MessageFlags.IsComponentsV2; await interaction.editReply(payload); }
   else await interaction.reply(payload);
 }
+function actionResult(name, record) {
+  if (name === 'dismiss') return 'Case dismissed. No moderation action was applied.';
+  if (record.notice === 'request_expired') return 'The timeout request expired before it could start. No timeout was sent. An administrator can review the case again.';
+  if (record.stage === 'unconfirmed') return 'The timeout request’s time window has ended. Its result could not be confirmed, and it will not be sent again.';
+  if (record.notice === 'clear_expired') return 'The original timeout window ended before the clear request could start. No clear request was sent.';
+  if (record.notice === 'clear_unconfirmed') return 'The original timeout window has ended. The earlier clear request’s result was not confirmed, and it will not be sent again.';
+  if (record.stage === 'expired') return 'This case’s original timeout window has ended.';
+  if (record.notice === 'already_cleared') return 'This case’s timeout is already inactive. No clear request was needed or sent.';
+  return name === 'timeout' ? 'This case’s timeout has been confirmed. Its original expiry has not changed.' : 'This case’s timeout has been cleared.';
+}
 async function handleGuardInteraction(interaction, options = {}) {
   const id = interaction?.customId;
   if (!interaction?.isButton?.() || typeof id !== 'string' || !id.startsWith('pc:guard:') ||
@@ -525,6 +596,7 @@ async function handleGuardInteraction(interaction, options = {}) {
       if (record.lastInteractionId && BigInt(interaction.id) <= BigInt(record.lastInteractionId)) { await answer(interaction, 'This review action was already handled.'); return; }
       if (record.action) throw problem('GUARD_ACTION_PENDING');
       await reviewerFor(context, interaction.user.id);
+      await actionSource(dir, context, record);
       const at = now(options);
       if (action.name === 'dismiss') {
         if (record.stage !== 'review') throw problem('GUARD_ACTION_ALREADY_USED');
@@ -539,11 +611,13 @@ async function handleGuardInteraction(interaction, options = {}) {
         // Discord's timestamp serialization, without extending the duration.
         record.action = { kind: 'timeout', actorId: interaction.user.id, interactionId: interaction.id, at,
           until: Math.floor((at + TIMEOUT_MS) / 1000) * 1000, attempted: false };
+        record.notice = null;
       } else {
         if (record.stage !== 'timed_out' || !record.timeoutUntil || record.timeoutUntil <= at) throw problem('GUARD_ACTION_ALREADY_USED');
         const member = await memberFor(context, record.userId, true);
         if (timeoutOf(member) !== record.timeoutUntil) throw problem('GUARD_EXISTING_TIMEOUT');
         record.action = { kind: 'clear', actorId: interaction.user.id, interactionId: interaction.id, at, until: record.timeoutUntil, attempted: false };
+        record.notice = null;
       }
       record.lastActorId = interaction.user.id; record.lastInteractionId = interaction.id; update(record);
       await save(dir, state);
@@ -552,8 +626,7 @@ async function handleGuardInteraction(interaction, options = {}) {
       catch (error) { actionError = error; }
       await renderCase(dir, context, record, channels.log, options);
       if (actionError) throw actionError;
-      await answer(interaction, action.name === 'dismiss' ? 'Case dismissed. No moderation action was applied.'
-        : action.name === 'timeout' ? 'The fixed ten-minute timeout has been confirmed.' : 'This case’s timeout has been cleared.');
+      await answer(interaction, actionResult(action.name, record));
     });
   } catch (error) {
     if (!acknowledgementConfirmed) return true;

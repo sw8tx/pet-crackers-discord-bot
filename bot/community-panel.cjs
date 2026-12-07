@@ -5,6 +5,7 @@ const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
 const { getConfiguredGame } = require('./game-stats.cjs');
+const { readEmojiIds } = require('./community-theme.cjs');
 const { ChannelType, PermissionFlagsBits: P, MessageFlags, MessageFlagsBitField } = require('discord.js');
 const {
   PANEL_VERSION, CUSTOM_ID_PREFIX, TOPICS, buildWelcomePanel, buildInfoReply,
@@ -116,22 +117,6 @@ function isOwnedPanel(message, botId) {
     return ids.length === EXPECTED_BUTTONS.size && new Set(ids).size === EXPECTED_BUTTONS.size &&
       ids.every(id => EXPECTED_BUTTONS.has(id));
   } catch { return false; }
-}
-
-async function readEmojiIds(dataDir, guild) {
-  // The icon pack is optional. A missing, incomplete or invalid icon state never blocks this panel.
-  try {
-    const state = await readJson(path.join(dataDir, 'emoji-import.json'));
-    if (!state || state.schema !== 1 || state.guildId !== guild.id || !isObject(state.items)) return {};
-    const result = {};
-    for (const [name, item] of Object.entries(state.items)) {
-      if (!/^pc_[a-z0-9_]{1,29}$/.test(name) || !isObject(item) || !isSnowflake(item.id)) continue;
-      const current = guild.emojis?.cache?.get(item.id);
-      if (!current || current.available === false || current.animated || current.managed || current.name !== name) continue;
-      result[name] = item.id;
-    }
-    return result;
-  } catch { return {}; }
 }
 
 async function findExistingPanel(channel, botId) {

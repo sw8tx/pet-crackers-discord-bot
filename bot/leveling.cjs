@@ -61,6 +61,20 @@ function xpForLevel(level) {
   return 100 * level ** 2;
 }
 function milestoneForLevel(level) { return MILESTONES.findLast(value => value <= level) ?? null; }
+function progressForXp(xp) {
+  const level = levelForXp(xp);
+  const levelStartXp = xpForLevel(level);
+  const nextLevel = level === MAX_LEVEL ? null : level + 1;
+  const nextLevelXp = nextLevel === null ? null : xpForLevel(nextLevel);
+  const nextMilestone = MILESTONES.find(value => value > level) ?? null;
+  return {
+    xp, level, levelStartXp, nextLevel, nextLevelXp,
+    xpToNextLevel: nextLevelXp === null ? null : nextLevelXp - xp,
+    levelProgressPercent: nextLevelXp === null ? 100 : Math.floor(100 * (xp - levelStartXp) / (nextLevelXp - levelStartXp)),
+    earnedMilestone: milestoneForLevel(level), nextMilestone,
+    xpToNextMilestone: nextMilestone === null ? null : xpForLevel(nextMilestone) - xp,
+  };
+}
 function filename(dir) { return path.join(dir, 'leveling.json'); }
 function blankMember() {
   return { xp: 0, lastMessageId: null, lastAwardAt: 0, ownedRoleIds: [], roleAttempt: null, roleWork: false, nextRoleRetryAt: 0, roleFailures: 0 };
@@ -106,6 +120,18 @@ async function getState(dir, context, timestamp, create = false) {
   const state = newState(context, timestamp);
   await saveState(dir, state);
   return state;
+}
+async function readMemberProgress(client, options = {}) {
+  const userId = options.userId;
+  if (!snowflake(userId) || userId === client.user?.id) throw problem('STATE_INVALID');
+  const dir = dataDirectory(options);
+  const context = await loadLayout(client, dir);
+  // Read an atomic saved snapshot without joining a network-bound XP/role
+  // queue. Never initialize state, register commands or reconcile roles here.
+  const state = await getState(dir, context, 0);
+  const member = state.members[userId];
+  return Object.freeze({ guildId: state.guildId, userId,
+    ...progressForXp(member?.xp ?? 0), roleUpdatePending: member?.roleWork ?? false });
 }
 
 function sorted(value) {
@@ -380,18 +406,15 @@ function response(components) {
 }
 function number(value) { return value.toLocaleString('en-US'); }
 function buildRank(userId, xp, channels = {}) {
-  const level = levelForXp(xp);
-  const milestone = milestoneForLevel(level);
-  const nextMilestone = MILESTONES.find(value => value > level);
-  const nextXp = level === MAX_LEVEL ? MAX_XP : xpForLevel(level + 1);
-  const baseXp = xpForLevel(level);
-  const filled = level === MAX_LEVEL ? 10 : Math.floor(10 * (xp - baseXp) / (nextXp - baseXp));
+  const progress = progressForXp(xp);
+  const { level, earnedMilestone: milestone, nextMilestone } = progress;
+  const filled = Math.floor(progress.levelProgressPercent / 10);
   const bar = '▰'.repeat(filled) + '▱'.repeat(10 - filled);
   return response([
     text('## 🌟 Community Rank'),
-    text(`<@${userId}>\n**Level ${level}** · **${number(xp)} XP**\n${bar}\n${level === MAX_LEVEL ? 'Maximum level reached — amazing dedication!' : `${number(nextXp - xp)} XP until Level ${level + 1}.`}`),
+    text(`<@${userId}>\n**Level ${level}** · **${number(xp)} XP**\n${bar}\n${level === MAX_LEVEL ? 'Maximum level reached — amazing dedication!' : `${number(progress.xpToNextLevel)} XP until Level ${progress.nextLevel}.`}`),
     separator(),
-    text(`🏅 **Earned milestone:** ${milestone === null ? 'Your first milestone is Level 1.' : `Level ${milestone}`}\n${nextMilestone ? `🎯 **Next milestone:** Level ${nextMilestone} · ${number(xpForLevel(nextMilestone) - xp)} XP to go.` : '💎 You have reached every level milestone.'}`),
+    text(`🏅 **Earned milestone:** ${milestone === null ? 'Your first milestone is Level 1.' : `Level ${milestone}`}\n${nextMilestone ? `🎯 **Next milestone:** Level ${nextMilestone} · ${number(progress.xpToNextMilestone)} XP to go.` : '💎 You have reached every level milestone.'}`),
     text(`-# Earn 15 XP per eligible message in ${snowflake(channels.general) ? `<#${channels.general}>` : 'general'} or ${snowflake(channels.media) ? `<#${channels.media}>` : 'media'}, at most once per minute. Discord community levels are separate from in-game progress.`),
   ]);
 }
@@ -436,5 +459,5 @@ async function handleLevelInteraction(interaction, options = {}) {
 module.exports = {
   LEVELING_VERSION, XP_PER_MESSAGE, XP_COOLDOWN_MS, COMMANDS,
   levelForXp, xpForLevel, milestoneForLevel, buildRank, buildLeaderboard,
-  provisionLeveling, handleXpMessage, handleLevelInteraction,
+  provisionLeveling, handleXpMessage, handleLevelInteraction, readMemberProgress,
 };

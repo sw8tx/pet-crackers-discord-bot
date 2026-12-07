@@ -67,6 +67,75 @@ function buildRolePicker({ nonce, selected = [], emojiIds = {} }) {
 function buildMemberStatus(content, emojiIds = {}) {
   return message([text('## ' + icon(emojiIds, 'pc_paw', '🐾') + ' Community Profile'), text(content)], true);
 }
+function safeRoleName(value) {
+  let output = '';
+  const cleaned = value.replace(/[\u0000-\u001F\u007F\u202A-\u202E\u2066-\u2069]/g, ' ').replace(/\s+/g, ' ').trim();
+  for (const point of cleaned) {
+    const escaped = /[\\`*_{}\[\]()#+.!|>~-]/.test(point) ? '\\' + point : /[@<]/.test(point) ? point + '\u200B' : point;
+    if (output.length + escaped.length > 80) return output + '…';
+    output += escaped;
+  }
+  return output || 'Unnamed role';
+}
+function buildMemberProfile({ userId, progress = null, roles = null, rulesReadAt = null, pending = null, channels = {}, emojiIds = {} }) {
+  if (!/^[0-9]{16,22}$/.test(userId) || (progress !== null && progress.userId !== userId) ||
+      (roles !== null && (!Array.isArray(roles) || roles.length !== ROLE_SPECS.length ||
+        new Set(roles.map(role => role.key)).size !== ROLE_SPECS.length ||
+        roles.some(role => !ROLE_SPECS.some(spec => spec.key === role.key) || typeof role.name !== 'string' ||
+          !['held', 'not-held', 'missing', 'not-configured'].includes(role.state) || typeof role.changed !== 'boolean')))) {
+    throw new TypeError('Invalid member profile projection.');
+  }
+  const i = (name, fallback) => icon(emojiIds, name, fallback);
+  const number = value => value.toLocaleString('en-US');
+  const parts = [text('## ' + i('pc_paw', '🐾') + ' Your Community Profile'), text(`<@${userId}>`)];
+  if (progress === null) parts.push(text(`${i('pc_star', '⭐')} **Community XP**\nYour saved progress is unavailable right now. Try My Profile or **/rank** again shortly.`));
+  else {
+    const filled = Math.floor(progress.levelProgressPercent / 10);
+    const bar = '▰'.repeat(filled) + '▱'.repeat(10 - filled);
+    parts.push(text(`${i('pc_star', '⭐')} **Community Progress**\n**Level ${progress.level}** · **${number(progress.xp)} XP**\n${bar}\n`
+      + (progress.nextLevel === null ? 'Maximum level reached — all seven level milestones earned.'
+        : `${number(progress.xpToNextLevel)} XP until **Level ${progress.nextLevel}** · ${progress.levelProgressPercent}% of this level completed.`)),
+    text(`${i('pc_trophy', '🏆')} **Earned milestone:** ${progress.earnedMilestone === null ? 'None yet' : `Level ${progress.earnedMilestone}`}\n`
+      + (progress.nextMilestone === null ? 'Every community level milestone is complete.'
+        : `**Next role milestone:** Level ${progress.nextMilestone} · ${number(progress.xpToNextMilestone)} XP to go.`)
+      + (progress.roleUpdatePending ? '\n⏳ A level role update is waiting to finish. Your XP is already saved.' : '')));
+  }
+  parts.push(sep());
+  const byKey = new Map((roles || []).map(role => [role.key, role]));
+  const roleLine = (row, alwaysStatus = false) => {
+    const spec = ROLE_SPECS.find(item => item.key === row.key);
+    const prefix = i(spec.icon, spec.fallback) + ' **';
+    if (row.state === 'not-configured') return prefix + spec.name + '** — not set up yet';
+    if (row.state === 'missing') return prefix + spec.name + '** — no longer available';
+    return prefix + safeRoleName(row.name) + '**'
+      + (alwaysStatus || row.state === 'not-held' ? (row.state === 'held' ? ' · Held' : ' · Not currently held') : '')
+      + (row.name !== spec.name ? ` (renamed from ${spec.name})` : row.changed ? ' (configuration changed)' : '');
+  };
+  parts.push(text(`${i('pc_book', '📖')} **Community Badge & Rules**\n`
+    + (roles === null ? 'Current badge status is unavailable.' : roleLine(byKey.get('member'), true))
+    + '\n**Rules acknowledgement:** ' + (rulesReadAt === null ? 'Not marked as read yet.' : `<t:${Math.floor(rulesReadAt / 1000)}:D>`)));
+  if (roles === null) parts.push(text(`${i('pc_bell', '🔔')} **Current Community Roles**\nYour current roles could not be verified. Try again shortly.`));
+  else {
+    const group = (keys, empty) => {
+      const current = keys.map(key => byKey.get(key)).filter(role => role.state !== 'not-held' || role.changed);
+      return current.length ? current.map(role => roleLine(role)).join('\n') : empty;
+    };
+    parts.push(text(`${i('pc_bell', '🔔')} **Current Notification Roles**\n`
+      + group(['updates', 'giveaways', 'playtests', 'events'], 'No notification roles currently held.')),
+    text(`${i('pc_cracker', '🖥️')} **Current Platform Roles**\n`
+      + group(['pc', 'mobile', 'console'], 'No platform roles currently held.')));
+  }
+  if (pending) {
+    const choice = SELECTABLE.filter(spec => pending.selection.includes(spec.key)).map(spec => spec.name).join(' · ') || 'None — opt out of notification and platform roles';
+    parts.push(sep(), text(`${i('pc_refresh', '🔄')} **Saved Change Pending**\n`
+      + (pending.kind === 'rules' ? 'Your rule acknowledgement is saved and waiting for the Community Member badge.'
+        : '**Your requested selection:** ' + choice)
+      + '\nThis saved change will retry automatically. The roles above show your current membership.'));
+  }
+  if (roles?.some(role => role.changed || role.state === 'missing')) parts.push(text('-# Ask the team to check changed or missing roles before changing your selection.'));
+  parts.push(sep(), text(`-# Earn 15 XP per eligible message in ${channel(channels, 'general')} or ${channel(channels, 'media')}, at most once per minute. Discord levels are separate from in-game progress.\nUse **Choose Roles** in ${channel(channels, 'welcome')} to update your preferences.`));
+  return message(parts, true);
+}
 function buildServerGuide({ channels = {}, emojiIds = {} } = {}) {
   const i = (name, fallback) => icon(emojiIds, name, fallback);
   return message([
@@ -96,4 +165,4 @@ function buildIconGuide(emojiIds = {}) {
   ], true);
 }
 
-module.exports = { HUB_VERSION, HUB_IDS, ROLE_SPECS, SELECTABLE, buildMemberHub, buildRolePicker, buildMemberStatus, buildServerGuide, buildIconGuide };
+module.exports = { HUB_VERSION, HUB_IDS, ROLE_SPECS, SELECTABLE, buildMemberHub, buildRolePicker, buildMemberStatus, buildMemberProfile, buildServerGuide, buildIconGuide };

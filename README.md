@@ -4,6 +4,16 @@ Status: **🐾 Playing Pet Crackers**
 
 Dieses neue Projekt verbindet den Bot mit einem automatischen Updater. Der Discord-Token wird einmal auf deinem Windows-PC hinterlegt und bleibt bei Code-Updates erhalten. Für Updates ist kein GitHub-Token erforderlich.
 
+## Mitgliederprofil und verlässliche Schutzfälle · 2026.12.08.1
+
+- **My Profile:** Zeigt die eigenen gespeicherten XP, das aktuelle Level, den Fortschritt zum nächsten Level und zur nächsten Meilenstein-Rolle. Tatsächlich vorhandene Rollen, Benachrichtigungen, Plattformen und noch ausstehende Auswahländerungen stehen getrennt. Umbenannte oder manuell entfernte Rollen werden ehrlich angezeigt. Der Aufruf vergibt keine XP und ändert keine Rollen.
+- **Honeypot-Prüffälle:** Ein nicht gesendeter Timeout kehrt zur Team-Prüfung zurück. Ein gesendeter, aber nicht bestätigter Timeout bleibt ausdrücklich unbestätigt und wird nicht erneut gesendet. Ein bestätigter Timeout behält seine ursprüngliche Frist. Beschädigte Fristen oder widersprüchliche gespeicherte Entscheidungen führen zu keiner Moderationsaktion.
+- **Spätere Spielverbindung:** `Connect Game` prüft aktuelle Rechte, Nachricht, Kanal und Formular auch nach dem Roblox-Abruf. Neue Formulare und andere Administratoren teilen eine gespeicherte Begrenzung von einem Verbindungsversuch je zwei Minuten. Normale automatische und manuelle Statistikabrufe teilen ihre eigene Zweiminutenfrist; eine Roblox-Sperre pausiert beide zusammen. Fehlversuche erhalten das bisherige Spiel und seine letzten Werte.
+- **Private Diagnose:** `/server-status` prüft die aktuellen Administratorrechte vor jeder neuen Ansicht, auch nach langsamen Berechtigungsprüfungen. Entzogene oder nicht überprüfbare Rechte liefern keine neue Diagnoseansicht.
+- **Rules-Icons:** Rollenbeschränkte oder nicht zum gespeicherten Icon-Pack passende Emojis werden auch im bisherigen Rules-Panel durch normale Emojis ersetzt. Die bestehende Nachricht, das alte transparente Banner und die Darstellung ohne Kartenhintergrund bleiben erhalten.
+
+Das Spiel bleibt ohne echte Place-ID **Coming Soon**. Diese Bot-Funktionen benötigen keine neue Launcher-Installation und keine erneute Token-Eingabe.
+
 ## Support-Aktivität und nachvollziehbare Team-Entscheidungen · 2026.12.07.16
 
 - **Support-Tickets:** `Request Info` und `Add Details` öffnen kurze private Formulare. Die Übersicht zeigt, ob eine Antwort vom Mitglied oder vom Team aussteht. `Ticket History` enthält die vollständige ursprüngliche Anfrage und jede über die Ticket-Buttons gespeicherte Aktion, seitenweise und nur für berechtigte Personen. Nachrichten und Anhänge bleiben im privaten Kanal erhalten.

@@ -8,6 +8,7 @@ const {
   loadLayout, getPublicChannel, isOwnedMessage, fetchOwnedMessage, ensurePublicPanel,
 } = require('./community-core.cjs');
 const { readEmojiIds } = require('./community-theme.cjs');
+const { assertCurrentAdministrator } = require('./admin-authority.cjs');
 const {
   GAME_STATS_VERSION: VERSION, GAME_STATS_IDS: IDS, CLOCK_SKEW_TOLERANCE_MS, buildGameStatsPanel, buildGameStatsReply,
   buildStatsAbout, buildConnectGameModal, buildStatsNotice, buildGameLink,
@@ -15,12 +16,14 @@ const {
 
 const PANEL_IDS = [IDS.refresh, IDS.about, IDS.connect, IDS.visit];
 const REFRESH_MS = 120000;
+const MAX_BACKOFF_MS = 15 * 60 * 1000;
 const FORM_TTL = 15 * 60 * 1000;
 const MAX_RESPONSE_BYTES = 128 * 1024;
 const FETCH_TIMEOUT_MS = 10000;
 const EXTRA_CODES = ['GAME_LINK_INVALID', 'GAME_NOT_AVAILABLE', 'GAME_DATA_INVALID', 'GAME_BINDING_CHANGED',
   'ROBLOX_UNAVAILABLE', 'ROBLOX_RATE_LIMITED', 'ROBLOX_RESPONSE_TOO_LARGE', 'ROBLOX_RESPONSE_INVALID',
-  'ROBLOX_TIMEOUT', 'FORM_INVALID', 'FORM_EXPIRED', 'ACTION_FORBIDDEN', 'CONFIG_CHANGED'];
+  'ROBLOX_TIMEOUT', 'FORM_INVALID', 'FORM_EXPIRED', 'ACTION_FORBIDDEN', 'CONFIG_CHANGED',
+  'CONNECT_RATE_LIMITED', 'ADMIN_REQUIRED', 'ADMIN_STATE_UNCERTAIN'];
 const statePath = dir => path.join(dir, 'game-stats.json');
 const panelPath = dir => path.join(dir, 'game-stats-panel.json');
 const stateLock = dir => dir + ':game-stats-state';
@@ -52,6 +55,61 @@ function validateConfig(config) {
   return config;
 }
 function validMetric(value, nullable = false) { return (nullable && value === null) || (Number.isSafeInteger(value) && value >= 0); }
+function backoff(failures) { return Math.min(MAX_BACKOFF_MS, REFRESH_MS * 2 ** (failures - 1)); }
+function deadline(at, duration) {
+  const result = at + duration;
+  if (!timestamp(result)) throw problem('STATE_INVALID');
+  return result;
+}
+function emptyRequestBudget() {
+  return { schema: 1, connectAttemptAt: null, connectNextAt: 0, rateLimitedAt: null, rateLimitUntil: 0, rateLimitFailures: 0 };
+}
+function validateRequestBudget(budget) {
+  const keys = ['schema', 'connectAttemptAt', 'connectNextAt', 'rateLimitedAt', 'rateLimitUntil', 'rateLimitFailures'];
+  if (!object(budget) || Object.keys(budget).length !== keys.length || !keys.every(key => Object.hasOwn(budget, key)) ||
+      budget.schema !== 1 || (budget.connectAttemptAt !== null && !timestamp(budget.connectAttemptAt)) ||
+      !timestamp(budget.connectNextAt) || (budget.rateLimitedAt !== null && !timestamp(budget.rateLimitedAt)) ||
+      !timestamp(budget.rateLimitUntil) || !Number.isInteger(budget.rateLimitFailures) ||
+      budget.rateLimitFailures < 0 || budget.rateLimitFailures > 6) throw problem('STATE_INVALID');
+  if (budget.connectAttemptAt === null ? budget.connectNextAt !== 0
+    : budget.connectNextAt !== deadline(budget.connectAttemptAt, REFRESH_MS)) throw problem('STATE_INVALID');
+  if (budget.rateLimitFailures === 0 ? budget.rateLimitedAt !== null || budget.rateLimitUntil !== 0
+    : budget.rateLimitedAt === null || budget.rateLimitUntil !== deadline(budget.rateLimitedAt, backoff(budget.rateLimitFailures))) {
+    throw problem('STATE_INVALID');
+  }
+  return budget;
+}
+function requestBudget(state) { return state.requestBudget || emptyRequestBudget(); }
+function rebaseRequestBudget(state, at) {
+  if (!state.requestBudget) return false;
+  const budget = state.requestBudget;
+  let changed = false;
+  // Rebase a corrected clock once, but retain the remaining gate instead of
+  // turning every new form into another allowed request from the old future.
+  if (budget.connectAttemptAt !== null && at + CLOCK_SKEW_TOLERANCE_MS < budget.connectAttemptAt) {
+    budget.connectAttemptAt = at;
+    budget.connectNextAt = deadline(at, REFRESH_MS);
+    changed = true;
+  }
+  if (budget.rateLimitedAt !== null && at + CLOCK_SKEW_TOLERANCE_MS < budget.rateLimitedAt) {
+    budget.rateLimitedAt = at;
+    budget.rateLimitUntil = deadline(at, backoff(budget.rateLimitFailures));
+    changed = true;
+  }
+  return changed;
+}
+function recordRateLimit(state, at) {
+  const budget = state.requestBudget = requestBudget(state);
+  budget.rateLimitFailures = Math.min(6, budget.rateLimitFailures + 1);
+  budget.rateLimitedAt = at;
+  budget.rateLimitUntil = deadline(at, backoff(budget.rateLimitFailures));
+}
+function clearRateLimit(state) {
+  if (!state.requestBudget) return;
+  state.requestBudget.rateLimitedAt = null;
+  state.requestBudget.rateLimitUntil = 0;
+  state.requestBudget.rateLimitFailures = 0;
+}
 function validateSnapshot(snapshot, config) {
   if (!object(snapshot) || snapshot.universeId !== config.universeId || snapshot.rootPlaceId !== config.rootPlaceId ||
       typeof snapshot.name !== 'string' || !snapshot.name.trim() || snapshot.name.length > 200 ||
@@ -74,6 +132,9 @@ function validateState(state, context) {
     validateSnapshot(state.snapshot, state.config);
   }
   if (state.config === null && (state.configRevision !== 0 || state.lastAttemptAt !== null || state.nextFetchAt !== 0 || state.failures !== 0 || state.lastError !== null)) throw problem('STATE_INVALID');
+  // Additive migration: an older state has no budget. A present but invalid
+  // budget is never replaced with an empty one.
+  if (Object.hasOwn(state, 'requestBudget')) validateRequestBudget(state.requestBudget);
   return state;
 }
 async function bound(client, dir, create = false) {
@@ -167,26 +228,34 @@ async function resolveGame(placeId, options = {}) {
 }
 async function refresh(client, dir, options = {}) {
   return lock(refreshLock(dir), async () => {
-    let { state } = await bound(client, dir);
+    const { state } = await bound(client, dir);
     const timestamp = now(options);
+    if (!state.config) return state;
+    if (rebaseRequestBudget(state, timestamp)) await writeJson(statePath(dir), state);
+    if (timestamp < requestBudget(state).rateLimitUntil) return state;
     // A corrected system clock must not suppress polling for the duration of
     // the old clock offset. Rebase the attempt once; a retained future-dated
     // snapshot must not repeatedly bypass the shared failure backoff.
     const clockMovedBack = state.lastAttemptAt !== null && timestamp + CLOCK_SKEW_TOLERANCE_MS < state.lastAttemptAt;
-    if (!state.config || (!clockMovedBack && timestamp < state.nextFetchAt)) return state;
+    if (!clockMovedBack && timestamp < state.nextFetchAt) return state;
     state.lastAttemptAt = timestamp;
-    state.nextFetchAt = timestamp + REFRESH_MS;
+    state.nextFetchAt = deadline(timestamp, REFRESH_MS);
     await writeJson(statePath(dir), state);
     try {
       const snapshot = await readGame(state.config.universeId, options, state.config.rootPlaceId);
       state.snapshot = snapshot;
       state.lastError = null;
       state.failures = 0;
-      state.nextFetchAt = snapshot.fetchedAt + REFRESH_MS;
+      state.nextFetchAt = deadline(snapshot.fetchedAt, REFRESH_MS);
+      clearRateLimit(state);
     } catch (error) {
       state.lastError = EXTRA_CODES.includes(error?.code) ? error.code : 'ROBLOX_UNAVAILABLE';
       state.failures = Math.min(6, state.failures + 1);
-      state.nextFetchAt = timestamp + Math.min(15 * 60 * 1000, REFRESH_MS * 2 ** (state.failures - 1));
+      state.nextFetchAt = deadline(timestamp, backoff(state.failures));
+      if (error?.code === 'ROBLOX_RATE_LIMITED') {
+        recordRateLimit(state, now(options));
+        state.nextFetchAt = Math.max(state.nextFetchAt, state.requestBudget.rateLimitUntil);
+      }
     }
     await writeJson(statePath(dir), state);
     return state;
@@ -234,45 +303,94 @@ function validateForm(form, interaction, formNonce) {
       (form.usedAt !== null && !timestamp(form.usedAt)) || !Number.isSafeInteger(form.configRevision) || form.configRevision < 0) throw problem('FORM_INVALID');
   return form;
 }
+async function currentForm(dir, interaction, formNonce, revision, options) {
+  const context = await panelSource(dir, interaction);
+  const form = validateForm(await readJson(formPath(dir, interaction.user.id), 4096), interaction, formNonce);
+  if (form.usedAt !== null) throw problem('FORM_INVALID');
+  if (form.expiresAt <= now(options)) throw problem('FORM_EXPIRED');
+  if (form.configRevision !== revision || context.state.configRevision !== revision) throw problem('CONFIG_CHANGED');
+  return { ...context, form };
+}
+async function currentPublicSource(dir, interaction, context) {
+  const { channel, botId, guild } = await getPublicChannel(interaction.client, dir, 'updates');
+  if (guild.id !== context.state.guildId || channel.id !== context.state.channelId ||
+      channel.id !== interaction.channelId || botId !== context.state.botId) throw problem('FORM_INVALID');
+  await fetchOwnedMessage(channel, interaction.message.id, botId, PANEL_IDS);
+}
+async function availableConnectBudget(dir, state, at) {
+  if (rebaseRequestBudget(state, at)) await writeJson(statePath(dir), state);
+  const budget = requestBudget(state);
+  if (at < budget.rateLimitUntil) throw problem('ROBLOX_RATE_LIMITED');
+  if (at < budget.connectNextAt) throw problem('CONNECT_RATE_LIMITED');
+}
 async function openConnect(dir, interaction, options) {
-  const { state, guild } = await panelSource(dir, interaction);
-  if (!admin(interaction, guild)) throw problem('ACTION_FORBIDDEN');
-  const form = { schema: 1, nonce: crypto.randomBytes(12).toString('hex'), userId: interaction.user.id,
-    guildId: state.guildId, channelId: state.channelId, sourceMessageId: interaction.message.id,
-    expiresAt: now(options) + FORM_TTL, usedAt: null, configRevision: state.configRevision };
-  await lock(formPath(dir, interaction.user.id), () => writeJson(formPath(dir, interaction.user.id), form));
-  return buildConnectGameModal(form.nonce, !!state.config);
+  // This queue contains local file work only. Opening a new form must remain
+  // possible while another submission waits on Discord or Roblox.
+  return lock(formPath(dir, interaction.user.id), async () => {
+    const { state, guild } = await panelSource(dir, interaction);
+    if (!admin(interaction, guild)) throw problem('ACTION_FORBIDDEN');
+    const form = { schema: 1, nonce: crypto.randomBytes(12).toString('hex'), userId: interaction.user.id,
+      guildId: state.guildId, channelId: state.channelId, sourceMessageId: interaction.message.id,
+      expiresAt: deadline(now(options), FORM_TTL), usedAt: null, configRevision: state.configRevision };
+    await writeJson(formPath(dir, interaction.user.id), form);
+    return buildConnectGameModal(form.nonce, !!state.config);
+  });
 }
 async function connect(dir, interaction, formNonce, options) {
   const placeId = parseGameInput(interaction.fields.getTextInputValue('game'));
   const state = await lock(refreshLock(dir), async () => {
     const context = await panelSource(dir, interaction);
     if (!admin(interaction, context.guild)) throw problem('ACTION_FORBIDDEN');
-    const { channel, botId } = await getPublicChannel(interaction.client, dir, 'updates');
-    await fetchOwnedMessage(channel, interaction.message.id, botId, PANEL_IDS);
+    const revision = context.state.configRevision;
+    await lock(formPath(dir, interaction.user.id), () => currentForm(dir, interaction, formNonce, revision, options));
+    await availableConnectBudget(dir, context.state, now(options));
+    await assertCurrentAdministrator(context.guild, interaction.user.id);
+    await currentPublicSource(dir, interaction, context);
+    // Reserve the one server-wide connection attempt before the first Roblox
+    // request. New forms, other actors and process restarts share this budget.
     await lock(formPath(dir, interaction.user.id), async () => {
-      const saved = await readJson(formPath(dir, interaction.user.id), 4096);
-      const form = validateForm(saved, interaction, formNonce);
-      if (form.usedAt !== null) throw problem('FORM_INVALID');
-      if (form.expiresAt <= now(options)) throw problem('FORM_EXPIRED');
-      if (form.configRevision !== context.state.configRevision) throw problem('CONFIG_CHANGED');
-      form.usedAt = now(options);
-      await writeJson(formPath(dir, interaction.user.id), form);
+      const { state: latest } = await currentForm(dir, interaction, formNonce, revision, options);
+      const at = now(options);
+      await availableConnectBudget(dir, latest, at);
+      latest.requestBudget = requestBudget(latest);
+      latest.requestBudget.connectAttemptAt = at;
+      latest.requestBudget.connectNextAt = deadline(at, REFRESH_MS);
+      await writeJson(statePath(dir), latest);
     });
-    const snapshot = await resolveGame(placeId, options);
-    const latest = (await bound(interaction.client, dir)).state;
-    if (latest.configRevision !== context.state.configRevision) throw problem('CONFIG_CHANGED');
-    latest.config = { placeId, universeId: snapshot.universeId, rootPlaceId: snapshot.rootPlaceId,
-      connectedBy: interaction.user.id, connectedAt: now(options) };
-    latest.configRevision++;
-    latest.snapshot = snapshot;
-    latest.lastAttemptAt = snapshot.fetchedAt;
-    latest.nextFetchAt = snapshot.fetchedAt + REFRESH_MS;
-    latest.failures = 0;
-    latest.lastError = null;
-    validateState(latest, context);
-    await writeJson(statePath(dir), latest);
-    return latest;
+    let snapshot;
+    try { snapshot = await resolveGame(placeId, options); }
+    catch (error) {
+      if (error?.code === 'ROBLOX_RATE_LIMITED') {
+        const { state: latest } = await bound(interaction.client, dir);
+        recordRateLimit(latest, now(options));
+        await writeJson(statePath(dir), latest);
+      }
+      throw error;
+    }
+    // Permission snapshots from the click are not current authority. Repeat
+    // the scoped reads after Roblox, then check the source after that await.
+    await assertCurrentAdministrator(context.guild, interaction.user.id);
+    await currentPublicSource(dir, interaction, context);
+    return lock(formPath(dir, interaction.user.id), async () => {
+      const { state: latest, form } = await currentForm(dir, interaction, formNonce, revision, options);
+      const committedAt = now(options);
+      latest.config = { placeId, universeId: snapshot.universeId, rootPlaceId: snapshot.rootPlaceId,
+        connectedBy: interaction.user.id, connectedAt: committedAt };
+      latest.configRevision++;
+      latest.snapshot = snapshot;
+      latest.lastAttemptAt = snapshot.fetchedAt;
+      latest.nextFetchAt = deadline(snapshot.fetchedAt, REFRESH_MS);
+      latest.failures = 0;
+      latest.lastError = null;
+      clearRateLimit(latest);
+      validateState(latest, context);
+      await writeJson(statePath(dir), latest);
+      // The new revision already makes this form unusable. A lost secondary
+      // write must not report a successful durable connection as a failure.
+      form.usedAt = committedAt;
+      await writeJson(formPath(dir, interaction.user.id), form).catch(() => {});
+      return latest;
+    });
   });
   // The committed game binding survives a failed Discord edit and is rendered
   // by the next provisioning tick. Do not make a successful connection retry.
@@ -331,7 +449,10 @@ async function handleGameStatsInteraction(interaction, options = {}) {
     // was lost. Do not send a second initial response or start mutations then.
     if (acknowledgementStarted && !acknowledgementConfirmed) return true;
     const code = safeCode(error, EXTRA_CODES);
-    const message = code === 'ACTION_FORBIDDEN' ? 'Only server administrators can connect or replace the game.'
+    const message = ['ACTION_FORBIDDEN', 'ADMIN_REQUIRED'].includes(code) ? 'Only current server administrators can connect or replace the game.'
+      : code === 'ADMIN_STATE_UNCERTAIN' ? 'Your current administrator access could not be verified. Existing game settings and last known values have been preserved. Please try again shortly.'
+      : code === 'CONNECT_RATE_LIMITED' ? 'Connection checks are limited to one attempt every 2 minutes for this server. Existing game settings and last known values have been preserved. Please wait before submitting again.'
+      : code === 'ROBLOX_RATE_LIMITED' ? 'Roblox has limited requests. Connection checks and statistics refreshes are waiting together before trying again. Existing game settings and last known values have been preserved.'
       : code === 'GAME_LINK_INVALID' ? 'Enter a public https://www.roblox.com/games/… link or a numeric Place ID. Private-server links, tracking parameters and other sites are not accepted.'
       : ['FORM_INVALID', 'FORM_EXPIRED', 'CONFIG_CHANGED'].includes(code) ? 'This connection form expired, was already used, or a newer game connection replaced it. Open Connect Game again.'
       : 'The game connection or statistics could not be checked right now. Existing settings and last known values have been preserved. Please try again shortly.';

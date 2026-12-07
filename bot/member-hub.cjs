@@ -7,8 +7,9 @@ const { dataDirectory, readJson, writeJson, lock, problem, safeCode, snowflake, 
   loadLayout, isOwnedMessage, isOwnedInteractionReply, ensurePublicPanel } = require('./community-core.cjs');
 const { readEmojiIds } = require('./community-theme.cjs');
 const { assertRoleMutationSafety } = require('./role-safety.cjs');
+const { readMemberProgress } = require('./leveling.cjs');
 const { HUB_VERSION, HUB_IDS: IDS, ROLE_SPECS, SELECTABLE, buildMemberHub, buildRolePicker,
-  buildMemberStatus, buildServerGuide, buildIconGuide } = require('./member-hub-content.cjs');
+  buildMemberStatus, buildMemberProfile, buildServerGuide, buildIconGuide } = require('./member-hub-content.cjs');
 
 const PANEL_IDS = [IDS.roles, IDS.profile, IDS.guide, IDS.rules, IDS.icons];
 const KEYS = new Set(ROLE_SPECS.map(role => role.key));
@@ -316,14 +317,43 @@ async function selectRoles(interaction, dir, id, options) {
 }
 async function showProfile(interaction, dir) {
   const context = await publicSource(interaction, dir);
-  const member = await memberFor(context.guild, interaction.user.id);
-  const selected = ROLE_SPECS.filter(spec => context.state.roleIds[spec.key] && member.roles.cache.has(context.state.roleIds[spec.key])).map(spec => '**' + spec.name + '**');
+  const results = await Promise.allSettled([
+    readMemberProgress(interaction.client, { dataDir: dir, userId: interaction.user.id }),
+    currentProfileRoles(context, interaction.user.id),
+    readEmojiIds(dir, context.guild),
+  ]);
+  const savedProgress = results[0].status === 'fulfilled' ? results[0].value : null;
+  const progress = savedProgress?.guildId === context.guild.id && savedProgress.userId === interaction.user.id ? savedProgress : null;
   const record = context.state.members[interaction.user.id];
-  const content = `<@${interaction.user.id}>\n\n**Community roles**\n${selected.join(' · ') || 'No optional community roles selected yet.'}\n\n`
-    + '**Rules acknowledgement**\n' + (record?.rulesReadAt ? `<t:${Math.floor(record.rulesReadAt / 1000)}:D>` : 'Not marked as read yet.')
-    + '\n\n**Community XP**\nUse **/rank** for your level and progress.'
-    + (record?.pending ? '\n\n⏳ A saved role change is waiting for Discord. It will be retried automatically.' : '');
-  await answer(interaction, buildMemberStatus(content, await readEmojiIds(dir, context.guild)));
+  await answer(interaction, buildMemberProfile({ userId: interaction.user.id, progress,
+    roles: results[1].status === 'fulfilled' ? results[1].value : null,
+    rulesReadAt: record?.rulesReadAt ?? null, pending: record?.pending ?? null,
+    channels: context.layout.channelIds, emojiIds: results[2].status === 'fulfilled' ? results[2].value : {} }));
+}
+async function currentProfileRoles(context, userId) {
+  const fetched = await context.guild.roles.fetch();
+  if (!fetched || typeof fetched.values !== 'function') throw problem('ROLE_STATE_UNCERTAIN');
+  const roles = new Map();
+  for (const role of fetched.values()) {
+    if (!snowflake(role?.id) || role.guild?.id !== context.guild.id || roles.has(role.id) ||
+        typeof role.name !== 'string' || role.name.length < 1 || role.name.length > 100) throw problem('ROLE_STATE_UNCERTAIN');
+    roles.set(role.id, role);
+  }
+  if (!roles.has(context.guild.id)) throw problem('ROLE_STATE_UNCERTAIN');
+  const member = await memberFor(context.guild, userId);
+  if (member.user?.id !== userId || member.user.bot !== false || typeof member.roles.cache.has !== 'function') throw problem('MEMBER_UNAVAILABLE');
+  // Resolve only the saved IDs. A role with the old name is not a replacement,
+  // and a profile read must never repair manually changed membership or roles.
+  return ROLE_SPECS.map(spec => {
+    const id = context.state.roleIds[spec.key];
+    if (!id) return { key: spec.key, state: 'not-configured', name: spec.name, changed: false };
+    const role = roles.get(id);
+    if (!role) return { key: spec.key, state: 'missing', name: spec.name, changed: false };
+    if (typeof role.managed !== 'boolean' || typeof role.permissions?.bitfield !== 'bigint') throw problem('ROLE_STATE_UNCERTAIN');
+    const changed = role.name !== spec.name || role.managed || role.permissions.bitfield !== 0n ||
+      Boolean(role.tags && Object.keys(role.tags).length) || [...roles.values()].filter(item => item.name === spec.name).length !== 1;
+    return { key: spec.key, state: member.roles.cache.has(id) ? 'held' : 'not-held', name: role.name, changed };
+  });
 }
 async function handleMemberHubInteraction(interaction, options = {}) {
   const id = interaction?.customId;
@@ -349,7 +379,10 @@ async function handleMemberHubInteraction(interaction, options = {}) {
       }
     } catch (error) {
       const code = safeCode(error, EXTRA_CODES);
-      const text = ['FORM_INVALID', 'FORM_EXPIRED'].includes(code)
+      const text = id === IDS.profile
+        ? code === 'FORM_INVALID' ? 'Open My Profile from the current welcome panel.'
+          : 'Your community profile could not be loaded right now. Please try again shortly.'
+        : ['FORM_INVALID', 'FORM_EXPIRED'].includes(code)
         ? 'This menu is expired or no longer matches your profile. Open **Choose Roles** again in welcome.'
         : code === 'ROLE_CHANGE_PENDING' ? 'Your previous role change is still being completed. Check **My Profile** shortly before choosing again.'
         : 'Your profile change could not finish yet. Saved changes will be retried automatically. The team can check the bot’s role permissions.';
