@@ -4,7 +4,7 @@
   "private": true,
   "description": "Automatic updater and Windows launcher for the Pet Crackers Discord bot",
   "scripts": {
-    "check": "node --check updater.cjs && node --check bot/index.cjs && node --check bot/server-layout.cjs && node --check bot/emoji-import.cjs && node --check bot/level-roles.cjs && node --check bot/panel-content.cjs && node --check bot/community-panel.cjs && node --check scripts/build-release.cjs",
+    "check": "node --check updater.cjs && node --check bot/index.cjs && node --check bot/server-layout.cjs && node --check bot/emoji-import.cjs && node --check bot/level-roles.cjs && node --check bot/panel-content.cjs && node --check bot/community-panel.cjs && node --check bot/bug-report-content.cjs && node --check bot/bug-reports.cjs && node --check scripts/build-release.cjs",
     "test": "node --test tests/*.test.cjs"
   },
   "engines": { "node": ">=22.12.0" }

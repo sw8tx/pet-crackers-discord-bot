@@ -12,6 +12,7 @@ const { provisionServerLayout } = require('./server-layout.cjs');
 const { provisionEmojis } = require('./emoji-import.cjs');
 const { provisionLevelRoles } = require('./level-roles.cjs');
 const { provisionCommunityPanel, handlePanelInteraction } = require('./community-panel.cjs');
+const { provisionBugReports, handleBugReportInteraction } = require('./bug-reports.cjs');
 const client = new Client({
   // Keep the optional custom-emoji cache current after server-side changes.
   // Both intents are standard and need no privileged-intent portal toggle.
@@ -38,6 +39,24 @@ let rolesComplete = false;
 let rolesStatus = null;
 let panelBusy = false;
 let panelStatus = null;
+let bugsBusy = false;
+let bugsStatus = null;
+
+async function setupBugReports() {
+  if (stopping || bugsBusy || !client.isReady()) return;
+  bugsBusy = true;
+  try {
+    const result = await provisionBugReports(client);
+    const status = result.status === 'complete' ? 'complete' : result.code;
+    if (status !== bugsStatus || result.created || result.updated) {
+      log(status === 'complete' ? 'Bug-Report-Panel und Tickets bereit.' : 'Bug-Reports warten: ' + status);
+      bugsStatus = status;
+    }
+  } catch {
+    if (bugsStatus !== 'retry') log('Bug-Reports werden spaeter erneut versucht.');
+    bugsStatus = 'retry';
+  } finally { bugsBusy = false; }
+}
 
 async function setupLevelRoles() {
   if (stopping || rolesBusy || rolesComplete || !client.isReady()) return;
@@ -120,6 +139,7 @@ function stop(code) {
   clearInterval(emojiRetry);
   clearInterval(rolesRetry);
   clearInterval(panelRetry);
+  clearInterval(bugsRetry);
   const deadline = setTimeout(() => process.exit(code), 5000);
   deadline.unref();
   Promise.resolve().then(() => client.destroy()).finally(() => process.exit(code));
@@ -131,13 +151,20 @@ client.on(Events.ClientReady, readyClient => {
   // Readiness stays independent of provisioning and Discord's emoji rate limits.
   void setupLayout().then(() => {
     void setupPanel();
+    void setupBugReports();
     void setupLevelRoles();
     void setupEmojis();
   });
 });
 client.on(Events.InteractionCreate, interaction => {
-  void handlePanelInteraction(interaction).catch(() => {
-    log('Panel-Antwort konnte nicht verarbeitet werden.');
+  void (async () => {
+    if (typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:bugs:')) {
+      await handleBugReportInteraction(interaction);
+    } else {
+      await handlePanelInteraction(interaction);
+    }
+  })().catch(() => {
+    log('Interaktion konnte nicht verarbeitet werden.');
   });
 });
 client.on(Events.ShardReady, online);
@@ -164,6 +191,7 @@ const layoutRetry = setInterval(() => { void setupLayout(); }, 60000);
 const emojiRetry = setInterval(() => { void setupEmojis(); }, 60000);
 const rolesRetry = setInterval(() => { void setupLevelRoles(); }, 60000);
 const panelRetry = setInterval(() => { void setupPanel(); }, 60000);
+const bugsRetry = setInterval(() => { void setupBugReports(); }, 60000);
 process.on('SIGINT', () => stop(0));
 process.on('SIGTERM', () => stop(0));
 process.on('message', message => {

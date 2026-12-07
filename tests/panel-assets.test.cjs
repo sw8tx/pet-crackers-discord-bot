@@ -6,12 +6,14 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { buildWelcomePanel, buildInfoReply } = require('../bot/panel-content.cjs');
+const { buildBugReportPanel, BUG_REPORT_BANNER_URL } = require('../bot/bug-report-content.cjs');
 
 const ASSET_ROOT = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-v2/';
 const BANNER_URL = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-v1/banner.webp';
 const INFO_TOPICS = ['rules', 'levels', 'boosters', 'creator', 'links', 'codes', 'giveaways'];
 const ASSET_DIRECTORY = path.resolve(__dirname, '../assets/panels/community-v2');
 const BANNER_FILE = path.resolve(__dirname, '../assets/panels/community-v1/banner.webp');
+const BUG_BANNER_FILE = path.resolve(__dirname, '../assets/panels/bug-reports-v1/banner.webp');
 
 function mediaUrls(payload) {
   const found = [];
@@ -71,18 +73,26 @@ test('the welcome panel uses the original banner and information cards retain th
     assert.deepEqual(mediaUrls(buildInfoReply(topic)), [ASSET_ROOT + topic + '.webp']);
   }
   assert.deepEqual(mediaUrls(buildInfoReply('visit_game')), []);
+  assert.deepEqual(mediaUrls(buildBugReportPanel()), [BUG_REPORT_BANNER_URL]);
+  assert.equal(BUG_REPORT_BANNER_URL, 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/bug-reports-v1/banner.webp');
 });
 
-test('all eight referenced headers exist as distinct compact and structurally valid WebP banners', async () => {
+test('all nine referenced headers exist as distinct compact and structurally valid WebP banners', async () => {
   const digests = new Set();
-  for (const name of ['banner', ...INFO_TOPICS]) {
-    const bytes = await fs.readFile(name === 'banner' ? BANNER_FILE : path.join(ASSET_DIRECTORY, name + '.webp'));
+  for (const name of ['banner', ...INFO_TOPICS, 'bugs']) {
+    const filename = name === 'banner' ? BANNER_FILE : name === 'bugs' ? BUG_BANNER_FILE : path.join(ASSET_DIRECTORY, name + '.webp');
+    const bytes = await fs.readFile(filename);
     assert.ok(bytes.length <= 512 * 1024, name + ' should stay compact for a Discord information panel.');
     const { width, height } = webpCanvas(bytes);
     assert.ok(width >= 600 && width <= 4096, name + ' should be readable at normal Discord width.');
     assert.ok(height >= 150 && height <= 1600, name + ' must have a usable banner height.');
     assert.ok(width / height >= 2 && width / height <= 6, name + ' must retain a wide banner composition.');
+    if (name === 'bugs') {
+      assert.deepEqual({ width, height }, { width: 1200, height: 400 });
+      assert.equal(bytes.toString('ascii', 12, 16), 'VP8X');
+      assert.notEqual(bytes[20] & 0x10, 0, 'The Bugs banner must retain its alpha channel.');
+    }
     digests.add(crypto.createHash('sha256').update(bytes).digest('hex'));
   }
-  assert.equal(digests.size, 8, 'The category headers should not accidentally be copies of one file.');
+  assert.equal(digests.size, 9, 'The category headers should not accidentally be copies of one file.');
 });

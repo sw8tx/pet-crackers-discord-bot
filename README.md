@@ -15,7 +15,7 @@ Die Version `2026.12.07.2` richtet beim nächsten automatischen Bot-Start zwölf
 | Community | 💬・general · 📸・media · 🔊・hangout (Sprache) |
 | Support | 🐛・bug-reports · 🎫・support |
 
-Neue Informationskanäle werden für normale Mitglieder schreibgeschützt angelegt. Passende vorhandene öffentliche Kanäle werden weiterverwendet; ihre Nachrichten und Berechtigungen bleiben erhalten. Die Kanaleinrichtung selbst postet keine Nachrichten; das Community-Panel wird anschließend separat im Regelkanal eingerichtet. `support` ist ein öffentlicher Hilfekanal; ein privates Ticketsystem ist nicht Teil dieses Layouts.
+Neue Informationskanäle werden für normale Mitglieder schreibgeschützt angelegt. Passende vorhandene öffentliche Kanäle werden weiterverwendet; ihre Nachrichten und Berechtigungen bleiben erhalten. Die Kanaleinrichtung selbst postet keine Nachrichten; die Community- und Bug-Report-Panels werden anschließend separat eingerichtet. `support` bleibt ein öffentlicher Hilfekanal. Das unten beschriebene Bug-Report-System erstellt private Kanäle nur für eingereichte Fehlermeldungen.
 
 Bei der ersten Einrichtung bindet sich der Bot an seinen einzigen aktuellen Server. Bei mehreren Servern oder nicht eindeutig zuordenbaren beziehungsweise privaten vorhandenen Kanälen wartet die Einrichtung, statt einen Server oder Zugriff zu erraten. Der Bot braucht die Rechte **Kanäle verwalten**, **Kanäle sehen**, **Nachrichtenverlauf lesen** und **Nachrichten senden**, damit er die vorgesehenen Berechtigungen für neue Kanäle anlegen kann. Bei fehlenden Rechten oder vorübergehenden Verbindungsfehlern versucht er die Einrichtung nach einer Minute erneut.
 
@@ -70,7 +70,7 @@ Ab Version `2026.12.07.4` richtet der Bot im bereits zugeordneten Kanal **📜�
 
 Button-Antworten sind nur für die klickende Person sichtbar. Der Bot nutzt die importierten Pet-Crackers-Icons, sobald sie verfügbar sind; bis dahin passende Unicode-Emojis. Der Standard-Intent `GuildExpressions` hält den Emoji-Bestand aktuell, auch wenn Icons später gelöscht oder umbenannt werden. Dafür ist kein zusätzlicher Schalter im Developer Portal nötig. Das Panel wird bei Änderungen in derselben Nachricht aktualisiert und bei einem Neustart nicht erneut gepostet. Die Buttons funktionieren auch nach einem Neustart weiter.
 
-Das Panel beschreibt die vorgesehenen Level- und Spielbelohnungen. Der Bot erstellt die sieben Level-Rollen, vergibt jedoch noch keine XP, weist Mitgliedern keine Level-Rollen zu und verteilt keine In-game-Items. Er eröffnet keine Tickets und startet keine Giveaways. Der Nutzer legt das Ticketsystem später fest.
+Das Panel beschreibt die vorgesehenen Level- und Spielbelohnungen. Der Bot erstellt die sieben Level-Rollen, vergibt jedoch noch keine XP, weist Mitgliedern keine Level-Rollen zu und verteilt keine In-game-Items. Private Bug-Report-Tickets sind ab der unten beschriebenen Version eingerichtet; allgemeine Support-, Account- und Content-Creator-Tickets sowie automatisch veranstaltete Giveaways sind noch nicht implementiert.
 
 Der Bot benötigt im Regelkanal **Kanal ansehen**, **Nachrichten senden** und **Nachrichtenverlauf lesen**. Er speichert die zugeordnete Server-, Kanal- und Nachrichten-ID in `%LOCALAPPDATA%\PetCrackersBot\community-panel.json`; das Ergebnis steht in `community-panel-status.json`. Ein gültig gespeicherter öffentlicher Regelkanal kann bereits verwendet werden, während andere Kanäle noch auf ihre Einrichtung warten. Ohne gespeicherte Regelkanal-ID oder bei fehlenden Rechten wartet das Panel weiter.
 
@@ -79,6 +79,20 @@ Für diese ausdrücklich angeforderte Überarbeitung darf der Bot ein gelöschte
 Die Version `2026.12.07.9` enthält den anschließend ausdrücklich gewünschten erneuten Zustellauftrag für das korrigierte Panel. Ein gelöschtes Panel der vorherigen Version darf nach den genannten Prüfungen einmal neu gesendet werden, auch wenn der frühere Wiederherstellungsauftrag bereits abgeschlossen war. Ein vorhandenes eigenes Panel wird direkt aktualisiert. Der neue Auftrag wird dauerhaft als erledigt gespeichert und erzeugt keine wiederkehrenden Nachrichten.
 
 Das aktuell verwendete Hauptbanner liegt unter `assets/panels/community-v1/banner.webp` ([Designvorgaben](assets/panels/community-v1/README.md)). Die sieben Info-Seiten verwenden die Bilder aus `assets/panels/community-v2/` ([Designvorgaben und Exportdaten](assets/panels/community-v2/README.md)). Alle bereits veröffentlichten Bilder bleiben unverändert erhalten.
+
+## Private Bug Reports mit Datei-Upload
+
+Ab Version `2026.12.07.10` veröffentlicht der Bot ein englisches **Bug Reports**-Panel im bereits gespeicherten Kanal **🐛・bug-reports**. Es verwendet das transparente Bugs-Buch mit Pet-Crackers-Schriftzug und steht ohne gefüllten Kartenhintergrund direkt im Chat. Vorhandene eigene Panels werden aktualisiert; Neustarts erzeugen keine weiteren Kopien.
+
+**Report a Bug** öffnet ein echtes Discord-Pop-up mit kurzem Titel, Fehlerbeschreibung, Schritten zum Nachstellen, optionalem erwarteten Ergebnis und einem optionalen Dateifeld. Es sind bis zu **drei Dateien mit zusammen höchstens 8 MiB** erlaubt. Die Prüfung erfolgt vor der Erstellung des privaten Channels. Erfolgreich eingereichte Anhänge werden als tatsächliche Dateien in die Report-Nachricht übernommen, damit der Report nicht auf die kurzlebigen Upload-Links des Formulars angewiesen ist.
+
+Nach dem Absenden erstellt der Bot einen privaten Textkanal in einer eigenen privaten Kategorie **Bug Reports**. Sichtbar ist er für die meldende Person, den Bot und Serveradministratoren. Ohne ausdrücklich konfigurierte Team-Rolle bekommen andere Mitglieder oder Rollen keinen zusätzlichen Zugang. **My Report** führt zum eigenen offenen Report; **Reporting Tips** zeigt Hinweise nur der klickenden Person. Pro Mitglied ist ein Report gleichzeitig offen. **Visit Game** antwortet weiterhin mit `Game will be available soon.`
+
+Die meldende Person oder ein Serveradministrator kann **Close Report** verwenden. Der Kanal bleibt als schreibgeschütztes Archiv erhalten; es werden keine Nachrichten oder Dateien gelöscht. Danach kann die Person eine neue Fehlermeldung öffnen. Nach einem Neustart setzt der Bot gespeicherte Vorgänge fort und gleicht unklare Antworten mit Discord ab, bevor er weitere Kanäle oder Nachrichten anlegt.
+
+Der Bot braucht **Kanäle verwalten**, **Rollen verwalten** (zum Bearbeiten der Kanalberechtigungen), **Kanal ansehen**, **Nachrichten senden**, **Nachrichtenverlauf lesen** und **Dateien anhängen**. Außerdem prüft er die Rechte **Öffentliche Threads erstellen**, **Private Threads erstellen** und **Nachrichten in Threads senden**, um diese für Report-Mitglieder ausdrücklich sperren zu können. Bei fehlenden Rechten wartet die Einrichtung, während der Bot online bleibt. Ein allgemeines Support- oder Bewerbungsformular ist von diesem Bug-Report-Formular getrennt und weiterhin offen für die spätere Vorgabe des Nutzers.
+
+Die Daten liegen außerhalb der wechselnden Bot-Versionen in `%LOCALAPPDATA%\PetCrackersBot`: `bug-reports.json`, `bug-reports-status.json` sowie einzelne Report-Datensätze unter `bug-reports/reports/`. Dateien für noch nicht abgeschlossene Uploads liegen vorübergehend unter `bug-reports/files/`. Diese privaten Laufzeitdaten gehören nicht in GitHub oder ein öffentliches Versionspaket. Das Banner liegt unter `assets/panels/bug-reports-v1/banner.webp` ([Design- und Exportdaten](assets/panels/bug-reports-v1/README.md)).
 
 ## Einmal starten
 
