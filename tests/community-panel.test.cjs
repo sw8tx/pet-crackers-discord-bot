@@ -236,7 +236,7 @@ test('welcome panel serializes as real Components V2 with the banner, top-right 
   assert.deepEqual(serialized.components, payload.components);
 });
 
-test('all eight information routes respond privately and unavailable systems stay clearly forthcoming', () => {
+test('all eight information routes respond privately, route applications to support and keep game rewards forthcoming', () => {
   assert.deepEqual([...TOPICS].sort(), [...EXPECTED_TOPICS].sort());
   for (const topic of EXPECTED_TOPICS) {
     const payload = buildInfoReply(topic, { channels: CHANNELS });
@@ -257,19 +257,26 @@ test('all eight information routes respond privately and unavailable systems sta
   assert.match(textOf(buildInfoReply('levels')), /planned|coming soon|not active|not live|future/i);
   assert.match(textOf(buildInfoReply('boosters')), /launch|planned|coming soon|future/i);
   assert.match(textOf(buildInfoReply('creator')), /ticket/i);
-  assert.match(textOf(buildInfoReply('creator')), /coming soon|not open|not available|once.*live|once.*available|planned|applications open with the ticket system/i);
+  assert.match(textOf(buildInfoReply('creator', { channels: CHANNELS })), new RegExp('<#' + CHANNELS.support + '>'));
+  assert.match(textOf(buildInfoReply('creator')), /Apply as Creator/);
+  assert.doesNotMatch(textOf(buildInfoReply('creator')), /When applications open|Applications open with the ticket system/i);
   assert.match(textOf(buildInfoReply('codes', { channels: CHANNELS })), new RegExp('<#' + CHANNELS.codes + '>'));
   assert.match(textOf(buildInfoReply('giveaways', { channels: CHANNELS })), new RegExp('<#' + CHANNELS.giveaways + '>'));
 });
 
-test('Level Perks names all seven requested roles and clearly marks automatic leveling inactive', () => {
+test('Level Perks names all seven roles and describes active XP while keeping game rewards planned', () => {
   const payload = buildInfoReply('levels');
   validateV2(payload);
   const content = textOf(payload);
   const listedLevels = [...content.matchAll(/\bLevel (\d+)\b/g)].map(match => Number(match[1]));
   assert.deepEqual(listedLevels, [1, 5, 10, 25, 50, 75, 100]);
   assert.match(content, /XP|level tracking|automatic leveling/i);
-  assert.match(content, /not active|not live|not enabled|not available|coming soon/i);
+  assert.match(content, /15 XP/);
+  assert.match(content, /60 seconds/);
+  assert.match(content, /\/rank/);
+  assert.match(content, /\/leaderboard/);
+  assert.match(content, /role is assigned automatically/);
+  assert.match(content, /In-game rewards remain planned/);
 });
 
 test('the panel uses imported custom emoji IDs and still builds correctly without them', () => {

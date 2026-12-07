@@ -1,0 +1,532 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const {
+  ApplicationCommand, ApplicationCommandManager, Collection, MessageFlags,
+  MessageType, PermissionsBitField, PermissionFlagsBits: P,
+} = require('../bot/node_modules/discord.js');
+const { LEVEL_ROLES_VERSION, LEVEL_ROLES } = require('../bot/level-roles.cjs');
+const {
+  LEVELING_VERSION, COMMANDS, levelForXp, xpForLevel, milestoneForLevel,
+  buildRank, buildLeaderboard, provisionLeveling, handleXpMessage, handleLevelInteraction,
+} = require('../bot/leveling.cjs');
+
+const GUILD_ID = '100000000000000001';
+const OTHER_GUILD_ID = '100000000000000002';
+const BOT_ID = '300000000000000001';
+const USER_ID = '500000000000000001';
+const USER_2 = '500000000000000002';
+const GENERAL_ID = '200000000000000001';
+const MEDIA_ID = '200000000000000002';
+const TIME = Date.parse('2026-12-07T18:00:00Z');
+const options = env => ({ dataDir: env.dataDir, now: () => env.clock });
+const statePath = env => path.join(env.dataDir, 'leveling.json');
+const readState = env => fs.readFile(statePath(env), 'utf8').then(JSON.parse);
+const writeState = (env, value) => fs.writeFile(statePath(env), JSON.stringify(value));
+const run = env => provisionLeveling(env.client, options(env));
+const xp = (env, message) => handleXpMessage(message, options(env));
+function snowflake(timestamp, sequence) { return (((BigInt(timestamp) - 1420070400000n) << 22n) + BigInt(sequence)).toString(); }
+
+async function environment(t, { provision = true } = {}) {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pet-crackers-leveling-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const env = { dataDir, clock: TIME, sequence: 0, mutations: [], roleFetches: 0, memberFetches: 0, commandMutations: [] };
+  const guild = { id: GUILD_ID, available: true };
+  const client = { user: { id: BOT_ID }, application: { id: BOT_ID }, guilds: { cache: new Collection([[GUILD_ID, guild]]) } };
+  guild.client = client;
+  env.guild = guild;
+  env.client = client;
+  const roles = new Collection();
+  const roleIds = {};
+  const addRole = (id, name, position, permissions = 0n) => {
+    const role = { id, name, position, managed: false, permissions: new PermissionsBitField(permissions), guild };
+    roles.set(id, role);
+    return role;
+  };
+  addRole(GUILD_ID, '@everyone', 0);
+  LEVEL_ROLES.forEach((spec, index) => {
+    const id = (400000000000000001n + BigInt(index)).toString();
+    roleIds[spec.level] = id;
+    addRole(id, spec.name, index + 1);
+  });
+  env.roleIds = roleIds;
+  env.roles = roles;
+  env.manualRole = addRole('400000000000000099', 'Moderator', 20, P.ManageMessages);
+  env.me = { id: BOT_ID, permissions: new PermissionsBitField([P.ManageRoles]), roles: { highest: { comparePositionTo: role => 100 - role.position } } };
+  const members = new Map([[USER_ID, new Set([GUILD_ID])], [USER_2, new Set([GUILD_ID])]]);
+  env.members = members;
+  guild.roles = {
+    cache: roles, everyone: roles.get(GUILD_ID),
+    async fetch() { env.roleFetches++; if (env.rolesError) throw env.rolesError; return env.rolesResult ?? new Collection(roles); },
+    create() { assert.fail('XP must not create roles.'); }, edit() { assert.fail('XP must not edit roles.'); },
+    setPositions() { assert.fail('XP must not reorder roles.'); },
+  };
+  guild.members = {
+    me: env.me,
+    async fetchMe(fetchOptions) { assert.equal(fetchOptions.force, true); return env.me; },
+    async fetch(fetchOptions) {
+      assert.equal(typeof fetchOptions.user, 'string', 'Only individual member REST fetch is permitted.');
+      assert.equal(fetchOptions.force, true);
+      assert.equal(fetchOptions.cache, false);
+      env.memberFetches++;
+      if (env.memberError) throw env.memberError;
+      const authoritative = members.get(fetchOptions.user);
+      if (!authoritative) throw Object.assign(new Error('Unknown member'), { code: 10007, status: 404 });
+      const mutate = async (kind, id) => {
+        assert.equal(typeof id, 'string', 'Singular role PUT/DELETE only.');
+        assert.ok(Object.values(roleIds).includes(id), 'Only exact saved milestone role IDs can be changed.');
+        await env.beforeRoleMutation?.(kind, id);
+        env.mutations.push({ kind, id, userId: fetchOptions.user });
+        if (env.rejectRoleOnce?.kind === kind) {
+          const error = env.rejectRoleOnce.error;
+          env.rejectRoleOnce = null;
+          throw error;
+        }
+        if (kind === 'add') authoritative.add(id);
+        else authoritative.delete(id);
+        if (env.loseRoleResponseOnce === kind) {
+          env.loseRoleResponseOnce = null;
+          throw Object.assign(new Error('Lost response after successful role mutation'), { code: 'ECONNRESET' });
+        }
+      };
+      return {
+        id: fetchOptions.user, guild, user: { id: fetchOptions.user, bot: false },
+        roles: {
+          cache: new Collection([...authoritative].map(id => [id, roles.get(id)])),
+          add: id => mutate('add', id), remove: id => mutate('remove', id),
+          set() { assert.fail('XP must preserve unrelated/manual roles; roles.set is forbidden.'); },
+        },
+      };
+    },
+  };
+  const commands = new Collection();
+  env.commands = commands;
+  let commandCounter = 600000000000000000n;
+  env.addCommand = (data, id = (++commandCounter).toString()) => {
+    const raw = ApplicationCommandManager.transformCommand(data);
+    if (env.apiDefaultFields) {
+      raw.name_localizations = null;
+      raw.description_localizations = null;
+      raw.default_member_permissions = null;
+      raw.options = raw.options?.map(option => {
+        const normalized = { ...option, name_localizations: null, description_localizations: null };
+        delete normalized.required;
+        delete normalized.autocomplete;
+        return normalized;
+      });
+    }
+    const command = new ApplicationCommand(client, {
+      ...JSON.parse(JSON.stringify(raw)), id, application_id: BOT_ID, guild_id: GUILD_ID,
+    }, guild);
+    commands.set(id, command);
+    return command;
+  };
+  guild.commands = {
+    cache: commands,
+    async fetch() { if (env.commandFetchError) throw env.commandFetchError; return new Collection(commands); },
+    async create(data) {
+      env.commandMutations.push({ kind: 'create', name: data.name });
+      assert.ok(['rank', 'leaderboard'].includes(data.name));
+      const command = env.addCommand(data);
+      if (env.loseCommandResponseOnce) {
+        env.loseCommandResponseOnce = false;
+        throw Object.assign(new Error('Lost command response'), { code: 'ECONNRESET' });
+      }
+      return command;
+    },
+    async edit(id, data) { env.commandMutations.push({ kind: 'edit', name: data.name, id }); return env.addCommand(data, id); },
+    set() { assert.fail('Bulk command registration is forbidden.'); },
+    delete() { assert.fail('Other commands must remain untouched.'); },
+  };
+  await fs.writeFile(path.join(dataDir, 'server-layout.json'), JSON.stringify({
+    schema: 1, guildId: GUILD_ID, categoryIds: {}, channelIds: { general: GENERAL_ID, media: MEDIA_ID }, completedVersion: null,
+  }));
+  await fs.writeFile(path.join(dataDir, 'level-roles.json'), JSON.stringify({
+    schema: 1, version: LEVEL_ROLES_VERSION, guildId: GUILD_ID, roleIds, completedVersion: LEVEL_ROLES_VERSION,
+  }));
+  if (provision) assert.equal((await run(env)).status, 'complete');
+  return env;
+}
+function message(env, changes = {}) {
+  return {
+    id: snowflake(env.clock, ++env.sequence), guildId: GUILD_ID, channelId: GENERAL_ID, client: env.client,
+    createdTimestamp: env.clock, type: MessageType.Default, system: false, partial: false,
+    author: { id: USER_ID, bot: false }, webhookId: null, ...changes,
+  };
+}
+async function seedXp(env, amount, changes = {}, userId = USER_ID) {
+  const state = await readState(env);
+  state.members[userId] = {
+    xp: amount, lastMessageId: null, lastAwardAt: 0, ownedRoleIds: [], roleAttempt: null,
+    roleWork: false, nextRoleRetryAt: 0, roleFailures: 0, ...changes,
+  };
+  await writeState(env, state);
+}
+function allText(payload) { return payload.components.filter(component => component.type === 10).map(component => component.content).join('\n'); }
+
+test('cumulative curve, all seven milestones, cap and clean SDK Components V2 rank/leaderboard payloads', () => {
+  for (const level of [0, 1, 5, 10, 25, 50, 75, 100]) {
+    assert.equal(xpForLevel(level), 100 * level ** 2);
+    assert.equal(levelForXp(xpForLevel(level)), level);
+    if (level > 0) assert.equal(levelForXp(xpForLevel(level) - 1), level - 1);
+  }
+  assert.equal(levelForXp(1_000_001), 100);
+  assert.equal(milestoneForLevel(0), null);
+  assert.equal(milestoneForLevel(24), 10);
+  assert.equal(milestoneForLevel(75), 75);
+  assert.throws(() => levelForXp(-1), TypeError);
+  assert.throws(() => xpForLevel(101), TypeError);
+  const rank = buildRank(USER_ID, 105, { general: GENERAL_ID, media: MEDIA_ID });
+  assert.equal(rank.flags, MessageFlags.IsComponentsV2);
+  assert.deepEqual(rank.allowedMentions, { parse: [], repliedUser: false });
+  assert.equal(rank.content, undefined);
+  assert.equal(rank.embeds, undefined);
+  assert.ok(rank.components.every(component => [10, 14].includes(component.type)), 'Use flat text/separators without a filled card.');
+  assert.match(allText(rank), /Level 1.*105 XP/);
+  assert.match(allText(rank), /295 XP until Level 2/);
+  assert.match(allText(rank), /Level 5 · 2,395 XP/);
+  assert.match(allText(buildRank(USER_ID, 1_000_000)), /Maximum level reached/);
+  const members = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [(BigInt(USER_ID) + BigInt(i)).toString(), { xp: i * 100 }]));
+  const leaderboard = allText(buildLeaderboard(members));
+  assert.equal((leaderboard.match(/<@/g) || []).length, 10);
+  assert.ok(leaderboard.indexOf('<@500000000000000012>') < leaderboard.indexOf('<@500000000000000011>'));
+  assert.match(allText(buildLeaderboard({})), /first page/);
+});
+
+test('registers exactly two guild commands once and preserves every unrelated command', async t => {
+  const env = await environment(t, { provision: false });
+  const foreign = env.addCommand({ name: 'help', type: 1, description: 'An existing unrelated feature.' });
+  assert.equal((await run(env)).status, 'complete');
+  assert.deepEqual(env.commandMutations.map(item => item.name), ['rank', 'leaderboard']);
+  const state = await readState(env);
+  assert.equal(state.version, LEVELING_VERSION);
+  assert.equal(state.guildId, GUILD_ID);
+  assert.equal(state.botId, BOT_ID);
+  assert.equal(state.activatedAt, TIME);
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal(env.commandMutations.length, 2);
+  assert.equal(env.commands.get(foreign.id), foreign);
+  assert.equal(env.mutations.length, 0);
+});
+
+test('command-name conflicts fail closed before any create; known manual edits and deletions remain untouched', async t => {
+  for (const change of [
+    { description: 'An unrelated rank feature.' },
+    { defaultMemberPermissions: P.Administrator },
+    { options: [] },
+    { type: 2, description: '' },
+  ]) {
+    const env = await environment(t, { provision: false });
+    const command = env.addCommand({ ...COMMANDS[0], ...change });
+    const result = await run(env);
+    assert.equal(result.code, 'COMMAND_NAME_CONFLICT');
+    assert.equal(env.commandMutations.length, 0);
+    assert.equal(env.commands.get(command.id), command);
+  }
+  const env = await environment(t);
+  const state = await readState(env);
+  const command = env.commands.get(state.commands.rank.id);
+  command.description = 'Manually changed by the owner.';
+  assert.equal((await run(env)).code, 'COMMAND_NAME_CONFLICT');
+  assert.equal(command.description, 'Manually changed by the owner.');
+  env.commands.delete(command.id);
+  assert.equal((await run(env)).code, 'SAVED_COMMAND_UNAVAILABLE');
+  assert.equal(env.commandMutations.length, 2);
+});
+
+test('lost command POST response recovers the exact command without duplication or changing other commands', async t => {
+  const env = await environment(t, { provision: false });
+  env.loseCommandResponseOnce = true;
+  assert.equal((await run(env)).status, 'pending');
+  const first = [...env.commands.values()][0];
+  assert.equal(first.name, 'rank');
+  assert.equal((await readState(env)).commands.rank, undefined);
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal((await readState(env)).commands.rank.id, first.id);
+  assert.equal(env.commandMutations.length, 2);
+  assert.equal(env.commands.size, 2);
+});
+
+test('real SDK commands normalize API null localizations and omitted optional defaults without accepting changed options', async t => {
+  const env = await environment(t, { provision: false });
+  env.apiDefaultFields = true;
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal(env.commandMutations.length, 2);
+  const state = await readState(env);
+  const rank = env.commands.get(state.commands.rank.id);
+  assert.ok(rank instanceof ApplicationCommand);
+  assert.equal(rank.options[0].nameLocalizations, null);
+  assert.equal(rank.options[0].required, false);
+  rank.options[0].required = true;
+  assert.equal((await run(env)).code, 'COMMAND_NAME_CONFLICT');
+  assert.equal(env.commandMutations.length, 2);
+});
+
+test('XP accepts metadata-only human messages and replies solely in the saved general/media channels', async t => {
+  const env = await environment(t);
+  const contentless = message(env);
+  Object.defineProperty(contentless, 'content', { get() { assert.fail('XP must never read message content.'); } });
+  assert.equal((await xp(env, contentless)).awarded, 15);
+  env.clock += 60_000;
+  assert.equal((await xp(env, message(env, { channelId: MEDIA_ID, type: MessageType.Reply }))).awarded, 15);
+  const skipped = [
+    { guildId: null }, { guildId: OTHER_GUILD_ID }, { channelId: '200000000000000099' },
+    { author: { id: BOT_ID, bot: true } }, { author: { id: USER_ID, bot: true } },
+    { webhookId: '700000000000000001' }, { system: true }, { partial: true },
+    { type: MessageType.ChannelPinnedMessage }, { createdTimestamp: env.clock - 120_001 },
+    { createdTimestamp: env.clock + 5_001 }, { createdTimestamp: TIME - 1 },
+  ];
+  for (const changes of skipped) assert.equal(await xp(env, message(env, changes)), false, JSON.stringify(changes));
+  assert.equal((await readState(env)).members[USER_ID].xp, 30);
+  assert.equal(env.memberFetches, 0, 'No member fetch is needed below the first milestone.');
+});
+
+test('cooldown watermarks survive restart/replay; concurrent events award once and out-of-order events never award', async t => {
+  const env = await environment(t);
+  const first = message(env);
+  assert.equal((await xp(env, first)).awarded, 15);
+  env.clock += 1_000;
+  const duringCooldown = message(env);
+  assert.equal((await xp(env, duringCooldown)).awarded, 0);
+  assert.equal((await readState(env)).members[USER_ID].lastMessageId, duringCooldown.id);
+  env.clock += 60_000;
+  assert.equal((await run(env)).status, 'complete', 'Provisioning after a process restart must retain cooldown/watermarks.');
+  assert.equal(await xp(env, first), false);
+  assert.equal(await xp(env, duringCooldown), false);
+  const events = Array.from({ length: 20 }, () => message(env));
+  const results = await Promise.all(events.map(event => xp(env, event)));
+  assert.equal(results.reduce((total, result) => total + (result.awarded || 0), 0), 15);
+  assert.equal((await readState(env)).members[USER_ID].xp, 30);
+  env.clock += 60_000;
+  assert.equal(await xp(env, events[0]), false);
+  assert.equal((await xp(env, message(env))).awarded, 15);
+  assert.equal((await readState(env)).members[USER_ID].xp, 45);
+});
+
+test('XP and the role intent are durable before the first single-role PUT; unrelated roles survive', async t => {
+  const env = await environment(t);
+  env.members.get(USER_ID).add(env.manualRole.id);
+  let expectedMessage;
+  env.beforeRoleMutation = async (kind, roleId) => {
+    const state = await readState(env);
+    const record = state.members[USER_ID];
+    assert.equal(record.xp, 105);
+    assert.equal(record.lastMessageId, expectedMessage.id);
+    assert.deepEqual(record.roleAttempt, { kind, roleId, issuedAt: env.clock });
+    assert.equal(record.roleWork, true);
+  };
+  for (let count = 0; count < 7; count++) {
+    expectedMessage = message(env);
+    assert.equal((await xp(env, expectedMessage)).awarded, 15);
+    env.clock += 60_000;
+  }
+  assert.deepEqual(env.mutations, [{ kind: 'add', id: env.roleIds[1], userId: USER_ID }]);
+  assert.ok(env.members.get(USER_ID).has(env.manualRole.id));
+  const record = (await readState(env)).members[USER_ID];
+  assert.deepEqual(record.ownedRoleIds, [env.roleIds[1]]);
+  assert.equal(record.roleWork, false);
+});
+
+test('promotes only to the highest earned milestone and removes only lower roles assigned by this module', async t => {
+  const env = await environment(t);
+  const held = env.members.get(USER_ID);
+  held.add(env.manualRole.id);
+  held.add(env.roleIds[1]);
+  held.add(env.roleIds[5]);
+  held.add(env.roleIds[100]);
+  await seedXp(env, 9990, { ownedRoleIds: [env.roleIds[1]] });
+  assert.equal((await xp(env, message(env))).awarded, 15);
+  assert.deepEqual(env.mutations.map(({ kind, id }) => ({ kind, id })), [
+    { kind: 'add', id: env.roleIds[10] }, { kind: 'remove', id: env.roleIds[1] },
+  ]);
+  assert.ok(held.has(env.roleIds[5]), 'A manual lower milestone must not be removed.');
+  assert.ok(held.has(env.roleIds[100]), 'A manual higher milestone must not be removed.');
+  assert.ok(held.has(env.manualRole.id));
+  assert.deepEqual((await readState(env)).members[USER_ID].ownedRoleIds, [env.roleIds[10]]);
+});
+
+test('a pre-existing manual target role never becomes owned and survives the next promotion', async t => {
+  const env = await environment(t);
+  env.members.get(USER_ID).add(env.roleIds[1]);
+  await seedXp(env, 90);
+  await xp(env, message(env));
+  assert.deepEqual((await readState(env)).members[USER_ID].ownedRoleIds, []);
+  assert.equal(env.mutations.length, 0);
+  await seedXp(env, 2490);
+  env.clock += 60_000;
+  await xp(env, message(env));
+  assert.deepEqual(env.mutations.map(item => item.kind), ['add']);
+  assert.ok(env.members.get(USER_ID).has(env.roleIds[1]));
+  assert.ok(env.members.get(USER_ID).has(env.roleIds[5]));
+});
+
+test('fresh permission/hierarchy and exact unique unmanaged zero-permission role validation blocks every unsafe assignment', async t => {
+  for (const kind of ['permission', 'hierarchy', 'renamed', 'missing', 'duplicate', 'managed', 'privileged', 'guild-binding', 'duplicate-id']) {
+    const env = await environment(t);
+    await seedXp(env, 90);
+    const role = env.roles.get(env.roleIds[1]);
+    if (kind === 'permission') env.me.permissions = new PermissionsBitField(0n);
+    if (kind === 'hierarchy') role.position = 101;
+    if (kind === 'renamed') role.name = 'Edited by owner';
+    if (kind === 'missing') env.roles.delete(role.id);
+    if (kind === 'duplicate') env.roles.set('400000000000000111', { ...role, id: '400000000000000111' });
+    if (kind === 'managed') role.managed = true;
+    if (kind === 'privileged') role.permissions = new PermissionsBitField(P.Administrator);
+    if (kind === 'guild-binding' || kind === 'duplicate-id') {
+      const file = path.join(env.dataDir, 'level-roles.json');
+      const saved = JSON.parse(await fs.readFile(file, 'utf8'));
+      if (kind === 'guild-binding') saved.guildId = OTHER_GUILD_ID;
+      else saved.roleIds[5] = saved.roleIds[1];
+      await fs.writeFile(file, JSON.stringify(saved));
+    }
+    const result = await xp(env, message(env));
+    assert.equal(result.awarded, 15, kind + ': XP persists while role delivery waits.');
+    assert.ok(result.code, kind);
+    assert.equal(env.mutations.length, 0, kind);
+    const record = (await readState(env)).members[USER_ID];
+    assert.equal(record.xp, 105);
+    assert.equal(record.roleWork, true);
+  }
+});
+
+test('uncertain successful PUT recovers from fresh member state after restart without duplicate XP or role mutation', async t => {
+  const env = await environment(t);
+  await seedXp(env, 90);
+  env.loseRoleResponseOnce = 'add';
+  const event = message(env);
+  const result = await xp(env, event);
+  assert.equal(result.awarded, 15);
+  assert.ok(result.code);
+  assert.ok(env.members.get(USER_ID).has(env.roleIds[1]));
+  let record = (await readState(env)).members[USER_ID];
+  assert.equal(record.roleAttempt.kind, 'add');
+  assert.deepEqual(record.ownedRoleIds, []);
+  env.clock += 30_000;
+  assert.equal((await run(env)).status, 'complete');
+  record = (await readState(env)).members[USER_ID];
+  assert.deepEqual(record.ownedRoleIds, [env.roleIds[1]]);
+  assert.equal(record.roleAttempt, null);
+  assert.equal(record.xp, 105);
+  assert.equal(await xp(env, event), false);
+  assert.equal(env.mutations.length, 1);
+});
+
+test('partial promotion with a lost DELETE response preserves the new role and finishes cleanup on retry', async t => {
+  const env = await environment(t);
+  env.members.get(USER_ID).add(env.roleIds[1]);
+  env.members.get(USER_ID).add(env.manualRole.id);
+  await seedXp(env, 2490, { ownedRoleIds: [env.roleIds[1]] });
+  env.loseRoleResponseOnce = 'remove';
+  assert.equal((await xp(env, message(env))).awarded, 15);
+  let record = (await readState(env)).members[USER_ID];
+  assert.equal(record.roleAttempt.kind, 'remove');
+  assert.ok(env.members.get(USER_ID).has(env.roleIds[5]));
+  assert.ok(!env.members.get(USER_ID).has(env.roleIds[1]));
+  env.clock += 30_000;
+  assert.equal((await run(env)).status, 'complete');
+  record = (await readState(env)).members[USER_ID];
+  assert.deepEqual(record.ownedRoleIds, [env.roleIds[5]]);
+  assert.equal(record.roleAttempt, null);
+  assert.equal(env.mutations.length, 2);
+  assert.ok(env.members.get(USER_ID).has(env.manualRole.id));
+});
+
+test('a definitely rejected PUT cannot later claim a manual role; retry work is bounded and backs off', async t => {
+  const env = await environment(t);
+  await seedXp(env, 90);
+  env.rejectRoleOnce = { kind: 'add', error: Object.assign(new Error('Forbidden'), { status: 403, code: 50013 }) };
+  await xp(env, message(env));
+  let record = (await readState(env)).members[USER_ID];
+  assert.equal(record.roleAttempt, null);
+  assert.equal(record.nextRoleRetryAt, env.clock + 30_000);
+  env.members.get(USER_ID).add(env.roleIds[1]);
+  const fetched = env.memberFetches;
+  assert.equal((await run(env)).status, 'pending');
+  assert.equal(env.memberFetches, fetched, 'Do not retry before the backoff expires.');
+  env.clock += 30_000;
+  assert.equal((await run(env)).status, 'complete');
+  record = (await readState(env)).members[USER_ID];
+  assert.deepEqual(record.ownedRoleIds, [], 'The role was manually added after a definitive rejection.');
+  for (let index = 0; index < 7; index++) {
+    const id = (BigInt(USER_ID) + 10n + BigInt(index)).toString();
+    env.members.set(id, new Set([GUILD_ID]));
+    await seedXp(env, 105, { roleWork: true }, id);
+  }
+  const start = env.memberFetches;
+  const batch = await run(env);
+  assert.equal(batch.reconciled, 5);
+  assert.equal(batch.pendingRoles, 2);
+  assert.equal(env.memberFetches - start, 5);
+  assert.equal((await run(env)).status, 'complete');
+});
+
+test('malformed/cross-bound state never resets XP, registers commands or changes roles', async t => {
+  for (const source of ['{broken', 'null', '[]']) {
+    const env = await environment(t);
+    await fs.writeFile(statePath(env), source);
+    const result = await run(env);
+    assert.equal(result.code, 'STATE_INVALID');
+    assert.equal((await xp(env, message(env))).code, 'STATE_INVALID');
+    assert.equal(await fs.readFile(statePath(env), 'utf8'), source);
+    assert.equal(env.commandMutations.length, 2);
+    assert.equal(env.mutations.length, 0);
+  }
+  for (const field of ['guildId', 'botId']) {
+    const env = await environment(t);
+    const state = await readState(env);
+    state[field] = OTHER_GUILD_ID;
+    await writeState(env, state);
+    assert.equal((await run(env)).code, field === 'guildId' ? 'GUILD_BINDING_CONFLICT' : 'BOT_BINDING_CONFLICT');
+    assert.deepEqual(await readState(env), state);
+    assert.equal(env.mutations.length, 0);
+  }
+});
+
+test('max XP remains capped, while independent users earn on independent cooldowns', async t => {
+  const env = await environment(t);
+  await seedXp(env, 999_995);
+  assert.equal((await xp(env, message(env))).awarded, 5);
+  assert.equal((await readState(env)).members[USER_ID].xp, 1_000_000);
+  assert.equal((await xp(env, message(env, { author: { id: USER_2, bot: false } }))).awarded, 15);
+  env.clock += 60_000;
+  assert.equal((await xp(env, message(env))).awarded, 0);
+  assert.equal((await readState(env)).members[USER_ID].xp, 1_000_000);
+});
+
+test('slash commands acknowledge ephemerally before I/O, bind exact command/guild IDs and support another member', async t => {
+  const env = await environment(t);
+  await seedXp(env, 2600);
+  await seedXp(env, 125, {}, USER_2);
+  const state = await readState(env);
+  function interaction(name, changes = {}) {
+    const trace = [];
+    return {
+      trace, client: env.client, guildId: GUILD_ID, commandName: name, commandId: state.commands[name]?.id,
+      user: { id: USER_ID, bot: false }, isChatInputCommand: () => true,
+      options: { getUser: () => ({ id: USER_2, bot: false }) },
+      async deferReply(payload) { trace.push(['defer', payload]); },
+      async editReply(payload) { trace.push(['edit', payload]); }, ...changes,
+    };
+  }
+  const rank = interaction('rank');
+  assert.equal(await handleLevelInteraction(rank, options(env)), true);
+  assert.deepEqual(rank.trace[0], ['defer', { flags: MessageFlags.Ephemeral }]);
+  assert.equal(rank.trace[1][1].flags, MessageFlags.IsComponentsV2);
+  assert.match(allText(rank.trace[1][1]), /500000000000000002/);
+  assert.match(allText(rank.trace[1][1]), /125 XP/);
+  const board = interaction('leaderboard');
+  await handleLevelInteraction(board, options(env));
+  assert.match(allText(board.trace[1][1]), /Community Leaderboard/);
+  const foreign = interaction('rank', { commandId: '600000000000000099' });
+  await handleLevelInteraction(foreign, options(env));
+  assert.match(allText(foreign.trace[1][1]), /not ready/);
+  const elsewhere = interaction('rank', { guildId: OTHER_GUILD_ID });
+  await handleLevelInteraction(elsewhere, options(env));
+  assert.match(allText(elsewhere.trace[1][1]), /Use this command in the Pet Crackers server/);
+  assert.equal(await handleLevelInteraction(interaction('help'), options(env)), false);
+});

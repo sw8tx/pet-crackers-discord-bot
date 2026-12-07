@@ -1,0 +1,560 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const os = require('node:os');
+const {
+  Client, Collection, ChannelType, ComponentType, MessageFlags, MessagePayload, ModalBuilder,
+  ModalSubmitFields, PermissionsBitField, PermissionFlagsBits: P, createComponentBuilder,
+} = require('../bot/node_modules/discord.js');
+const { provisionSuggestions, handleSuggestionInteraction } = require('../bot/suggestions.cjs');
+const {
+  SUGGESTION_IDS: IDS, buildSuggestionPanel, buildSuggestionModal, buildSuggestionCard,
+  buildSuggestionHelp, buildMySuggestions, buildSuggestionStatus,
+} = require('../bot/suggestion-content.cjs');
+
+const GUILD_ID = '100000000000000001';
+const OTHER_GUILD_ID = '100000000000000002';
+const CHANNEL_ID = '200000000000000001';
+const OTHER_CHANNEL_ID = '200000000000000002';
+const BOT_ID = '300000000000000001';
+const USER_ID = '300000000000000002';
+const OTHER_USER_ID = '300000000000000003';
+const ADMIN_ID = '300000000000000004';
+const clone = value => JSON.parse(JSON.stringify(value));
+
+function messageText(payload) {
+  let result = payload.content || '';
+  function walk(value) {
+    result += '\n' + (value.content || '');
+    for (const child of value.components || []) walk(child);
+    if (value.accessory) walk(value.accessory);
+  }
+  for (const component of payload.components || []) walk(component);
+  return result;
+}
+function validateV2(payload) {
+  assert.ok(Number(payload.flags) & MessageFlags.IsComponentsV2);
+  assert.equal(payload.content, undefined);
+  assert.equal(payload.embeds, undefined);
+  assert.deepEqual(payload.allowedMentions.parse, []);
+  assert.ok(messageText(payload).length < 4050);
+  assert.ok(payload.components.every(component => component.type !== ComponentType.Container));
+  for (const component of payload.components) createComponentBuilder(component).toJSON();
+}
+function guild(id = GUILD_ID) {
+  const everyone = { id, permissions: new PermissionsBitField([P.ViewChannel, P.SendMessages, P.ReadMessageHistory]) };
+  const me = { id: BOT_ID, permissions: new PermissionsBitField([P.ViewChannel, P.SendMessages, P.ReadMessageHistory]) };
+  const value = {
+    id, available: true, ownerId: ADMIN_ID, mutations: [],
+    roles: { everyone }, members: { me, fetchMe: async () => me },
+    channels: { cache: new Collection() },
+  };
+  let nextMessage = 400000000000000000n;
+  value.addChannel = channelId => {
+    const messages = new Collection();
+    const channel = {
+      id: channelId, guildId: id, guild: value, type: ChannelType.GuildText,
+      viewable: true, flags: { bitfield: 0n },
+      permissionsFor(subject) { return subject?.id === BOT_ID ? me.permissions : everyone.permissions; },
+      messages: { cache: messages },
+    };
+    channel.addMessage = (payload, authorId = BOT_ID) => {
+      const message = {
+        id: (++nextMessage).toString(), channelId, guildId: id, author: { id: authorId, bot: authorId === BOT_ID },
+        webhookId: null, nonce: payload.nonce, components: clone(payload.components || []),
+        async edit(edit) {
+          value.ioGuard?.();
+          validateV2(edit);
+          await value.beforeEdit?.(message, edit);
+          value.mutations.push({ action: 'edit', channelId, messageId: message.id, payload: edit });
+          if (value.rejectEditOnce) { const error = value.rejectEditOnce; value.rejectEditOnce = null; throw error; }
+          message.components = clone(edit.components);
+          if (value.loseEditResponseOnce) {
+            value.loseEditResponseOnce = false;
+            throw Object.assign(new Error('Lost edit response'), { code: 'ECONNRESET' });
+          }
+          return message;
+        },
+      };
+      messages.set(message.id, message);
+      return message;
+    };
+    channel.messages.fetch = async options => {
+      value.ioGuard?.();
+      if (value.fetchError) throw value.fetchError;
+      const messageId = typeof options === 'string' ? options : options?.message;
+      if (messageId) {
+        if (!messages.has(messageId)) throw Object.assign(new Error('Unknown Message'), { code: 10008, status: 404 });
+        return messages.get(messageId);
+      }
+      const rows = [...messages.values()].filter(message => !options?.before || BigInt(message.id) < BigInt(options.before));
+      rows.sort((a, b) => BigInt(a.id) > BigInt(b.id) ? -1 : 1);
+      return new Collection(rows.slice(0, options?.limit || 100).map(message => [message.id, message]));
+    };
+    channel.send = async payload => {
+      value.ioGuard?.();
+      validateV2(payload);
+      assert.equal(payload.enforceNonce, true);
+      assert.match(payload.nonce, /^[a-f0-9]{24}$/);
+      value.mutations.push({ action: 'send', channelId, payload });
+      if (value.rejectSendOnce) { const error = value.rejectSendOnce; value.rejectSendOnce = null; throw error; }
+      const message = channel.addMessage(payload);
+      if (value.loseSendResponseOnce) {
+        value.loseSendResponseOnce = false;
+        throw Object.assign(new Error('Lost send response'), { code: 'ECONNRESET' });
+      }
+      return message;
+    };
+    value.channels.cache.set(channelId, channel);
+    return channel;
+  };
+  value.channels.fetch = async channelId => { value.ioGuard?.(); return value.channels.cache.get(channelId) || null; };
+  value.channels.create = async () => { throw new Error('Suggestions must never create a channel.'); };
+  value.channel = value.addChannel(CHANNEL_ID);
+  value.addChannel(OTHER_CHANNEL_ID);
+  return value;
+}
+async function environment(t) {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pet-crackers-suggestions-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const primary = guild();
+  const other = guild(OTHER_GUILD_ID);
+  const client = { user: { id: BOT_ID }, guilds: { cache: new Collection([[GUILD_ID, primary], [OTHER_GUILD_ID, other]]) } };
+  const env = { dataDir, guild: primary, other, client, time: Date.now(), nextInteraction: 500000000000000000n };
+  await fs.writeFile(path.join(dataDir, 'server-layout.json'), JSON.stringify({ schema: 1, guildId: GUILD_ID,
+    categoryIds: {}, channelIds: { suggestions: CHANNEL_ID }, completedVersion: null }));
+  return env;
+}
+const options = env => ({ dataDir: env.dataDir, now: () => env.time });
+const run = env => provisionSuggestions(env.client, options(env));
+const handle = (env, interaction) => handleSuggestionInteraction(interaction, options(env));
+const readIndex = env => fs.readFile(path.join(env.dataDir, 'suggestions.json'), 'utf8').then(JSON.parse);
+const readIdea = (env, nonce) => fs.readFile(path.join(env.dataDir, 'suggestions', 'items', nonce + '.json'), 'utf8').then(JSON.parse);
+const sends = env => env.guild.mutations.filter(item => item.action === 'send');
+const edits = env => env.guild.mutations.filter(item => item.action === 'edit');
+function interaction(env, customId, changes = {}) {
+  const calls = [];
+  return {
+    id: (++env.nextInteraction).toString(), client: env.client, guildId: GUILD_ID, guild: env.guild,
+    channelId: CHANNEL_ID, channel: env.guild.channel, user: { id: USER_ID, bot: false },
+    memberPermissions: new PermissionsBitField(), message: env.guild.channel.messages.cache.first(),
+    customId, calls, deferred: false, replied: false,
+    isButton: () => true, isModalSubmit: () => false, isStringSelectMenu: () => false, isFromMessage: () => true,
+    async showModal(modal) {
+      assert.equal(this.deferred || this.replied, false);
+      calls.push({ action: 'modal', payload: modal.toJSON() }); this.replied = true;
+    },
+    async deferReply(payload) {
+      assert.ok(Number(payload.flags) & MessageFlags.Ephemeral);
+      calls.push({ action: 'defer', payload }); this.deferred = true;
+    },
+    async reply(payload) {
+      assert.ok(Number(payload.flags) & MessageFlags.Ephemeral);
+      calls.push({ action: 'reply', payload }); this.replied = true;
+    },
+    async editReply(payload) {
+      assert.equal(this.deferred, true);
+      assert.equal(Number(payload.flags || 0) & MessageFlags.Ephemeral, 0);
+      calls.push({ action: 'reply', payload }); this.replied = true;
+    },
+    ...changes,
+  };
+}
+async function prepared(t) {
+  const env = await environment(t);
+  assert.equal((await run(env)).status, 'complete');
+  return env;
+}
+async function openForm(env, userId = USER_ID) {
+  const event = interaction(env, IDS.submit, { user: { id: userId } });
+  assert.equal(await handle(env, event), true);
+  assert.equal(event.calls[0]?.action, 'modal');
+  return event.calls[0].payload.custom_id.slice(IDS.formPrefix.length);
+}
+function submit(env, nonce, changes = {}) {
+  const values = { title: 'Favourite pets filter', idea: 'Add a favourite-pets filter to the inventory.',
+    benefit: 'Find our favourite pets faster.', ...changes.values };
+  const fields = new ModalSubmitFields(Object.entries(values).map(([customId, value]) => ({
+    type: ComponentType.Label, component: { type: ComponentType.TextInput, customId, value },
+  })));
+  return interaction(env, IDS.formPrefix + nonce, { isButton: () => false, isModalSubmit: () => true, fields, ...changes });
+}
+async function publish(env, userId = USER_ID, values = {}) {
+  const nonce = await openForm(env, userId);
+  await handle(env, submit(env, nonce, { user: { id: userId }, values }));
+  return readIdea(env, nonce);
+}
+function cardAction(env, idea, action, changes = {}) {
+  const select = action === 'status';
+  const prefix = action === 'up' ? IDS.upPrefix : action === 'down' ? IDS.downPrefix : IDS.statusPrefix;
+  return interaction(env, prefix + idea.nonce, {
+    message: env.guild.channel.messages.cache.get(idea.messageId),
+    isButton: () => !select, isStringSelectMenu: () => select, ...changes,
+  });
+}
+function statusAction(env, idea, status, changes = {}) {
+  return cardAction(env, idea, 'status', { user: { id: ADMIN_ID }, memberPermissions: new PermissionsBitField(P.Administrator),
+    values: [status], ...changes });
+}
+function responseText(event) { return event.calls.filter(call => call.action === 'reply').map(call => messageText(call.payload)).join('\n'); }
+
+test('real Discord builders serialize flat panels, public native modal, bounded escaped cards and private replies', () => {
+  const nonce = 'a'.repeat(24);
+  const idea = { nonce, authorId: USER_ID, title: '*'.repeat(100), idea: '<@everyone>'.repeat(100),
+    benefit: '['.repeat(500), status: 'planned', votes: { [USER_ID]: { choice: 'up' } },
+    guildId: GUILD_ID, channelId: CHANNEL_ID, messageId: '400000000000000001', statusBy: ADMIN_ID, statusAt: Date.now() };
+  const client = new Client({ intents: [] });
+  for (const payload of [buildSuggestionPanel(), buildSuggestionCard({ idea }), buildSuggestionHelp(),
+    buildMySuggestions([idea]), buildSuggestionStatus({ text: 'Saved.', idea })]) {
+    validateV2(payload);
+    assert.ok(MessagePayload.create({ client }, payload).resolveBody().body.flags & MessageFlags.IsComponentsV2);
+  }
+  const card = buildSuggestionCard({ idea });
+  assert.equal(messageText(card).includes('@everyone'), false);
+  assert.ok(messageText(card).includes('<@' + USER_ID + '>'));
+  const modal = new ModalBuilder(buildSuggestionModal({ nonce }).toJSON()).toJSON();
+  assert.equal(modal.components.length, 3);
+  assert.equal(modal.components[0].component.max_length, 100);
+  assert.equal(modal.components[1].component.max_length, 1000);
+  assert.equal(modal.components[2].component.max_length, 500);
+  assert.equal(modal.components[2].component.required, false);
+  assert.match(modal.components[0].description, /public/i);
+  assert.ok(modal.components.every(component => component.type === ComponentType.Label));
+});
+
+test('provisions one owned panel only in the saved public suggestions channel', async t => {
+  const env = await prepared(t);
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal(sends(env).length, 1);
+  assert.equal(edits(env).length, 0);
+  assert.equal(sends(env)[0].channelId, CHANNEL_ID);
+  assert.equal(env.other.mutations.length, 0);
+  const panel = JSON.parse(await fs.readFile(path.join(env.dataDir, 'suggestions-panel.json'), 'utf8'));
+  assert.equal(panel.messageId, env.guild.channel.messages.cache.first().id);
+});
+
+test('never publishes in a private channel or guesses a replacement channel', async t => {
+  const env = await environment(t);
+  env.guild.roles.everyone.permissions.remove(P.ViewChannel);
+  const result = await run(env);
+  assert.equal(result.status, 'pending');
+  assert.equal(result.code, 'PRIVATE_CHANNEL_CONFLICT');
+  assert.equal(sends(env).length, 0);
+  env.guild.roles.everyone.permissions.add(P.ViewChannel);
+  env.guild.channels.cache.delete(CHANNEL_ID);
+  assert.equal((await run(env)).code, 'SAVED_CHANNEL_UNAVAILABLE');
+  assert.equal(sends(env).length, 0);
+});
+
+test('opens the modal without REST calls and binds its persisted nonce to actor, guild, channel, source and expiry', async t => {
+  const env = await prepared(t);
+  env.guild.ioGuard = () => { throw new Error('No remote request before showing the modal.'); };
+  const nonce = await openForm(env);
+  const form = JSON.parse(await fs.readFile(path.join(env.dataDir, 'suggestions', 'forms', USER_ID + '.json'), 'utf8'));
+  assert.equal(form.nonce, nonce);
+  assert.equal(form.userId, USER_ID);
+  assert.equal(form.guildId, GUILD_ID);
+  assert.equal(form.channelId, CHANNEL_ID);
+  assert.equal(form.sourceMessageId, env.guild.channel.messages.cache.first().id);
+  assert.equal(form.expiresAt, env.time + 15 * 60 * 1000);
+});
+
+test('acknowledges privately before submission I/O and publishes one escaped public idea', async t => {
+  const env = await prepared(t);
+  const nonce = await openForm(env);
+  const event = submit(env, nonce, { values: { title: '@everyone [click](https://example.test)', benefit: '' } });
+  env.guild.ioGuard = () => assert.equal(event.deferred, true);
+  assert.equal(await handle(env, event), true);
+  env.guild.ioGuard = null;
+  const idea = await readIdea(env, nonce);
+  assert.equal(idea.status, 'under_review');
+  assert.equal(idea.authorId, USER_ID);
+  assert.equal(idea.renderedRevision, 0);
+  assert.equal(event.calls[0].action, 'defer');
+  assert.equal(sends(env).length, 2);
+  assert.equal(sends(env)[1].payload.nonce, nonce);
+  assert.equal(sends(env)[1].channelId, CHANNEL_ID);
+  assert.equal(messageText(sends(env)[1].payload).includes('@everyone'), false);
+  assert.match(responseText(event), /now public/);
+  assert.ok((await readIndex(env)).ideas[nonce]);
+});
+
+test('rejects actor, source, guild, expiry and replay mismatches without extra posts', async t => {
+  const env = await prepared(t);
+  const nonce = await openForm(env);
+  for (const changes of [{ user: { id: OTHER_USER_ID } }, { guildId: OTHER_GUILD_ID }, { channelId: OTHER_CHANNEL_ID }]) {
+    const event = submit(env, nonce, changes);
+    await handle(env, event);
+    assert.match(responseText(event), /expired|unavailable/);
+  }
+  assert.equal(sends(env).length, 1);
+  const accepted = submit(env, nonce);
+  await handle(env, accepted);
+  assert.equal(sends(env).length, 2);
+  const replay = submit(env, nonce);
+  await handle(env, replay);
+  assert.match(responseText(replay), /already used/);
+  assert.equal(sends(env).length, 2);
+  const expired = await openForm(env, OTHER_USER_ID);
+  env.time += 15 * 60 * 1000;
+  const event = submit(env, expired, { user: { id: OTHER_USER_ID } });
+  await handle(env, event);
+  assert.match(responseText(event), /expired/);
+  assert.equal(sends(env).length, 2);
+});
+
+test('public submission revalidates visibility even if the form was opened while the channel was public', async t => {
+  const env = await prepared(t);
+  const nonce = await openForm(env);
+  env.guild.roles.everyone.permissions.remove(P.ViewChannel);
+  await handle(env, submit(env, nonce));
+  assert.deepEqual((await readIndex(env)).ideas, {});
+  assert.equal(sends(env).length, 1);
+});
+
+test('enforces ten-minute cooldown and three unresolved suggestions, releasing a slot after a team decision', async t => {
+  const env = await prepared(t);
+  const first = await publish(env);
+  const tooSoon = submit(env, await openForm(env));
+  await handle(env, tooSoon);
+  assert.match(responseText(tooSoon), /10 minutes/);
+  for (let count = 0; count < 2; count++) { env.time += 10 * 60 * 1000; await publish(env); }
+  env.time += 10 * 60 * 1000;
+  const fourth = submit(env, await openForm(env));
+  await handle(env, fourth);
+  assert.match(responseText(fourth), /3 unresolved/);
+  assert.equal(Object.keys((await readIndex(env)).ideas).length, 3);
+  await handle(env, statusAction(env, first, 'declined'));
+  await publish(env);
+  assert.equal(Object.keys((await readIndex(env)).ideas).length, 4);
+});
+
+test('recovers a successful POST with a lost response from exact owned history without duplicating it', async t => {
+  const env = await prepared(t);
+  const nonce = await openForm(env);
+  env.guild.loseSendResponseOnce = true;
+  const event = submit(env, nonce);
+  await handle(env, event);
+  assert.match(responseText(event), /was saved/);
+  assert.equal((await readIdea(env, nonce)).messageId, null);
+  assert.equal(sends(env).length, 2);
+  assert.equal((await run(env)).status, 'complete');
+  const idea = await readIdea(env, nonce);
+  assert.ok(idea.messageId);
+  assert.equal(idea.renderedRevision, 0);
+  assert.equal(sends(env).length, 2);
+});
+
+test('never repeats an uncertain POST even when no resulting message can be found', async t => {
+  const env = await prepared(t);
+  const nonce = await openForm(env);
+  env.guild.rejectSendOnce = Object.assign(new Error('Ambiguous timeout'), { code: 'ETIMEDOUT' });
+  await handle(env, submit(env, nonce));
+  assert.equal((await readIdea(env, nonce)).messageAttempted, true);
+  assert.equal((await run(env)).code, 'MESSAGE_CREATE_UNCERTAIN');
+  assert.equal((await run(env)).code, 'MESSAGE_CREATE_UNCERTAIN');
+  assert.equal(sends(env).length, 2);
+});
+
+test('a fresh never-attempted nonce can publish in a channel with more than 1000 unrelated messages', async t => {
+  const env = await prepared(t);
+  for (let count = 0; count < 1005; count++) env.guild.channel.addMessage({ components: [] }, OTHER_USER_ID);
+  const originalFetch = env.guild.channel.messages.fetch;
+  env.guild.channel.messages.fetch = async options => {
+    assert.ok(typeof options === 'string' || options?.message, 'A never-attempted random nonce needs no history scan.');
+    return originalFetch(options);
+  };
+  const idea = await publish(env);
+  assert.ok(idea.messageId);
+  assert.equal(idea.renderedRevision, 0);
+  assert.equal(sends(env).length, 2);
+});
+
+test('an inconclusive message fetch never marks a valid card deleted or consumes a vote', async t => {
+  const env = await prepared(t);
+  const idea = await publish(env);
+  const event = cardAction(env, idea, 'up');
+  const originalFetch = env.guild.channel.messages.fetch;
+  env.guild.channel.messages.fetch = async options => options?.message === idea.messageId ? null : originalFetch(options);
+  await handle(env, event);
+  const saved = await readIdea(env, idea.nonce);
+  assert.equal(saved.unavailable, false);
+  assert.deepEqual(saved.votes, {});
+  assert.equal(sends(env).length, 2);
+});
+
+test('one member has one durable vote, with toggle, switch, replay and concurrent updates handled consistently', async t => {
+  const env = await prepared(t);
+  const idea = await publish(env);
+  const up = cardAction(env, idea, 'up');
+  await handle(env, up);
+  assert.equal((await readIdea(env, idea.nonce)).votes[USER_ID].choice, 'up');
+  await handle(env, cardAction(env, idea, 'down'));
+  assert.equal((await readIdea(env, idea.nonce)).votes[USER_ID].choice, 'down');
+  await handle(env, cardAction(env, idea, 'down'));
+  assert.equal((await readIdea(env, idea.nonce)).votes[USER_ID].choice, null);
+  await handle(env, cardAction(env, idea, 'up', { id: up.id }));
+  assert.equal((await readIdea(env, idea.nonce)).votes[USER_ID].choice, null);
+  await Promise.all([
+    handle(env, cardAction(env, idea, 'up')),
+    handle(env, cardAction(env, idea, 'up')),
+    handle(env, cardAction(env, idea, 'down', { user: { id: OTHER_USER_ID } })),
+  ]);
+  const saved = await readIdea(env, idea.nonce);
+  assert.equal(saved.votes[USER_ID].choice, null);
+  assert.equal(saved.votes[OTHER_USER_ID].choice, 'down');
+  assert.equal(saved.renderedRevision, saved.revision);
+  const text = messageText(env.guild.channel.messages.cache.get(idea.messageId));
+  assert.match(text, /0 upvotes · 1 downvotes/);
+});
+
+test('out-of-order private ACK responses do not reverse successive vote toggles or delay other ACKs', async t => {
+  const env = await prepared(t);
+  const idea = await publish(env);
+  const first = cardAction(env, idea, 'up');
+  const second = cardAction(env, idea, 'up');
+  let releaseFirst;
+  const blocked = new Promise(resolve => { releaseFirst = resolve; });
+  const originalAck = first.deferReply;
+  first.deferReply = async function (payload) {
+    await originalAck.call(this, payload);
+    await blocked;
+  };
+  const firstJob = handle(env, first);
+  const secondJob = handle(env, second);
+  assert.equal(first.deferred, true);
+  assert.equal(second.deferred, true, 'A preceding action must not block this interaction’s acknowledgement.');
+  await new Promise(resolve => setImmediate(resolve));
+  releaseFirst();
+  await Promise.all([firstJob, secondJob]);
+  const saved = await readIdea(env, idea.nonce);
+  assert.equal(saved.votes[USER_ID].choice, null);
+  assert.equal(saved.votes[USER_ID].interactionId, second.id);
+});
+
+test('rejects bots, forged cards and nonadministrator status updates', async t => {
+  const env = await prepared(t);
+  const idea = await publish(env);
+  const startingEdits = edits(env).length;
+  const botVote = cardAction(env, idea, 'up', { user: { id: OTHER_USER_ID, bot: true } });
+  await handle(env, botVote);
+  assert.match(responseText(botVote), /Bots cannot/);
+  const denied = statusAction(env, idea, 'added', { user: { id: OTHER_USER_ID }, memberPermissions: new PermissionsBitField() });
+  await handle(env, denied);
+  assert.match(responseText(denied), /administrators/);
+  const original = env.guild.channel.messages.cache.get(idea.messageId);
+  const human = env.guild.channel.addMessage(original, OTHER_USER_ID);
+  assert.equal(await handle(env, cardAction(env, idea, 'up', { message: human })), false);
+  const copy = env.guild.channel.addMessage(original);
+  await handle(env, cardAction(env, idea, 'up', { message: copy }));
+  assert.equal(edits(env).length, startingEdits);
+  assert.equal((await readIdea(env, idea.nonce)).status, 'under_review');
+  assert.deepEqual((await readIdea(env, idea.nonce)).votes, {});
+});
+
+test('administrator statuses persist actor and time, close voting and can reopen the same card', async t => {
+  const env = await prepared(t);
+  const idea = await publish(env);
+  await handle(env, statusAction(env, idea, 'planned'));
+  await handle(env, cardAction(env, idea, 'up'));
+  await handle(env, statusAction(env, idea, 'added'));
+  let saved = await readIdea(env, idea.nonce);
+  assert.equal(saved.status, 'added');
+  assert.equal(saved.statusBy, ADMIN_ID);
+  assert.equal(saved.statusAt, env.time);
+  const message = env.guild.channel.messages.cache.get(idea.messageId);
+  const votes = message.components.find(component => component.type === ComponentType.ActionRow).components;
+  assert.ok(votes.every(button => button.disabled));
+  const event = cardAction(env, idea, 'down');
+  await handle(env, event);
+  assert.match(responseText(event), /Voting is closed/);
+  assert.equal((await readIdea(env, idea.nonce)).votes[USER_ID].choice, 'up');
+  await handle(env, statusAction(env, idea, 'under_review'));
+  await handle(env, cardAction(env, idea, 'down'));
+  saved = await readIdea(env, idea.nonce);
+  assert.equal(saved.votes[USER_ID].choice, 'down');
+  assert.equal(saved.messageId, idea.messageId);
+  assert.equal(sends(env).length, 2);
+});
+
+test('persists votes before editing and repairs stale displays after a restart without another vote', async t => {
+  const env = await prepared(t);
+  const idea = await publish(env);
+  env.guild.rejectEditOnce = Object.assign(new Error('Temporary REST failure'), { status: 503 });
+  const event = cardAction(env, idea, 'up');
+  await handle(env, event);
+  const saved = await readIdea(env, idea.nonce);
+  assert.equal(saved.votes[USER_ID].choice, 'up');
+  assert.ok(saved.renderedRevision < saved.revision);
+  assert.match(responseText(event), /still refreshing/);
+  delete require.cache[require.resolve('../bot/suggestions.cjs')];
+  const restarted = require('../bot/suggestions.cjs');
+  assert.equal((await restarted.provisionSuggestions(env.client, options(env))).status, 'complete');
+  const repaired = await readIdea(env, idea.nonce);
+  assert.equal(repaired.renderedRevision, repaired.revision);
+  assert.equal(repaired.votes[USER_ID].choice, 'up');
+  assert.equal(sends(env).length, 2);
+});
+
+test('does not recreate a manually deleted idea or panel and does not mutate a missing card', async t => {
+  const env = await prepared(t);
+  const idea = await publish(env);
+  const event = cardAction(env, idea, 'up');
+  env.guild.channel.messages.cache.delete(idea.messageId);
+  await handle(env, event);
+  assert.equal((await readIdea(env, idea.nonce)).unavailable, true);
+  assert.deepEqual((await readIdea(env, idea.nonce)).votes, {});
+  await run(env);
+  assert.equal(sends(env).length, 2);
+  const mine = interaction(env, IDS.mine);
+  await handle(env, mine);
+  assert.match(responseText(mine), /Original message unavailable/);
+  env.guild.channel.messages.cache.delete(env.guild.channel.messages.cache.first().id);
+  assert.equal((await run(env)).code, 'MESSAGE_UNAVAILABLE');
+  assert.equal(sends(env).length, 2);
+});
+
+test('recovers an orphaned local record after a crash between record and index writes', async t => {
+  const env = await prepared(t);
+  const idea = await publish(env);
+  const state = await readIndex(env);
+  delete state.ideas[idea.nonce];
+  await fs.writeFile(path.join(env.dataDir, 'suggestions.json'), JSON.stringify(state));
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal((await readIndex(env)).ideas[idea.nonce].authorId, USER_ID);
+  assert.equal(sends(env).length, 2);
+});
+
+test('My Suggestions stays private and only lists the requesting member’s recent ideas', async t => {
+  const env = await prepared(t);
+  const own = await publish(env, USER_ID, { title: 'My favourite pets' });
+  await publish(env, OTHER_USER_ID, { title: 'A different member idea' });
+  const mine = interaction(env, IDS.mine);
+  env.guild.ioGuard = () => assert.equal(mine.deferred, true);
+  await handle(env, mine);
+  env.guild.ioGuard = null;
+  assert.equal(mine.calls[0].action, 'defer');
+  assert.ok(mine.calls[0].payload.flags & MessageFlags.Ephemeral);
+  const text = responseText(mine);
+  assert.match(text, /My favourite pets/);
+  assert.equal(text.includes('A different member idea'), false);
+  assert.ok(text.includes('/' + own.messageId));
+  assert.equal(sends(env).length, 3);
+});
+
+test('corrupt persisted records fail closed without losing or replacing their original data', async t => {
+  const env = await prepared(t);
+  const idea = await publish(env);
+  const filename = path.join(env.dataDir, 'suggestions', 'items', idea.nonce + '.json');
+  const corrupt = { ...idea, authorId: OTHER_USER_ID };
+  await fs.writeFile(filename, JSON.stringify(corrupt));
+  const event = cardAction(env, idea, 'up');
+  await handle(env, event);
+  assert.match(responseText(event), /could not be completed/);
+  assert.equal((await run(env)).code, 'STATE_INVALID');
+  assert.equal(sends(env).length, 2);
+  assert.equal((await readIdea(env, idea.nonce)).authorId, OTHER_USER_ID);
+});

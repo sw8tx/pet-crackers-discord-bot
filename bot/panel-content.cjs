@@ -50,7 +50,7 @@ function buildWelcomePanel({ channels = {}, emojiIds = {}, bannerUrl = BANNER_UR
     `${icon(emojiIds, 'pc_bell', '🔔')} **News & previews**\n${channel(channels, 'announcements')} · ${channel(channels, 'updates')}`,
     `${icon(emojiIds, 'pc_chat', '💬')} **Make yourself at home**\n${channel(channels, 'general')} · ${channel(channels, 'media')} · ${channel(channels, 'hangout')}`,
     `${icon(emojiIds, 'pc_gift', '🎁')} **Codes & community rewards**\n${channel(channels, 'codes')} · ${channel(channels, 'giveaways')}`,
-    `${icon(emojiIds, 'pc_ticket', '🎟️')} **Help us make it better**\n${channel(channels, 'support')} · ${channel(channels, 'bug-reports')} · ${channel(channels, 'suggestions')}`,
+    `${icon(emojiIds, 'pc_ticket', '🎟️')} **Help, ideas & applications**\n${channel(channels, 'support')} · ${channel(channels, 'bug-reports')} · ${channel(channels, 'suggestions')}`,
   ].join('\n\n');
   const firstRow = new ActionRowBuilder().addComponents(
     button('rules', 'Server Rules', ButtonStyle.Secondary, 'pc_book', '📖', emojiIds),
@@ -107,6 +107,7 @@ function buildInfoReply(topic, { channels = {}, emojiIds = {} } = {}) {
     case 'levels':
       return infoCard('levels', `${e('pc_luck', '🍀')} Level Perks`, [
         '**Seven milestones for your Pet Crackers journey.** Each level has its own community role:',
+        `${e('pc_chat', '💬')} **Earn XP by joining the conversation**\nMessages in ${c('general')} and ${c('media')} earn **15 XP**, at most once every **60 seconds**. Use **/rank** for your progress and **/leaderboard** for the top 10.`,
         `${e('pc_paw', '🐾')} **Level 1 · Newcomer**\nThe mint-coloured starting rank. Welcome to the community!`,
         `${e('pc_luck', '🍀')} **Level 5 · Little Explorer**\nA cyan role for your first milestone.`,
         `${e('pc_star', '⭐')} **Level 10 · Hatchling**\nA blue role to mark your progress.`,
@@ -114,7 +115,7 @@ function buildInfoReply(topic, { channels = {}, emojiIds = {} } = {}) {
         `${e('pc_gem', '💎')} **Level 50 · Star Collector**\nA lilac role and planned eligibility for community spotlights.`,
         `${e('pc_trophy', '🏆')} **Level 75 · Pet Champion**\nA gold role for a major community milestone.`,
         `${e('pc_crown', '👑')} **Level 100 · Cracker Legend**\nA rose-coloured role. An exclusive launch cosmetic is planned.`,
-      ].join('\n\n'), 'Automatic leveling and reward claims are not active yet. In-game rewards are planned and will be announced before launch.');
+      ].join('\n\n'), 'Your highest earned milestone role is assigned automatically. In-game rewards remain planned and are not available yet.');
     case 'boosters':
       return infoCard('boosters', `${e('pc_star', '⭐')} Booster Perks`, [
         '**Thank you for supporting Pet Crackers!**',
@@ -127,10 +128,10 @@ function buildInfoReply(topic, { channels = {}, emojiIds = {} } = {}) {
     case 'creator':
       return infoCard('creator', `${e('pc_crown', '👑')} Content Creator`, [
         '**Make videos, stream your adventures, or create helpful guides.** We are looking for original content and a positive community spirit.',
-        `${e('pc_mail', '📩')} **How to apply**\nWhen applications open, create a **Content Creator ticket** and include:\n• Your TikTok, YouTube or streaming profile links\n• 2–3 examples of your own content\n• A short introduction and what you want to create`,
+        `${e('pc_mail', '📩')} **How to apply**\nOpen ${c('support')} and choose **Apply as Creator**. The private application form asks for your profiles, content examples and plans for Pet Crackers.`,
         `${e('pc_star', '⭐')} **What we look for**\nQuality, consistency and community involvement. Keep your content respectful, honest and in line with our server rules.`,
-        `${e('pc_bell', '🔔')} **Applications open with the ticket system.** Watch ${c('announcements')} for the opening notice.`,
-      ].join('\n\n'), 'The team will review applications individually.');
+        `${e('pc_ticket', '🎟️')} **Your private application ticket**\nYou and server administrators can follow the review there. Use **My Applications** in ${c('support')} to return to it. Approved applicants receive the **Content Creator** role.`,
+      ].join('\n\n'), 'One pending application per type. The team reviews each application individually; game access and in-game rewards are not guaranteed.');
     case 'links':
       return infoCard('links', `${e('pc_mail', '🔗')} Official Links`, [
         'All of our official pages will live right here.',

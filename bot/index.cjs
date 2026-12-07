@@ -13,10 +13,13 @@ const { provisionEmojis } = require('./emoji-import.cjs');
 const { provisionLevelRoles } = require('./level-roles.cjs');
 const { provisionCommunityPanel, handlePanelInteraction } = require('./community-panel.cjs');
 const { provisionBugReports, handleBugReportInteraction } = require('./bug-reports.cjs');
+const { provisionApplications, handleApplicationInteraction } = require('./applications.cjs');
+const { provisionSuggestions, handleSuggestionInteraction } = require('./suggestions.cjs');
+const { provisionLeveling, handleXpMessage, handleLevelInteraction } = require('./leveling.cjs');
 const client = new Client({
-  // Keep the optional custom-emoji cache current after server-side changes.
-  // Both intents are standard and need no privileged-intent portal toggle.
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildExpressions],
+  // XP uses message metadata only. All three intents are standard; neither
+  // Message Content nor Guild Members needs enabling in the Developer Portal.
+  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildExpressions, GatewayIntentBits.GuildMessages],
   // A lost POST response is reconciled from Discord before our next attempt.
   rest: { retries: 0 },
   presence: {
@@ -41,6 +44,29 @@ let panelBusy = false;
 let panelStatus = null;
 let bugsBusy = false;
 let bugsStatus = null;
+const communityJobs = new Map();
+let lastXpErrorAt = 0;
+
+async function setupCommunityFeature(key, label, provision) {
+  if (stopping || communityJobs.get(key)?.busy || !client.isReady()) return;
+  const job = communityJobs.get(key) || { busy: false, status: null };
+  communityJobs.set(key, job);
+  job.busy = true;
+  try {
+    const result = await provision(client);
+    const status = result.status === 'complete' ? 'complete' : result.code || 'pending';
+    if (status !== job.status || result.created || result.updated) {
+      log(status === 'complete' ? label + ' bereit.' : label + ' wartet: ' + status);
+      job.status = status;
+    }
+  } catch {
+    if (job.status !== 'retry') log(label + ' wird spaeter erneut versucht.');
+    job.status = 'retry';
+  } finally { job.busy = false; }
+}
+const setupApplications = () => setupCommunityFeature('applications', 'Tester- und Creator-Bewerbungen', provisionApplications);
+const setupSuggestions = () => setupCommunityFeature('suggestions', 'Vorschlaege und Abstimmungen', provisionSuggestions);
+const setupLeveling = () => setupCommunityFeature('leveling', 'XP und Level-Rollen', provisionLeveling);
 
 async function setupBugReports() {
   if (stopping || bugsBusy || !client.isReady()) return;
@@ -140,6 +166,9 @@ function stop(code) {
   clearInterval(rolesRetry);
   clearInterval(panelRetry);
   clearInterval(bugsRetry);
+  clearInterval(applicationsRetry);
+  clearInterval(suggestionsRetry);
+  clearInterval(levelingRetry);
   const deadline = setTimeout(() => process.exit(code), 5000);
   deadline.unref();
   Promise.resolve().then(() => client.destroy()).finally(() => process.exit(code));
@@ -154,17 +183,36 @@ client.on(Events.ClientReady, readyClient => {
     void setupBugReports();
     void setupLevelRoles();
     void setupEmojis();
+    void setupApplications();
+    void setupSuggestions();
+    void setupLeveling();
   });
 });
 client.on(Events.InteractionCreate, interaction => {
   void (async () => {
     if (typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:bugs:')) {
       await handleBugReportInteraction(interaction);
+    } else if (typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:apply:')) {
+      await handleApplicationInteraction(interaction);
+    } else if (typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:suggest:')) {
+      await handleSuggestionInteraction(interaction);
+    } else if (interaction.isChatInputCommand?.() && ['rank', 'leaderboard'].includes(interaction.commandName)) {
+      await handleLevelInteraction(interaction);
     } else {
       await handlePanelInteraction(interaction);
     }
   })().catch(() => {
     log('Interaktion konnte nicht verarbeitet werden.');
+  });
+});
+client.on(Events.MessageCreate, message => {
+  if (stopping || !client.isReady()) return;
+  void handleXpMessage(message).catch(() => {
+    // Never log message text, member data, or raw Discord error objects.
+    if (Date.now() - lastXpErrorAt > 60000) {
+      log('XP-Verarbeitung wartet; gespeicherte Rollen-Aktionen werden erneut geprueft.');
+      lastXpErrorAt = Date.now();
+    }
   });
 });
 client.on(Events.ShardReady, online);
@@ -192,6 +240,10 @@ const emojiRetry = setInterval(() => { void setupEmojis(); }, 60000);
 const rolesRetry = setInterval(() => { void setupLevelRoles(); }, 60000);
 const panelRetry = setInterval(() => { void setupPanel(); }, 60000);
 const bugsRetry = setInterval(() => { void setupBugReports(); }, 60000);
+const applicationsRetry = setInterval(() => { void setupApplications(); }, 60000);
+const suggestionsRetry = setInterval(() => { void setupSuggestions(); }, 60000);
+// Completed provisioning still reconciles interrupted role assignments.
+const levelingRetry = setInterval(() => { void setupLeveling(); }, 60000);
 process.on('SIGINT', () => stop(0));
 process.on('SIGTERM', () => stop(0));
 process.on('message', message => {

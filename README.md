@@ -15,7 +15,7 @@ Die Version `2026.12.07.2` richtet beim nächsten automatischen Bot-Start zwölf
 | Community | 💬・general · 📸・media · 🔊・hangout (Sprache) |
 | Support | 🐛・bug-reports · 🎫・support |
 
-Neue Informationskanäle werden für normale Mitglieder schreibgeschützt angelegt. Passende vorhandene öffentliche Kanäle werden weiterverwendet; ihre Nachrichten und Berechtigungen bleiben erhalten. Die Kanaleinrichtung selbst postet keine Nachrichten; die Community- und Bug-Report-Panels werden anschließend separat eingerichtet. `support` bleibt ein öffentlicher Hilfekanal. Das unten beschriebene Bug-Report-System erstellt private Kanäle nur für eingereichte Fehlermeldungen.
+Neue Informationskanäle werden für normale Mitglieder schreibgeschützt angelegt. Passende vorhandene öffentliche Kanäle werden weiterverwendet; ihre Nachrichten und Berechtigungen bleiben erhalten. Die Kanaleinrichtung selbst postet keine Nachrichten; die Community- und Bug-Report-Panels werden anschließend separat eingerichtet. `support` bleibt öffentlich und enthält zusätzlich das Bewerbungs-Panel. Eingereichte Bug Reports sowie Tester- und Creator-Bewerbungen erhalten jeweils private Kanäle.
 
 Bei der ersten Einrichtung bindet sich der Bot an seinen einzigen aktuellen Server. Bei mehreren Servern oder nicht eindeutig zuordenbaren beziehungsweise privaten vorhandenen Kanälen wartet die Einrichtung, statt einen Server oder Zugriff zu erraten. Der Bot braucht die Rechte **Kanäle verwalten**, **Kanäle sehen**, **Nachrichtenverlauf lesen** und **Nachrichten senden**, damit er die vorgesehenen Berechtigungen für neue Kanäle anlegen kann. Bei fehlenden Rechten oder vorübergehenden Verbindungsfehlern versucht er die Einrichtung nach einer Minute erneut.
 
@@ -51,7 +51,7 @@ Der Bot benötigt dafür **Rollen verwalten / Manage Roles**. Neue Rollen haben 
 
 Die Einrichtung speichert die Rollen-IDs in `%LOCALAPPDATA%\PetCrackersBot\level-roles.json`; das Ergebnis steht in `level-roles-status.json`. Nach einer Unterbrechung wird zuerst der aktuelle Rollenbestand abgefragt. Ein abgeschlossener Durchlauf respektiert spätere manuelle Änderungen. Neue Rollen werden vom höchsten zum niedrigsten Level angelegt, ohne vorhandene Rollen aktiv umzusortieren.
 
-Alle sieben Stufen erscheinen im Button **Level Perks**. Die Einrichtung erstellt die Rollen; sie vergibt noch keine XP und weist Mitgliedern noch keine Level-Rollen automatisch zu.
+Alle sieben Stufen erscheinen im Button **Level Perks**. Ab Version `2026.12.07.12` vergibt das separate Leveling-Modul XP und weist die höchste erreichte Meilenstein-Rolle automatisch zu; Details stehen unter **Community-Erweiterungen**.
 
 ## Interaktives Community-Panel
 
@@ -63,14 +63,14 @@ Ab Version `2026.12.07.4` richtet der Bot im bereits zugeordneten Kanal **📜�
 | Server Rules | Respekt, sichere Inhalte, passende Kanäle, Fairplay, Meldungen und Teamregeln. |
 | Level Perks | Sieben Stufen: 1, 5, 10, 25, 50, 75 und 100, mit passenden Rollenfarben und geplanten späteren Belohnungen. |
 | Booster Perks | Custom Role auf Anfrage, Priority Support beim Start des Ticketsystems und geplante kosmetische Spielbelohnungen. |
-| Content Creator | Bewerbung per künftigem Content-Creator-Ticket, mit Profilen, Beispielen und kurzer Vorstellung. |
+| Content Creator | Private Bewerbung über **Apply as Creator** im Support-Kanal, mit Profilen, Beispielen und Content-Plänen. |
 | Links | TikTok, YouTube und Roblox Group stehen auf `Placeholder`; Game auf `Coming soon`. |
 | Codes | Verweist auf den vorhandenen Codes-Kanal; noch keine aktiven Spielcodes. |
 | Giveaways | Kurze Anleitung zur Teilnahme und zur Abstimmung eigener Giveaways mit dem Team. |
 
 Button-Antworten sind nur für die klickende Person sichtbar. Der Bot nutzt die importierten Pet-Crackers-Icons, sobald sie verfügbar sind; bis dahin passende Unicode-Emojis. Der Standard-Intent `GuildExpressions` hält den Emoji-Bestand aktuell, auch wenn Icons später gelöscht oder umbenannt werden. Dafür ist kein zusätzlicher Schalter im Developer Portal nötig. Das Panel wird bei Änderungen in derselben Nachricht aktualisiert und bei einem Neustart nicht erneut gepostet. Die Buttons funktionieren auch nach einem Neustart weiter.
 
-Das Panel beschreibt die vorgesehenen Level- und Spielbelohnungen. Der Bot erstellt die sieben Level-Rollen, vergibt jedoch noch keine XP, weist Mitgliedern keine Level-Rollen zu und verteilt keine In-game-Items. Private Bug-Report-Tickets sind ab der unten beschriebenen Version eingerichtet; allgemeine Support-, Account- und Content-Creator-Tickets sowie automatisch veranstaltete Giveaways sind noch nicht implementiert.
+Das Panel erklärt die sieben Level-Rollen und das aktive XP-System. Spielbelohnungen bleiben als geplant gekennzeichnet; der Bot verteilt keine In-game-Items. Private Bug Reports sowie Tester- und Creator-Bewerbungen sind implementiert. Allgemeine Support- und Account-Tickets sowie automatisch veranstaltete Giveaways bleiben separate spätere Funktionen.
 
 Der Bot benötigt im Regelkanal **Kanal ansehen**, **Nachrichten senden** und **Nachrichtenverlauf lesen**. Er speichert die zugeordnete Server-, Kanal- und Nachrichten-ID in `%LOCALAPPDATA%\PetCrackersBot\community-panel.json`; das Ergebnis steht in `community-panel-status.json`. Ein gültig gespeicherter öffentlicher Regelkanal kann bereits verwendet werden, während andere Kanäle noch auf ihre Einrichtung warten. Ohne gespeicherte Regelkanal-ID oder bei fehlenden Rechten wartet das Panel weiter.
 
@@ -90,7 +90,7 @@ Nach dem Absenden erstellt der Bot einen privaten Textkanal in einer eigenen pri
 
 Die meldende Person oder ein Serveradministrator kann **Close Report** verwenden. Der Kanal bleibt als schreibgeschütztes Archiv erhalten; es werden keine Nachrichten oder Dateien gelöscht. Danach kann die Person eine neue Fehlermeldung öffnen. Nach einem Neustart setzt der Bot gespeicherte Vorgänge fort und gleicht unklare Antworten mit Discord ab, bevor er weitere Kanäle oder Nachrichten anlegt.
 
-Der Bot braucht **Kanäle verwalten**, **Rollen verwalten** (zum Bearbeiten der Kanalberechtigungen), **Kanal ansehen**, **Nachrichten senden**, **Nachrichtenverlauf lesen** und **Dateien anhängen**. Außerdem prüft er die Rechte **Öffentliche Threads erstellen**, **Private Threads erstellen** und **Nachrichten in Threads senden**, um diese für Report-Mitglieder ausdrücklich sperren zu können. Bei fehlenden Rechten wartet die Einrichtung, während der Bot online bleibt. Ein allgemeines Support- oder Bewerbungsformular ist von diesem Bug-Report-Formular getrennt und weiterhin offen für die spätere Vorgabe des Nutzers.
+Der Bot braucht **Kanäle verwalten**, **Rollen verwalten** (zum Bearbeiten der Kanalberechtigungen), **Kanal ansehen**, **Nachrichten senden**, **Nachrichtenverlauf lesen** und **Dateien anhängen**. Außerdem prüft er die Rechte **Öffentliche Threads erstellen**, **Private Threads erstellen** und **Nachrichten in Threads senden**, um diese für Report-Mitglieder ausdrücklich sperren zu können. Bei fehlenden Rechten wartet die Einrichtung, während der Bot online bleibt. Ein allgemeines Support-Formular bleibt von diesem Bug-Report-Formular getrennt und ist weiterhin offen für die spätere Vorgabe des Nutzers.
 
 Die Daten liegen außerhalb der wechselnden Bot-Versionen in `%LOCALAPPDATA%\PetCrackersBot`: `bug-reports.json`, `bug-reports-status.json` sowie einzelne Report-Datensätze unter `bug-reports/reports/`. Dateien für noch nicht abgeschlossene Uploads liegen vorübergehend unter `bug-reports/files/`. Diese privaten Laufzeitdaten gehören nicht in GitHub oder ein öffentliches Versionspaket. Das Banner liegt unter `assets/panels/bug-reports-v1/banner.webp` ([Design- und Exportdaten](assets/panels/bug-reports-v1/README.md)).
 
@@ -112,6 +112,38 @@ Der Status zeigt **Open**, **In Review**, **Waiting on You** oder **Closed**. Di
 Das HTML-Protokoll funktioniert ohne externe Bilder, Skripte oder Dienste und lässt sich auch auf dem Handy öffnen. Es enthält keine temporären Upload-Links. Die eigentlichen Anhänge bleiben im privaten Discord-Ticket; ein Link im Protokoll führt dorthin. **Frei in den Channel geschriebene Chat-Nachrichten sind nicht Bestandteil dieses Exports.** Rückfragen und Antworten über **Request Info** und **Add Details** werden dagegen im Protokoll erfasst. Dafür ist kein zusätzlicher privilegierter Intent und kein neuer Schalter im Developer Portal notwendig.
 
 Die Erweiterung verwendet den vorhandenen Token und denselben automatischen Updater. Sie setzt bestehende Report-Daten nicht zurück und eröffnet kein zusätzliches allgemeines Support-, Account- oder Creator-Ticketsystem.
+
+## Community-Erweiterungen
+
+Version `2026.12.07.12` ergänzt vier angeforderte Funktionen in den bereits gespeicherten Kanälen. Die Texte und Discord-Komponenten sind auf Englisch. Ein Update benötigt weder eine neue Token-Eingabe noch eine neue ZIP. Der installierte Updater übernimmt die Veröffentlichung beim nächsten erfolgreichen Abruf und startet den Bot neu; eine Veröffentlichung allein bestätigt den Zustand des Windows-Prozesses nicht.
+
+### Tester- und Creator-Bewerbungen
+
+Im vorhandenen **support**-Kanal erscheint ein flaches Panel mit **Apply for Tester**, **Apply as Creator** und **My Applications**. Die beiden Bewerbungsbuttons öffnen native Discord-Formulare. Die Antworten werden in einem privaten Kanal der Kategorie **Applications** abgelegt, sichtbar für die bewerbende Person, den Bot und Serveradministratoren. Pro Person und Bewerbungstyp ist eine Bewerbung gleichzeitig offen.
+
+Administratoren können Bewerbungen annehmen oder mit einer im Formular angegebenen Begründung ablehnen. Bei Annahme vergibt der Bot die zugehörige **Tester**- oder **Content Creator**-Rolle; neue Rollen haben keine zusätzlichen Berechtigungen. Geeignete eindeutige bestehende Rollen werden unverändert verwendet. Die Entscheidung bleibt mit der Bewerbung erhalten, abgeschlossene Kanäle werden schreibgeschützt. **My Applications** führt zur jeweils letzten eigenen Bewerbung pro Typ zurück; ältere private Kanäle bleiben erhalten. Die Rollen allein vergeben noch keinen Zugang zu einem Roblox-Test und keine Spielbelohnungen.
+
+Der Bot benötigt zum Erstellen privater Kanäle und ihrer Überschreibungen **Kanäle verwalten** und **Rollen verwalten**. Für eine Rollenvergabe muss seine eigene höchste Rolle über der Zielrolle stehen. Er verändert die allgemeine Rollenhierarchie nicht und übernimmt keine Rolle mit Zusatzberechtigungen oder mehrdeutigem Namen. Gelöschte gespeicherte Rollen oder Panels werden nicht automatisch neu erstellt.
+
+### XP und automatische Level-Rollen
+
+Menschliche Nachrichten in den gespeicherten Kanälen **general** und **media** bringen **15 XP**, höchstens einmal je **60 Sekunden**. Bots, Webhooks, Systemnachrichten, alte Nachrichten und erneut zugestellte Events zählen nicht. Der Bot liest für die Vergabe nur Nachrichten-Metadaten. **GuildMessages** ist der zusätzlich verwendete Standard-Intent; privilegierte Message-Content- oder Guild-Members-Intents sind nicht erforderlich.
+
+Die Gesamt-XP für Level `L` betragen `100 × L²`; bei Level 100 endet der Fortschritt. **/rank** zeigt den eigenen Fortschritt, **/rank member:@Person** den Rang einer ausgewählten Person und **/leaderboard** die zehn höchsten XP-Stände. Die Antworten sind privat. Registriert werden nur diese beiden Befehle auf dem zugeordneten Server; andere Befehle werden nicht überschrieben.
+
+Bei Level **1, 5, 10, 25, 50, 75 und 100** erhält das Mitglied die höchste verdiente Meilenstein-Rolle. Niedrigere Rollen entfernt der Bot nur dann, wenn er sie selbst vergeben und dauerhaft als solche gespeichert hat. Manuell vorhandene Rollen und andere Rollen bleiben erhalten. XP, Cooldown, Event-ID und ausstehende Rollen-Aktionen liegen außerhalb der wechselnden Code-Versionen in `leveling.json`; unterbrochene Rollen-Aktionen werden regelmäßig erneut geprüft. Discord-XP und Spiel-Fortschritt sind getrennt.
+
+### Vorschläge und Abstimmungen
+
+Im gespeicherten **suggestions**-Kanal erscheint ein Panel mit **Submit Suggestion**, **My Suggestions** und **How It Works**. Ein Formular sammelt Titel, Idee und optional den Nutzen. Vor dem Absenden wird erklärt, dass die Idee öffentlich gepostet wird. Jede Idee erhält eine eigene Karte mit **Upvote**, **Downvote** und Status.
+
+Pro Mitglied zählt eine Stimme: erneutes Klicken nimmt sie zurück, die andere Schaltfläche wechselt die Richtung. Administratoren setzen **Under Review**, **Planned**, **Added** oder **Declined**; bei den beiden abgeschlossenen Status sind Stimmen deaktiviert. Zwischen eigenen Einreichungen liegen mindestens zehn Minuten, gleichzeitig sind höchstens drei noch nicht abgeschlossene Ideen erlaubt. **My Suggestions** zeigt die eigenen letzten Vorschläge mit Status und Links.
+
+### Dauerhafte Daten und Wiederherstellung
+
+Die neuen Module verwenden `community-core.cjs` für begrenzte, atomare lokale Datenzugriffe sowie die Prüfung gespeicherter Server-, Kanal- und Nachrichtenbindungen. `applications-panel.json` und `suggestions-panel.json` speichern die öffentlichen Panels; `applications.json` und `suggestions.json` sowie ihre Unterordner speichern Formulare und Vorgänge. Statusdateien enthalten nur technische Ergebnisse, keine privaten Bewerbungstexte.
+
+Formulare sind an Person, Server, Ausgangsnachricht und Ablaufzeit gebunden. Änderungen werden vor der Darstellung gespeichert. Bei verlorenen Discord-Antworten gleicht der Bot den tatsächlichen Zustand ab; unklare Ergebnisse dürfen keine zweite Bewerbung, keinen zweiten Vorschlag oder doppelte Panels erzeugen. Fremde Nachrichten, ungültige Daten und manuell gelöschte abgeschlossene Panels werden nicht ersetzt. Neue Funktionen blockieren weder die Discord-Anmeldung noch das Ready-Signal an den Updater.
 
 ## Einmal starten
 

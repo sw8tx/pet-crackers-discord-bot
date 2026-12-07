@@ -1,0 +1,433 @@
+'use strict';
+
+const path = require('node:path');
+const crypto = require('node:crypto');
+const {
+  ApplicationCommandManager, ApplicationCommandType, ApplicationCommandOptionType,
+  MessageFlags, MessageType, PermissionFlagsBits: P, SeparatorBuilder, SeparatorSpacingSize, TextDisplayBuilder,
+} = require('discord.js');
+const { LEVEL_ROLES_VERSION, LEVEL_ROLES } = require('./level-roles.cjs');
+const {
+  dataDirectory, readJson, writeJson, lock, problem, snowflake, object, now, loadLayout,
+} = require('./community-core.cjs');
+
+const LEVELING_VERSION = 'pet-crackers-leveling-1';
+const XP_PER_MESSAGE = 15;
+const XP_COOLDOWN_MS = 60_000;
+const MAX_LEVEL = 100;
+const MAX_XP = 100 * MAX_LEVEL ** 2;
+const MAX_MESSAGE_AGE_MS = 120_000;
+const MAX_MEMBERS = 25_000;
+const MAX_ROLE_RECONCILES = 5;
+const STATE_LIMIT = 32 * 1024 * 1024;
+const MILESTONES = LEVEL_ROLES.map(role => role.level);
+const COMMANDS = Object.freeze([
+  Object.freeze({
+    type: ApplicationCommandType.ChatInput, name: 'rank',
+    description: 'Show a Pet Crackers community rank.',
+    defaultMemberPermissions: null, nsfw: false,
+    options: [{ type: ApplicationCommandOptionType.User, name: 'member', description: 'The member whose rank you want to see.', required: false }],
+  }),
+  Object.freeze({
+    type: ApplicationCommandType.ChatInput, name: 'leaderboard',
+    description: 'Show the Pet Crackers community XP leaderboard.',
+    defaultMemberPermissions: null, nsfw: false, options: [],
+  }),
+]);
+const COMMAND_NAMES = new Set(COMMANDS.map(command => command.name));
+const SAFE_CODES = new Set([
+  'STATE_INVALID', 'STATE_WRITE_FAILED', 'STATE_CAPACITY', 'LAYOUT_PENDING', 'SAVED_GUILD_UNAVAILABLE',
+  'GUILD_BINDING_CONFLICT', 'BOT_BINDING_CONFLICT', 'LEVEL_ROLES_PENDING', 'SAVED_ROLE_UNAVAILABLE',
+  'ROLE_NAME_CONFLICT', 'ROLE_HIERARCHY', 'ROLE_STATE_UNCERTAIN', 'MISSING_PERMISSIONS',
+  'COMMAND_NAME_CONFLICT', 'COMMAND_STATE_UNCERTAIN', 'SAVED_COMMAND_UNAVAILABLE',
+  'DISCORD_PERMISSION_DENIED', 'LEVELING_RATE_LIMITED', 'LEVELING_RETRY_PENDING', 'MEMBER_UNAVAILABLE',
+]);
+
+function safeCode(error) {
+  if (SAFE_CODES.has(error?.code)) return error.code;
+  if (error?.status === 403 || [50001, 50013].includes(Number(error?.code))) return 'DISCORD_PERMISSION_DENIED';
+  if (error?.status === 429 || Number(error?.code) === 429) return 'LEVELING_RATE_LIMITED';
+  if (Number(error?.code) === 10007) return 'MEMBER_UNAVAILABLE';
+  return 'LEVELING_RETRY_PENDING';
+}
+function integer(value, max = Number.MAX_SAFE_INTEGER) { return Number.isSafeInteger(value) && value >= 0 && value <= max; }
+function levelForXp(xp) {
+  if (!integer(xp)) throw new TypeError('XP must be a non-negative safe integer.');
+  return Math.min(MAX_LEVEL, Math.floor(Math.sqrt(xp / 100)));
+}
+function xpForLevel(level) {
+  if (!integer(level, MAX_LEVEL)) throw new TypeError('Level must be an integer from 0 to 100.');
+  return 100 * level ** 2;
+}
+function milestoneForLevel(level) { return MILESTONES.findLast(value => value <= level) ?? null; }
+function filename(dir) { return path.join(dir, 'leveling.json'); }
+function blankMember() {
+  return { xp: 0, lastMessageId: null, lastAwardAt: 0, ownedRoleIds: [], roleAttempt: null, roleWork: false, nextRoleRetryAt: 0, roleFailures: 0 };
+}
+function newState(context, timestamp) {
+  return {
+    schema: 1, version: LEVELING_VERSION, guildId: context.guild.id, botId: context.botId,
+    activatedAt: timestamp, commands: {}, members: {},
+  };
+}
+function validateState(state, context) {
+  if (!object(state) || state.schema !== 1 || state.version !== LEVELING_VERSION ||
+      !snowflake(state.guildId) || !snowflake(state.botId) || !integer(state.activatedAt) ||
+      !object(state.commands) || !object(state.members) || Object.keys(state.members).length > MAX_MEMBERS) throw problem('STATE_INVALID');
+  if (state.guildId !== context.guild.id) throw problem('GUILD_BINDING_CONFLICT');
+  if (state.botId !== context.botId) throw problem('BOT_BINDING_CONFLICT');
+  const commandIds = new Set();
+  for (const [name, command] of Object.entries(state.commands)) {
+    if (!COMMAND_NAMES.has(name) || !object(command) || !snowflake(command.id) ||
+        !/^[a-f0-9]{64}$/.test(command.signature) || commandIds.has(command.id)) throw problem('STATE_INVALID');
+    commandIds.add(command.id);
+  }
+  for (const [id, member] of Object.entries(state.members)) {
+    if (!snowflake(id) || id === state.botId || !object(member) || !integer(member.xp, MAX_XP) ||
+        (member.lastMessageId !== null && !snowflake(member.lastMessageId)) || !integer(member.lastAwardAt) ||
+        !Array.isArray(member.ownedRoleIds) || member.ownedRoleIds.length > MILESTONES.length ||
+        member.ownedRoleIds.some(roleId => !snowflake(roleId)) || new Set(member.ownedRoleIds).size !== member.ownedRoleIds.length ||
+        typeof member.roleWork !== 'boolean' || !integer(member.nextRoleRetryAt) || !integer(member.roleFailures, 8)) throw problem('STATE_INVALID');
+    if (member.roleAttempt !== null && (!object(member.roleAttempt) ||
+        !['add', 'remove'].includes(member.roleAttempt.kind) || !snowflake(member.roleAttempt.roleId) ||
+        !integer(member.roleAttempt.issuedAt) || !member.roleWork)) throw problem('STATE_INVALID');
+  }
+  return state;
+}
+async function saveState(dir, state) {
+  try { await writeJson(filename(dir), state); }
+  catch { throw problem('STATE_WRITE_FAILED'); }
+}
+async function getState(dir, context, timestamp, create = false) {
+  const saved = await readJson(filename(dir), STATE_LIMIT);
+  if (saved !== null) return validateState(saved, context);
+  if (!create) throw problem('LAYOUT_PENDING');
+  const state = newState(context, timestamp);
+  await saveState(dir, state);
+  return state;
+}
+
+function sorted(value) {
+  if (Array.isArray(value)) return value.map(sorted);
+  if (!object(value)) return value;
+  return Object.fromEntries(Object.keys(value).sort().filter(key => value[key] !== undefined).map(key => [key, sorted(value[key])]));
+}
+function commandSignature(command) {
+  // Pass only registration fields. An SDK ApplicationCommand also has toJSON(),
+  // which serializes its guild/permission managers rather than a registration
+  // payload; transformCommand would otherwise choose that incompatible branch.
+  const value = ApplicationCommandManager.transformCommand({
+    type: command.type, name: command.name, description: command.description,
+    options: command.options, nsfw: command.nsfw,
+    defaultMemberPermissions: command.defaultMemberPermissions ?? command.default_member_permissions ?? null,
+    nameLocalizations: command.nameLocalizations ?? command.name_localizations,
+    descriptionLocalizations: command.descriptionLocalizations ?? command.description_localizations,
+    contexts: command.contexts, integrationTypes: command.integrationTypes ?? command.integration_types,
+    handler: command.handler,
+  });
+  const normalizeOption = option => ({
+    type: option.type, name: option.name, description: option.description ?? '',
+    name_localizations: option.name_localizations ?? {}, description_localizations: option.description_localizations ?? {},
+    required: option.required ?? false, autocomplete: option.autocomplete ?? false,
+    choices: (option.choices ?? []).map(choice => ({ name: choice.name, value: choice.value, name_localizations: choice.name_localizations ?? {} })),
+    options: (option.options ?? []).map(normalizeOption), channel_types: option.channel_types ?? [], file_types: option.file_types ?? [],
+    min_value: option.min_value ?? null, max_value: option.max_value ?? null,
+    min_length: option.min_length ?? null, max_length: option.max_length ?? null,
+  });
+  const canonical = {
+    type: value.type ?? ApplicationCommandType.ChatInput, name: value.name, description: value.description,
+    options: (value.options ?? []).map(normalizeOption), nsfw: value.nsfw ?? false,
+    default_member_permissions: value.default_member_permissions ?? null,
+    name_localizations: value.name_localizations ?? {}, description_localizations: value.description_localizations ?? {},
+    contexts: value.contexts ?? [], integration_types: value.integration_types ?? [], handler: value.handler ?? null,
+  };
+  return crypto.createHash('sha256').update(JSON.stringify(sorted(canonical))).digest('hex');
+}
+function commandBelongs(command, context) {
+  return command && snowflake(command.id) && command.applicationId === context.botId && command.guildId === context.guild.id;
+}
+async function reconcileCommands(dir, state, context) {
+  const commands = await context.guild.commands.fetch();
+  if (!commands || typeof commands.values !== 'function') throw problem('COMMAND_STATE_UNCERTAIN');
+  const existing = new Map();
+  // Preflight both reserved names before any creation/edit. Never bulk-register
+  // commands: other features and integrations keep their own commands intact.
+  for (const spec of COMMANDS) {
+    const matches = [...commands.values()].filter(command => command?.name === spec.name);
+    if (matches.length > 1 || matches.some(command => !commandBelongs(command, context))) throw problem('COMMAND_NAME_CONFLICT');
+    const found = matches[0];
+    const saved = state.commands[spec.name];
+    if (saved && !found) throw problem('SAVED_COMMAND_UNAVAILABLE');
+    if (saved && found?.id !== saved.id) throw problem('COMMAND_NAME_CONFLICT');
+    if (found) {
+      const signature = commandSignature(found);
+      if (signature !== commandSignature(spec) && signature !== saved?.signature) throw problem('COMMAND_NAME_CONFLICT');
+      existing.set(spec.name, { command: found, signature });
+    }
+  }
+  for (const spec of COMMANDS) {
+    const desiredSignature = commandSignature(spec);
+    const found = existing.get(spec.name);
+    let command = found?.command;
+    if (!command) command = await context.guild.commands.create(spec);
+    else if (found.signature !== desiredSignature) command = await context.guild.commands.edit(command.id, spec);
+    if (!commandBelongs(command, context) || command.name !== spec.name || commandSignature(command) !== desiredSignature) throw problem('COMMAND_STATE_UNCERTAIN');
+    state.commands[spec.name] = { id: command.id, signature: desiredSignature };
+    // A lost successful POST is recoverable on the next fresh list by its exact
+    // application/guild, name, and configuration. It never resets other commands.
+    await saveState(dir, state);
+  }
+}
+
+async function roleContext(dir, context) {
+  const state = await readJson(path.join(dir, 'level-roles.json'), 32768);
+  if (!state) throw problem('LEVEL_ROLES_PENDING');
+  if (state.schema !== 1 || state.version !== LEVEL_ROLES_VERSION || !snowflake(state.guildId) || !object(state.roleIds) ||
+      Object.keys(state.roleIds).some(key => !MILESTONES.map(String).includes(key)) ||
+      (state.completedVersion !== null && state.completedVersion !== LEVEL_ROLES_VERSION)) throw problem('STATE_INVALID');
+  if (state.guildId !== context.guild.id) throw problem('GUILD_BINDING_CONFLICT');
+  if (Object.keys(state.roleIds).length !== MILESTONES.length) throw problem('LEVEL_ROLES_PENDING');
+  const ids = Object.values(state.roleIds);
+  if (ids.some(id => !snowflake(id) || id === context.guild.id) || new Set(ids).size !== ids.length) throw problem('STATE_INVALID');
+  const roles = await context.guild.roles.fetch();
+  if (!roles || typeof roles.values !== 'function' || !roles.has(context.guild.id)) throw problem('ROLE_STATE_UNCERTAIN');
+  const byId = new Map();
+  for (const role of roles.values()) {
+    if (!role || !snowflake(role.id) || typeof role.name !== 'string' || byId.has(role.id) ||
+        (role.guild?.id !== undefined && role.guild.id !== context.guild.id)) throw problem('ROLE_STATE_UNCERTAIN');
+    byId.set(role.id, role);
+  }
+  const me = await context.guild.members.fetchMe({ force: true });
+  if (!me || me.id !== context.botId || !me.permissions?.has(P.ManageRoles)) throw problem('MISSING_PERMISSIONS');
+  for (const spec of LEVEL_ROLES) {
+    const role = byId.get(state.roleIds[String(spec.level)]);
+    if (!role) throw problem('SAVED_ROLE_UNAVAILABLE');
+    const sameName = [...byId.values()].filter(candidate => candidate.name === spec.name);
+    if (sameName.length !== 1 || sameName[0].id !== role.id || role.name !== spec.name ||
+        role.managed !== false || role.permissions?.bitfield !== 0n) throw problem('ROLE_NAME_CONFLICT');
+    if (typeof me.roles?.highest?.comparePositionTo !== 'function' || me.roles.highest.comparePositionTo(role) <= 0) throw problem('ROLE_HIERARCHY');
+  }
+  return { ...context, me, roleIds: state.roleIds, byId };
+}
+function desiredRole(member, roles) {
+  const milestone = milestoneForLevel(levelForXp(member.xp));
+  return milestone === null ? null : roles.roleIds[String(milestone)];
+}
+async function reconcileMember(dir, state, roles, userId, timestamp) {
+  const record = state.members[userId];
+  const knownIds = new Set(Object.values(roles.roleIds));
+  if (record.ownedRoleIds.some(id => !knownIds.has(id)) || (record.roleAttempt && !knownIds.has(record.roleAttempt.roleId))) throw problem('ROLE_STATE_UNCERTAIN');
+  const member = await roles.guild.members.fetch({ user: userId, force: true, cache: false });
+  if (!member || member.id !== userId || member.user?.bot || member.guild?.id !== roles.guild.id ||
+      !member.roles?.cache || typeof member.roles.cache.has !== 'function') throw problem('MEMBER_UNAVAILABLE');
+  const currentRoles = new Set(member.roles.cache.keys());
+  // Ownership is established only after an absent-role snapshot followed by our
+  // persisted PUT intent. Pre-existing/manual milestone roles are never adopted.
+  if (record.roleAttempt?.kind === 'add' && currentRoles.has(record.roleAttempt.roleId)) {
+    if (!record.ownedRoleIds.includes(record.roleAttempt.roleId)) record.ownedRoleIds.push(record.roleAttempt.roleId);
+    record.roleAttempt = null;
+  } else if (record.roleAttempt?.kind === 'remove' && !currentRoles.has(record.roleAttempt.roleId)) {
+    record.ownedRoleIds = record.ownedRoleIds.filter(id => id !== record.roleAttempt.roleId);
+    record.roleAttempt = null;
+  }
+  record.ownedRoleIds = record.ownedRoleIds.filter(id => currentRoles.has(id) || record.roleAttempt?.roleId === id);
+  await saveState(dir, state);
+  const target = desiredRole(record, roles);
+  const levelById = new Map(Object.entries(roles.roleIds).map(([level, id]) => [id, Number(level)]));
+  const mutate = async (kind, roleId) => {
+    // Every attempted mutation is durable before dispatch; singular roles use
+    // Discord's idempotent PUT/DELETE routes, never member.roles.set().
+    record.roleAttempt = { kind, roleId, issuedAt: timestamp };
+    await saveState(dir, state);
+    try { await member.roles[kind](roleId, 'Pet Crackers earned community level'); }
+    catch (error) {
+      // A definitive rejection cannot establish ownership on a later manual add.
+      if ([400, 401, 403, 404].includes(Number(error?.status))) {
+        record.roleAttempt = null;
+        await saveState(dir, state);
+      }
+      throw error;
+    }
+    if (kind === 'add') {
+      currentRoles.add(roleId);
+      if (!record.ownedRoleIds.includes(roleId)) record.ownedRoleIds.push(roleId);
+    } else {
+      currentRoles.delete(roleId);
+      record.ownedRoleIds = record.ownedRoleIds.filter(id => id !== roleId);
+    }
+    record.roleAttempt = null;
+    await saveState(dir, state);
+  };
+  // Resolve a previous uncertain operation before planning new work. XP may
+  // have advanced again since it was queued, so clean up only lower owned roles.
+  if (record.roleAttempt) await mutate(record.roleAttempt.kind, record.roleAttempt.roleId);
+  if (target && !currentRoles.has(target)) await mutate('add', target);
+  if (target) {
+    for (const roleId of [...record.ownedRoleIds]) {
+      if (roleId !== target && levelById.get(roleId) < levelById.get(target)) await mutate('remove', roleId);
+    }
+  }
+  record.roleWork = false;
+  record.roleFailures = 0;
+  record.nextRoleRetryAt = 0;
+  await saveState(dir, state);
+}
+async function retryMember(dir, state, roles, id, timestamp) {
+  try { await reconcileMember(dir, state, roles, id, timestamp); return null; }
+  catch (error) {
+    const record = state.members[id];
+    record.roleWork = true;
+    record.roleFailures = Math.min(8, record.roleFailures + 1);
+    record.nextRoleRetryAt = timestamp + Math.min(15 * 60_000, 30_000 * 2 ** (record.roleFailures - 1));
+    await saveState(dir, state);
+    return safeCode(error);
+  }
+}
+
+async function provisionLeveling(client, options = {}) {
+  const result = { status: 'pending', version: LEVELING_VERSION, guildId: null, reconciled: 0 };
+  const dir = dataDirectory(options);
+  try {
+    await lock(filename(dir), async () => {
+      const timestamp = now(options);
+      const context = await loadLayout(client, dir);
+      result.guildId = context.guild.id;
+      const state = await getState(dir, context, timestamp, true);
+      await reconcileCommands(dir, state, context);
+      const pending = Object.entries(state.members).filter(([, member]) => member.roleWork);
+      const due = pending.filter(([, member]) => member.nextRoleRetryAt <= timestamp)
+        .sort((a, b) => a[1].nextRoleRetryAt - b[1].nextRoleRetryAt || a[0].localeCompare(b[0])).slice(0, MAX_ROLE_RECONCILES);
+      if (due.length) {
+        const roles = await roleContext(dir, context);
+        for (const [id] of due) {
+          const code = await retryMember(dir, state, roles, id, timestamp);
+          if (code) result.code = code;
+          else result.reconciled++;
+        }
+      }
+      result.pendingRoles = Object.values(state.members).filter(member => member.roleWork).length;
+      result.status = result.pendingRoles ? 'pending' : 'complete';
+      if (result.pendingRoles && !result.code) result.code = 'LEVELING_RETRY_PENDING';
+    });
+  } catch (error) { result.code = safeCode(error); }
+  await writeJson(path.join(dir, 'leveling-status.json'), { ...result, updatedAt: new Date(now(options)).toISOString() }).catch(() => {});
+  return result;
+}
+
+async function handleXpMessage(message, options = {}) {
+  // Never read message.content. GuildMessages is sufficient for these metadata
+  // checks; no privileged Message Content or Guild Members intent is needed.
+  if (!message?.guildId || !snowflake(message.id) || !snowflake(message.author?.id) ||
+      message.author.bot !== false || message.webhookId || message.system ||
+      ![MessageType.Default, MessageType.Reply].includes(message.type) || message.partial) return false;
+  const timestamp = now(options);
+  const createdAt = message.createdTimestamp;
+  if (!integer(createdAt) || createdAt < timestamp - MAX_MESSAGE_AGE_MS || createdAt > timestamp + 5_000) return false;
+  const dir = dataDirectory(options);
+  let result = { handled: true, awarded: 0 };
+  try {
+    await lock(filename(dir), async () => {
+      const context = await loadLayout(message.client, dir);
+      if (context.guild.id !== message.guildId ||
+          ![context.layout.channelIds.general, context.layout.channelIds.media].includes(message.channelId)) { result = false; return; }
+      const state = await getState(dir, context, timestamp);
+      if (createdAt < state.activatedAt || message.author.id === state.botId) { result = false; return; }
+      const record = state.members[message.author.id] || blankMember();
+      if (record.lastMessageId && BigInt(message.id) <= BigInt(record.lastMessageId)) { result = false; return; }
+      if (!state.members[message.author.id] && Object.keys(state.members).length >= MAX_MEMBERS) throw problem('STATE_CAPACITY');
+      state.members[message.author.id] = record;
+      record.lastMessageId = message.id;
+      const oldMilestone = milestoneForLevel(levelForXp(record.xp));
+      if (record.lastAwardAt === 0 || timestamp - record.lastAwardAt >= XP_COOLDOWN_MS) {
+        result.awarded = Math.min(XP_PER_MESSAGE, MAX_XP - record.xp);
+        record.xp += result.awarded;
+        record.lastAwardAt = timestamp;
+      }
+      const newMilestone = milestoneForLevel(levelForXp(record.xp));
+      if (newMilestone !== oldMilestone) { record.roleWork = true; record.nextRoleRetryAt = 0; }
+      // Includes cooldown messages: their watermark must survive restarts so a
+      // replay cannot become an award once the cooldown has expired.
+      await saveState(dir, state);
+      result.level = levelForXp(record.xp);
+      if (record.roleWork && record.nextRoleRetryAt <= timestamp) {
+        try {
+          const roles = await roleContext(dir, context);
+          const code = await retryMember(dir, state, roles, message.author.id, timestamp);
+          if (code) result.code = code;
+        } catch (error) {
+          record.roleFailures = Math.min(8, record.roleFailures + 1);
+          record.nextRoleRetryAt = timestamp + Math.min(15 * 60_000, 30_000 * 2 ** (record.roleFailures - 1));
+          await saveState(dir, state);
+          result.code = safeCode(error);
+        }
+      }
+    });
+  } catch (error) { result = { handled: true, awarded: 0, code: safeCode(error) }; }
+  return result;
+}
+
+function text(content) { return new TextDisplayBuilder().setContent(content); }
+function separator() { return new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small); }
+function response(components) {
+  return { flags: MessageFlags.IsComponentsV2, components: components.map(component => component.toJSON()), allowedMentions: { parse: [], repliedUser: false } };
+}
+function number(value) { return value.toLocaleString('en-US'); }
+function buildRank(userId, xp, channels = {}) {
+  const level = levelForXp(xp);
+  const milestone = milestoneForLevel(level);
+  const nextMilestone = MILESTONES.find(value => value > level);
+  const nextXp = level === MAX_LEVEL ? MAX_XP : xpForLevel(level + 1);
+  const baseXp = xpForLevel(level);
+  const filled = level === MAX_LEVEL ? 10 : Math.floor(10 * (xp - baseXp) / (nextXp - baseXp));
+  const bar = '▰'.repeat(filled) + '▱'.repeat(10 - filled);
+  return response([
+    text('## 🌟 Community Rank'),
+    text(`<@${userId}>\n**Level ${level}** · **${number(xp)} XP**\n${bar}\n${level === MAX_LEVEL ? 'Maximum level reached — amazing dedication!' : `${number(nextXp - xp)} XP until Level ${level + 1}.`}`),
+    separator(),
+    text(`🏅 **Earned milestone:** ${milestone === null ? 'Your first milestone is Level 1.' : `Level ${milestone}`}\n${nextMilestone ? `🎯 **Next milestone:** Level ${nextMilestone} · ${number(xpForLevel(nextMilestone) - xp)} XP to go.` : '💎 You have reached every level milestone.'}`),
+    text(`-# Earn 15 XP per eligible message in ${snowflake(channels.general) ? `<#${channels.general}>` : 'general'} or ${snowflake(channels.media) ? `<#${channels.media}>` : 'media'}, at most once per minute. Discord community levels are separate from in-game progress.`),
+  ]);
+}
+function buildLeaderboard(members) {
+  const entries = Object.entries(members).filter(([, member]) => member.xp > 0)
+    .sort((a, b) => b[1].xp - a[1].xp || a[0].localeCompare(b[0])).slice(0, 10);
+  const medals = ['🥇', '🥈', '🥉'];
+  return response([
+    text('## 🏆 Community Leaderboard'),
+    text(entries.length ? entries.map(([id, member], index) => `${medals[index] || `**${index + 1}.**`} <@${id}> — **Level ${levelForXp(member.xp)}** · ${number(member.xp)} XP`).join('\n') : 'The first page is yours to write. Chat in general or share in media to start earning XP!'),
+    separator(),
+    text('-# Top 10 members by community XP. Use /rank to check your progress. In-game progress is separate.'),
+  ]);
+}
+async function handleLevelInteraction(interaction, options = {}) {
+  if (!interaction?.isChatInputCommand?.() || !COMMAND_NAMES.has(interaction.commandName)) return false;
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  try {
+    const dir = dataDirectory(options);
+    const context = await loadLayout(interaction.client, dir);
+    if (interaction.guildId !== context.guild.id) throw problem('GUILD_BINDING_CONFLICT');
+    const state = await getState(dir, context, now(options));
+    if (state.commands[interaction.commandName]?.id !== interaction.commandId) throw problem('COMMAND_NAME_CONFLICT');
+    let payload;
+    if (interaction.commandName === 'rank') {
+      const user = interaction.options.getUser('member') || interaction.user;
+      if (!snowflake(user?.id)) throw problem('STATE_INVALID');
+      payload = user.bot ? response([text('## 🤖 Community Rank'), text('Bots do not earn community XP.')])
+        : buildRank(user.id, state.members[user.id]?.xp ?? 0, context.layout.channelIds);
+    } else payload = buildLeaderboard(state.members);
+    await interaction.editReply(payload);
+  } catch (error) {
+    const code = safeCode(error);
+    await interaction.editReply(response([
+      text('## 🌟 Community Levels'),
+      text(code === 'GUILD_BINDING_CONFLICT' ? 'Use this command in the Pet Crackers server.' : 'Community levels are not ready right now. Please try again shortly.'),
+    ])).catch(() => {});
+  }
+  return true;
+}
+
+module.exports = {
+  LEVELING_VERSION, XP_PER_MESSAGE, XP_COOLDOWN_MS, COMMANDS,
+  levelForXp, xpForLevel, milestoneForLevel, buildRank, buildLeaderboard,
+  provisionLeveling, handleXpMessage, handleLevelInteraction,
+};

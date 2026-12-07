@@ -1,0 +1,470 @@
+'use strict';
+
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { MessageFlags, PermissionFlagsBits: P } = require('discord.js');
+const {
+  dataDirectory, readJson, writeJson, lock, problem, safeCode, snowflake, nonce, object, now,
+  loadLayout, getPublicChannel, isOwnedMessage, findOwnedMessage, fetchOwnedMessage, ensurePublicPanel,
+} = require('./community-core.cjs');
+const {
+  SUGGESTIONS_VERSION, SUGGESTION_IDS: IDS, SUGGESTION_LIMITS: LIMITS, SUGGESTION_STATUSES: STATUSES,
+  buildSuggestionPanel, buildSuggestionModal, buildSuggestionCard, buildSuggestionHelp,
+  buildMySuggestions, buildSuggestionStatus, suggestionCardIds,
+} = require('./suggestion-content.cjs');
+
+const PANEL_IDS = [IDS.submit, IDS.mine, IDS.help];
+const FORM_TTL = 15 * 60 * 1000;
+const COOLDOWN = 10 * 60 * 1000;
+const MAX_UNRESOLVED = 3;
+const MAX_IDEAS = 5000;
+const MAX_VOTERS = 10000;
+const MAX_RECORD_BYTES = 2 * 1024 * 1024;
+const EXTRA_CODES = ['FORM_INVALID', 'FORM_EXPIRED', 'SUGGESTION_COOLDOWN', 'SUGGESTION_LIMIT',
+  'ACTION_FORBIDDEN', 'VOTING_CLOSED', 'SUGGESTION_STORAGE_LIMIT'];
+const statePath = dir => path.join(dir, 'suggestions.json');
+const recordsPath = dir => path.join(dir, 'suggestions', 'items');
+const stateLock = dir => dir + ':suggestions:state';
+const ideaLock = (dir, id) => dir + ':suggestions:idea:' + id;
+const formLock = (dir, id) => dir + ':suggestions:form:' + id;
+function recordPath(dir, id) {
+  if (!nonce(id)) throw problem('STATE_INVALID');
+  return path.join(recordsPath(dir), id + '.json');
+}
+function formPath(dir, userId) {
+  if (!snowflake(userId)) throw problem('STATE_INVALID');
+  return path.join(dir, 'suggestions', 'forms', userId + '.json');
+}
+function timestamp(value) { return Number.isSafeInteger(value) && value >= 0 && value <= 8640000000000000; }
+function unresolved(idea) { return ['under_review', 'planned'].includes(idea.status) && !idea.unavailable; }
+function validText(value, key) {
+  return typeof value === 'string' && value.length <= LIMITS[key] && (key === 'benefit' || value.trim().length > 0);
+}
+function validateState(state) {
+  if (!object(state) || state.schema !== 1 || !snowflake(state.guildId) || !snowflake(state.channelId) ||
+      !object(state.ideas) || Object.keys(state.ideas).length > MAX_IDEAS ||
+      (state.scanAfter !== null && !nonce(state.scanAfter))) throw problem('STATE_INVALID');
+  for (const [id, entry] of Object.entries(state.ideas)) {
+    if (!nonce(id) || !object(entry) || !snowflake(entry.authorId) || !timestamp(entry.createdAt)) throw problem('STATE_INVALID');
+  }
+  return state;
+}
+function validateIdea(idea, id, state) {
+  if (!object(idea) || idea.schema !== 1 || !nonce(id) || idea.nonce !== id ||
+      idea.guildId !== state.guildId || idea.channelId !== state.channelId ||
+      !snowflake(idea.sourceMessageId) || !snowflake(idea.authorId) || !snowflake(idea.submitInteractionId) ||
+      !timestamp(idea.createdAt) || !['title', 'idea', 'benefit'].every(key => validText(idea[key], key)) ||
+      !Object.hasOwn(STATUSES, idea.status) || !object(idea.votes) || Object.keys(idea.votes).length > MAX_VOTERS ||
+      (idea.messageId !== null && !snowflake(idea.messageId)) || typeof idea.messageAttempted !== 'boolean' ||
+      (idea.messageId && !idea.messageAttempted) || typeof idea.unavailable !== 'boolean' ||
+      (idea.unavailable && !idea.messageId) ||
+      !Number.isSafeInteger(idea.revision) || idea.revision < 0 ||
+      (idea.renderedRevision !== null && (!Number.isSafeInteger(idea.renderedRevision) || idea.renderedRevision < 0 || idea.renderedRevision > idea.revision)) ||
+      (idea.uiVersion !== null && (typeof idea.uiVersion !== 'string' || !/^[a-z0-9-]{1,80}$/.test(idea.uiVersion))) ||
+      (idea.statusBy !== null && !snowflake(idea.statusBy)) || (idea.statusAt !== null && !timestamp(idea.statusAt)) ||
+      (idea.statusInteractionId !== null && !snowflake(idea.statusInteractionId)) ||
+      ((idea.statusBy === null) !== (idea.statusAt === null)) ||
+      ((idea.statusBy === null) !== (idea.statusInteractionId === null))) throw problem('STATE_INVALID');
+  const metadata = state.ideas[id];
+  if (metadata && (metadata.authorId !== idea.authorId || metadata.createdAt !== idea.createdAt)) throw problem('STATE_INVALID');
+  for (const [userId, vote] of Object.entries(idea.votes)) {
+    if (!snowflake(userId) || !object(vote) || !['up', 'down', null].includes(vote.choice) ||
+        !snowflake(vote.interactionId) || !timestamp(vote.updatedAt)) throw problem('STATE_INVALID');
+  }
+  return idea;
+}
+function validateForm(form, userId) {
+  if (!object(form) || form.schema !== 1 || form.userId !== userId || !snowflake(userId) ||
+      !snowflake(form.guildId) || !snowflake(form.channelId) || !snowflake(form.sourceMessageId) ||
+      !nonce(form.nonce) || !timestamp(form.expiresAt) || (form.usedAt !== null && !timestamp(form.usedAt))) throw problem('STATE_INVALID');
+  return form;
+}
+async function bound(client, dir, allowMissing = false) {
+  const context = await loadLayout(client, dir);
+  if (!snowflake(context.layout.channelIds.suggestions)) throw problem('LAYOUT_PENDING');
+  const raw = await readJson(statePath(dir), 1024 * 1024);
+  const state = raw === null ? null : validateState(raw);
+  if (!state && !allowMissing) throw problem('LAYOUT_PENDING');
+  if (state && (state.guildId !== context.guild.id || state.channelId !== context.layout.channelIds.suggestions)) {
+    throw problem('GUILD_BINDING_CONFLICT');
+  }
+  return { ...context, state };
+}
+async function loadIdea(dir, id, state) {
+  const value = await readJson(recordPath(dir, id), MAX_RECORD_BYTES);
+  if (!value) throw problem('STATE_INVALID');
+  return validateIdea(value, id, state);
+}
+async function saveIdea(dir, idea) { await writeJson(recordPath(dir, idea.nonce), idea); }
+async function recordNames(dir) {
+  let entries;
+  try { entries = await fs.readdir(recordsPath(dir), { withFileTypes: true }); }
+  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  const names = entries.filter(entry => entry.isFile() && /^[a-f0-9]{24}\.json$/.test(entry.name)).map(entry => entry.name.slice(0, -5));
+  if (names.length > MAX_IDEAS) throw problem('SUGGESTION_STORAGE_LIMIT');
+  return names;
+}
+// The record is durable before the index is updated. Recover that narrow crash
+// window locally, before deciding quotas or posting anything to Discord.
+async function reconcileRecords(dir, state) {
+  let changed = false;
+  for (const id of await recordNames(dir)) {
+    if (Object.hasOwn(state.ideas, id)) continue;
+    const idea = await loadIdea(dir, id, state);
+    if (Object.keys(state.ideas).length >= MAX_IDEAS) throw problem('SUGGESTION_STORAGE_LIMIT');
+    state.ideas[id] = { authorId: idea.authorId, createdAt: idea.createdAt };
+    changed = true;
+  }
+  return changed;
+}
+async function initialize(client, dir) {
+  return lock(stateLock(dir), async () => {
+    let { state, guild, layout } = await bound(client, dir, true);
+    if (!state) {
+      // Never use a missing index as permission to discard existing records.
+      if ((await recordNames(dir)).length) throw problem('STATE_INVALID');
+      state = { schema: 1, guildId: guild.id, channelId: layout.channelIds.suggestions, ideas: {}, scanAfter: null };
+      await writeJson(statePath(dir), state);
+    } else if (await reconcileRecords(dir, state)) await writeJson(statePath(dir), state);
+    return state;
+  });
+}
+async function panelSource(dir, interaction) {
+  const { state, guild, botId } = await bound(interaction.client, dir);
+  const panel = await readJson(path.join(dir, 'suggestions-panel.json'), 32768);
+  if (!panel || panel.schema !== 1 || panel.guildId !== state.guildId || panel.channelId !== state.channelId ||
+      !snowflake(panel.messageId) || panel.messageId !== interaction.message?.id ||
+      state.guildId !== interaction.guildId || state.channelId !== interaction.channelId ||
+      !isOwnedMessage(interaction.message, botId, PANEL_IDS)) throw problem('FORM_INVALID');
+  return { state, guild, botId, panel };
+}
+async function answer(interaction, text, idea) {
+  const payload = buildSuggestionStatus({ text, idea });
+  if (interaction.deferred) {
+    payload.flags = MessageFlags.IsComponentsV2;
+    await interaction.editReply(payload);
+  } else await interaction.reply(payload);
+}
+async function editPrivate(interaction, payload) {
+  payload.flags = MessageFlags.IsComponentsV2;
+  await interaction.editReply(payload);
+}
+async function openForm(dir, interaction, options) {
+  let form;
+  await lock(formLock(dir, interaction.user.id), async () => {
+    const { state } = await panelSource(dir, interaction);
+    form = { schema: 1, nonce: crypto.randomBytes(12).toString('hex'), userId: interaction.user.id,
+      guildId: state.guildId, channelId: state.channelId, sourceMessageId: interaction.message.id,
+      expiresAt: now(options) + FORM_TTL, usedAt: null };
+    await writeJson(formPath(dir, interaction.user.id), form);
+  });
+  // Discord requires showModal as the initial acknowledgement. No REST request
+  // or lock held across a remote call precedes this small durable form binding.
+  await interaction.showModal(buildSuggestionModal({ nonce: form.nonce }));
+}
+function submittedValues(interaction) {
+  const values = {};
+  for (const key of Object.keys(LIMITS)) {
+    let value;
+    try { value = interaction.fields.getTextInputValue(key); }
+    catch { throw problem('FORM_INVALID'); }
+    if (!validText(value, key)) throw problem('FORM_INVALID');
+    values[key] = value.replace(/\r\n?/g, '\n')
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u202A-\u202E\u2066-\u2069]/g, '').trim();
+    if (!validText(values[key], key)) throw problem('FORM_INVALID');
+  }
+  return values;
+}
+async function submitForm(dir, interaction, id, options) {
+  const values = submittedValues(interaction);
+  const context = await getPublicChannel(interaction.client, dir, 'suggestions');
+  await fetchOwnedMessage(context.channel, interaction.message.id, context.botId, PANEL_IDS);
+  const idea = await lock(formLock(dir, interaction.user.id), () => lock(stateLock(dir), async () => {
+    const { state } = await panelSource(dir, interaction);
+    const raw = await readJson(formPath(dir, interaction.user.id), 4096);
+    if (!raw) throw problem('FORM_INVALID');
+    const form = validateForm(raw, interaction.user.id);
+    if (form.nonce !== id || form.usedAt !== null || form.guildId !== state.guildId || form.channelId !== state.channelId ||
+        form.sourceMessageId !== interaction.message.id) throw problem('FORM_INVALID');
+    if (form.expiresAt <= now(options)) throw problem('FORM_EXPIRED');
+    await reconcileRecords(dir, state);
+    let record;
+    if (Object.hasOwn(state.ideas, id)) {
+      // A retry can finish an interrupted local commit, never create another idea.
+      record = await loadIdea(dir, id, state);
+      if (record.authorId !== interaction.user.id || record.sourceMessageId !== form.sourceMessageId) throw problem('FORM_INVALID');
+    } else {
+      if (Object.keys(state.ideas).length >= MAX_IDEAS) throw problem('SUGGESTION_STORAGE_LIMIT');
+      const mine = Object.entries(state.ideas).filter(([, entry]) => entry.authorId === interaction.user.id);
+      if (mine.some(([, entry]) => entry.createdAt + COOLDOWN > now(options))) throw problem('SUGGESTION_COOLDOWN');
+      let active = 0;
+      for (const [ideaId] of mine) {
+        if (unresolved(await loadIdea(dir, ideaId, state))) active++;
+        if (active >= MAX_UNRESOLVED) throw problem('SUGGESTION_LIMIT');
+      }
+      record = { schema: 1, nonce: id, guildId: state.guildId, channelId: state.channelId,
+        sourceMessageId: form.sourceMessageId, authorId: interaction.user.id, submitInteractionId: interaction.id,
+        createdAt: now(options), ...values, status: 'under_review', statusBy: null, statusAt: null,
+        statusInteractionId: null, votes: {}, messageId: null, messageAttempted: false, unavailable: false,
+        revision: 0, renderedRevision: null, uiVersion: null };
+      validateIdea(record, id, state);
+      await saveIdea(dir, record);
+      state.ideas[id] = { authorId: record.authorId, createdAt: record.createdAt };
+    }
+    await writeJson(statePath(dir), state);
+    form.usedAt = now(options);
+    await writeJson(formPath(dir, interaction.user.id), form);
+    return record;
+  }));
+  try {
+    const posted = await resumeIdea(dir, interaction.client, idea.nonce);
+    await answer(interaction, posted.unavailable ? 'Your saved suggestion’s original message is no longer available.'
+      : 'Your suggestion is now public. Thank you for helping shape Pet Crackers!', posted);
+  } catch {
+    await answer(interaction, 'Your suggestion was saved. Publishing is still being checked; use My Suggestions to follow it. Please do not submit it again.');
+  }
+}
+function needsRender(idea) {
+  return !idea.unavailable && (!idea.messageId || idea.renderedRevision !== idea.revision || idea.uiVersion !== SUGGESTIONS_VERSION);
+}
+async function markUnavailable(dir, idea, error) {
+  if (error?.code === 'MESSAGE_UNAVAILABLE' && idea.messageId) {
+    idea.unavailable = true;
+    await saveIdea(dir, idea);
+  }
+  throw error;
+}
+async function renderExisting(dir, idea, message, botId) {
+  const updated = await message.edit(buildSuggestionCard({ idea }));
+  if (!isOwnedMessage(updated, botId, suggestionCardIds(idea.nonce)) || updated.id !== idea.messageId) throw problem('MESSAGE_CONFLICT');
+  idea.renderedRevision = idea.revision;
+  idea.uiVersion = SUGGESTIONS_VERSION;
+  await saveIdea(dir, idea);
+}
+async function resumeIdea(dir, client, id) {
+  return lock(ideaLock(dir, id), async () => {
+    const { state } = await bound(client, dir);
+    if (!Object.hasOwn(state.ideas, id)) throw problem('STATE_INVALID');
+    const idea = await loadIdea(dir, id, state);
+    if (idea.unavailable) return idea;
+    const { channel, botId } = await getPublicChannel(client, dir, 'suggestions');
+    const expected = suggestionCardIds(id);
+    let message;
+    try {
+      message = idea.messageId ? await fetchOwnedMessage(channel, idea.messageId, botId, expected)
+        : idea.messageAttempted ? await findOwnedMessage(channel, botId, expected) : null;
+    } catch (error) { return markUnavailable(dir, idea, error); }
+    if (message && !idea.messageId) {
+      idea.messageId = message.id;
+      idea.messageAttempted = true;
+      await saveIdea(dir, idea);
+    }
+    if (!message) {
+      if (idea.messageAttempted) throw problem('MESSAGE_CREATE_UNCERTAIN');
+      idea.messageAttempted = true;
+      await saveIdea(dir, idea);
+      try { message = await channel.send({ ...buildSuggestionCard({ idea }), nonce: id, enforceNonce: true }); }
+      catch (error) {
+        if ([400, 401, 403, 404, 405, 413, 415, 422, 429].includes(error?.status)) {
+          idea.messageAttempted = false;
+          await saveIdea(dir, idea);
+        }
+        throw error;
+      }
+      if (!isOwnedMessage(message, botId, expected)) throw problem('MESSAGE_CONFLICT');
+      idea.messageId = message.id;
+      idea.renderedRevision = idea.revision;
+      idea.uiVersion = SUGGESTIONS_VERSION;
+      await saveIdea(dir, idea);
+    } else if (needsRender(idea)) await renderExisting(dir, idea, message, botId);
+    return idea;
+  });
+}
+function assertIdeaSource(idea, interaction) {
+  if (idea.unavailable) throw problem('MESSAGE_UNAVAILABLE');
+  if (!idea.messageId || idea.messageId !== interaction.message?.id || idea.guildId !== interaction.guildId ||
+      idea.channelId !== interaction.channelId ||
+      !isOwnedMessage(interaction.message, interaction.client.user.id, suggestionCardIds(idea.nonce))) throw problem('FORM_INVALID');
+}
+function staff(interaction, guild) {
+  return interaction.user.id === guild.ownerId || !!interaction.memberPermissions?.has(P.Administrator);
+}
+async function changeIdea(dir, interaction, id, action, options, acknowledgement) {
+  return lock(ideaLock(dir, id), async () => {
+    // Reserve mutation order when events arrive, while every interaction starts
+    // its private acknowledgement immediately. Slow ACK responses must not
+    // reorder two successive clicks on the same vote button.
+    if (acknowledgement) {
+      const result = await acknowledgement;
+      if (!result.ok) throw result.error;
+    }
+    const { state, guild } = await bound(interaction.client, dir);
+    if (!Object.hasOwn(state.ideas, id)) throw problem('FORM_INVALID');
+    const idea = await loadIdea(dir, id, state);
+    assertIdeaSource(idea, interaction);
+    if (action === 'status' && !staff(interaction, guild)) throw problem('ACTION_FORBIDDEN');
+    if (action !== 'status' && !unresolved(idea)) throw problem('VOTING_CLOSED');
+    const { channel, botId } = await getPublicChannel(interaction.client, dir, 'suggestions');
+    let message;
+    try { message = await fetchOwnedMessage(channel, idea.messageId, botId, suggestionCardIds(id)); }
+    catch (error) { return markUnavailable(dir, idea, error); }
+    let response;
+    if (action === 'status') {
+      const choice = interaction.values?.[0];
+      if (interaction.values?.length !== 1 || !Object.hasOwn(STATUSES, choice)) throw problem('FORM_INVALID');
+      if (idea.statusInteractionId && BigInt(interaction.id) <= BigInt(idea.statusInteractionId)) {
+        response = 'That status action was already handled. The current status is ' + STATUSES[idea.status].label + '.';
+      } else {
+        idea.status = choice;
+        idea.statusBy = interaction.user.id;
+        idea.statusAt = now(options);
+        idea.statusInteractionId = interaction.id;
+        idea.revision++;
+        await saveIdea(dir, idea);
+        response = 'Status updated to ' + STATUSES[choice].label + '.';
+      }
+    } else {
+      const previous = idea.votes[interaction.user.id];
+      if (previous && BigInt(interaction.id) <= BigInt(previous.interactionId)) {
+        response = 'That vote action was already handled. Your saved vote has not changed.';
+      } else {
+        if (!previous && Object.keys(idea.votes).length >= MAX_VOTERS) throw problem('SUGGESTION_STORAGE_LIMIT');
+        const choice = previous?.choice === action ? null : action;
+        idea.votes[interaction.user.id] = { choice, interactionId: interaction.id, updatedAt: now(options) };
+        idea.revision++;
+        await saveIdea(dir, idea);
+        response = choice === null ? 'Your vote was removed.' : choice === 'up' ? 'Your upvote was saved.' : 'Your downvote was saved.';
+      }
+    }
+    if (needsRender(idea)) {
+      try { await renderExisting(dir, idea, message, botId); }
+      catch {
+        await answer(interaction, response + ' The public card is still refreshing.', idea);
+        return;
+      }
+    }
+    await answer(interaction, response, idea);
+  });
+}
+async function showMine(dir, interaction) {
+  const { state } = await panelSource(dir, interaction);
+  const entries = Object.entries(state.ideas).filter(([, entry]) => entry.authorId === interaction.user.id)
+    .sort((a, b) => b[1].createdAt - a[1].createdAt).slice(0, 10);
+  const ideas = [];
+  for (const [id] of entries) {
+    let idea = await loadIdea(dir, id, state);
+    try { idea = await resumeIdea(dir, interaction.client, id); }
+    catch { idea = await loadIdea(dir, id, state); }
+    ideas.push(idea);
+  }
+  await editPrivate(interaction, buildMySuggestions(ideas));
+}
+async function scanPending(dir, client) {
+  const state = await lock(stateLock(dir), async () => {
+    const { state: current } = await bound(client, dir);
+    if (await reconcileRecords(dir, current)) await writeJson(statePath(dir), current);
+    return current;
+  });
+  const ids = Object.keys(state.ideas).sort();
+  const remaining = ids.filter(id => !state.scanAfter || id > state.scanAfter).slice(0, 50);
+  let last = null;
+  let attempts = 0;
+  let code;
+  for (const id of remaining) {
+    last = id;
+    try {
+      const idea = await loadIdea(dir, id, state);
+      if (needsRender(idea)) { attempts++; await resumeIdea(dir, client, id); }
+    } catch (error) {
+      // A manually removed card stays removed. Other failures remain visible in
+      // the status file and are retried on a later bounded pass.
+      if (error?.code !== 'MESSAGE_UNAVAILABLE') code = safeCode(error, EXTRA_CODES);
+    }
+    if (attempts >= 5) break;
+  }
+  await lock(stateLock(dir), async () => {
+    const { state: current } = await bound(client, dir);
+    current.scanAfter = last && last !== ids.at(-1) ? last : null;
+    await writeJson(statePath(dir), current);
+  });
+  return { updated: attempts > 0, ...(code ? { code } : {}) };
+}
+async function provisionSuggestions(client, options = {}) {
+  const result = { status: 'pending', version: SUGGESTIONS_VERSION, guildId: null, channelId: null,
+    messageId: null, created: false, updated: false };
+  let dir;
+  try {
+    dir = dataDirectory(options);
+    const state = await initialize(client, dir);
+    result.guildId = state.guildId;
+    result.channelId = state.channelId;
+    try {
+      Object.assign(result, await ensurePublicPanel(client, { ...options, dataDir: dir,
+        feature: 'suggestions-panel', channelKey: 'suggestions', version: SUGGESTIONS_VERSION,
+        payload: buildSuggestionPanel(), expectedIds: PANEL_IDS }));
+    } catch (error) { result.code = safeCode(error, EXTRA_CODES); }
+    const recovery = await scanPending(dir, client);
+    result.updated ||= recovery.updated;
+    if (recovery.code) result.code = recovery.code;
+    result.status = result.code ? 'pending' : 'complete';
+  } catch (error) { result.status = 'pending'; result.code = safeCode(error, EXTRA_CODES); }
+  finally {
+    if (dir) await writeJson(path.join(dir, 'suggestions-status.json'), { ...result, updatedAt: new Date().toISOString() }).catch(() => {});
+  }
+  return result;
+}
+function route(interaction) {
+  const id = interaction?.customId;
+  if (typeof id !== 'string') return null;
+  if (interaction.isButton?.() && PANEL_IDS.includes(id)) return { action: id, panel: true };
+  for (const [action, prefix, type] of [
+    ['form', IDS.formPrefix, 'isModalSubmit'], ['up', IDS.upPrefix, 'isButton'],
+    ['down', IDS.downPrefix, 'isButton'], ['status', IDS.statusPrefix, 'isStringSelectMenu'],
+  ]) if (interaction[type]?.() && id.startsWith(prefix) && nonce(id.slice(prefix.length))) {
+    return { action, id: id.slice(prefix.length), panel: action === 'form' };
+  }
+  return null;
+}
+async function handleSuggestionInteraction(interaction, options = {}) {
+  const selected = route(interaction);
+  if (!selected || ![interaction.id, interaction.guildId, interaction.channelId, interaction.user?.id, interaction.client?.user?.id].every(snowflake) ||
+      interaction.deferred || interaction.replied ||
+      !isOwnedMessage(interaction.message, interaction.client.user.id, selected.panel ? PANEL_IDS : suggestionCardIds(selected.id))) return false;
+  try {
+    const dir = dataDirectory(options);
+    if (selected.action !== IDS.submit) {
+      // Observe rejection immediately even while this action waits in the card
+      // queue; do not leave a rejected acknowledgement promise unhandled.
+      const acknowledgement = interaction.deferReply({ flags: MessageFlags.Ephemeral })
+        .then(() => ({ ok: true }), error => ({ ok: false, error }));
+      if (!selected.panel && !interaction.user.bot) {
+        await changeIdea(dir, interaction, selected.id, selected.action, options, acknowledgement);
+        return true;
+      }
+      const result = await acknowledgement;
+      if (!result.ok) throw result.error;
+    }
+    if (interaction.user.bot) throw problem('ACTION_FORBIDDEN');
+    if (selected.panel) await panelSource(dir, interaction);
+    if (selected.action === IDS.submit) await openForm(dir, interaction, options);
+    else if (selected.action === 'form') await submitForm(dir, interaction, selected.id, options);
+    else if (selected.action === IDS.mine) await showMine(dir, interaction);
+    else if (selected.action === IDS.help) await editPrivate(interaction, buildSuggestionHelp());
+  } catch (error) {
+    const code = safeCode(error, EXTRA_CODES);
+    const text = ['FORM_INVALID', 'FORM_EXPIRED'].includes(code)
+      ? 'This form is expired, already used, or no longer available. Open a new form from the Suggestions panel.'
+      : code === 'SUGGESTION_COOLDOWN' ? 'Please wait 10 minutes between suggestions. Your recent ideas are in My Suggestions.'
+      : code === 'SUGGESTION_LIMIT' ? 'You already have 3 unresolved suggestions. Please wait until the team marks one Added or Declined before submitting another.'
+      : code === 'ACTION_FORBIDDEN' ? 'Status changes are available to server administrators. Bots cannot submit suggestions or vote.'
+      : code === 'VOTING_CLOSED' ? 'Voting is closed for this suggestion. You can still read its final status.'
+      : code === 'MESSAGE_UNAVAILABLE' ? 'The original suggestion message is no longer available. It will not be posted again automatically.'
+      : code === 'SUGGESTION_STORAGE_LIMIT' ? 'The suggestion queue has reached its current capacity. Please ask the team for help.'
+      : 'This request could not be completed yet. Check My Suggestions before submitting another idea.';
+    await answer(interaction, text).catch(() => {});
+  }
+  return true;
+}
+
+module.exports = { provisionSuggestions, handleSuggestionInteraction };
