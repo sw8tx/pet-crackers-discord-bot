@@ -118,6 +118,27 @@ test('bootstrap must match the immutable bundle byte for byte', async t => {
   await rejectsCode(env.root, 'RELEASE_BOOTSTRAP_MISMATCH');
 });
 
+test('Windows-style Git checkouts preserve package hashes and exact source through repository attributes', async t => {
+  const attributes = await fs.readFile(path.resolve(__dirname, '../.gitattributes'));
+  for (const withAttributes of [false, true]) {
+    const env = await fixture(t);
+    const git = (...args) => execute('git', ['-c', 'core.autocrlf=true', '-c', 'core.eol=crlf',
+      '-c', 'core.safecrlf=false', ...args], { cwd: env.root, windowsHide: true });
+    await git('init', '--quiet');
+    if (withAttributes) await fs.writeFile(path.join(env.root, '.gitattributes'), attributes);
+    await git('add', '--all');
+    for (const name of ['bot', 'releases', 'bootstrap.json', 'latest.json']) {
+      await fs.rm(path.join(env.root, name), { recursive: true, force: true });
+    }
+    await git('checkout-index', '--all', '--force');
+    if (withAttributes) {
+      assert.deepEqual(await verifyRelease(env.root), { version: VERSION, sha256: env.pointer.sha256, files: 4 });
+    } else {
+      await rejectsCode(env.root, 'RELEASE_SIZE_MISMATCH');
+    }
+  }
+});
+
 test('a source edit after packaging cannot pass even when the pointer and bundle are valid', async t => {
   const env = await fixture(t);
   await fs.appendFile(sourcePath(env, 'nested/helper.cjs'), '// source moved ahead of release\n');

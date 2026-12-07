@@ -1,0 +1,15 @@
+# Keep checked-out source identical to the UTF-8 bytes in update bundles.
+* text=auto eol=lf
+*.bat text eol=crlf
+
+# Checksummed packages are immutable bytes, even on a Windows Git checkout.
+/bootstrap.json -text
+/releases/*.json -text
+
+# Artwork must never pass through text conversion.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
