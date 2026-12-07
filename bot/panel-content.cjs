@@ -10,7 +10,7 @@ const PANEL_VERSION = 'pet-crackers-panel-2';
 const CUSTOM_ID_PREFIX = 'pc:panel:';
 const TOPICS = Object.freeze(['visit_game', 'rules', 'levels', 'boosters', 'creator', 'links', 'codes', 'giveaways']);
 const ASSET_ROOT = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-v2/';
-const BANNER_URL = ASSET_ROOT + 'banner.webp';
+const BANNER_URL = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-v1/banner.webp';
 const HEADER_URLS = Object.freeze(Object.fromEntries(TOPICS.filter(topic => topic !== 'visit_game')
   .map(topic => [topic, ASSET_ROOT + topic + '.webp'])));
 const ACCENT = 0xA97BFF;
@@ -63,16 +63,19 @@ function buildWelcomePanel({ channels = {}, emojiIds = {}, bannerUrl = BANNER_UR
     button('codes', 'Codes', ButtonStyle.Secondary, 'pc_ticket', '🎟️', emojiIds),
     button('giveaways', 'Giveaways', ButtonStyle.Secondary, 'pc_gift', '🎁', emojiIds),
   );
-  const panel = new ContainerBuilder().setAccentColor(ACCENT)
-    .addSectionComponents(heading)
-    .addMediaGalleryComponents(gallery(bannerUrl, 'Pet Crackers — welcome to the community'))
-    .addTextDisplayComponents(text(introduction))
-    .addSeparatorComponents(separator())
-    .addTextDisplayComponents(text(guide))
-    .addSeparatorComponents(separator())
-    .addActionRowComponents(firstRow, secondRow)
-    .addTextDisplayComponents(text('-# Choose a topic. The information opens just for you.'));
-  return message([panel]);
+  // Keep the main message directly on Discord's chat background. A Container
+  // would add the filled card and accent stripe the user asked to remove.
+  return message([
+    heading,
+    gallery(bannerUrl, 'Pet Crackers rules banner with a purple book and paw'),
+    text(introduction),
+    separator(),
+    text(guide),
+    separator(),
+    firstRow,
+    secondRow,
+    text('-# Choose a topic. The information opens just for you.'),
+  ]);
 }
 
 function infoCard(topic, title, body, footer) {

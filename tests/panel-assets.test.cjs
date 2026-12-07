@@ -8,8 +8,10 @@ const crypto = require('node:crypto');
 const { buildWelcomePanel, buildInfoReply } = require('../bot/panel-content.cjs');
 
 const ASSET_ROOT = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-v2/';
+const BANNER_URL = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-v1/banner.webp';
 const INFO_TOPICS = ['rules', 'levels', 'boosters', 'creator', 'links', 'codes', 'giveaways'];
 const ASSET_DIRECTORY = path.resolve(__dirname, '../assets/panels/community-v2');
+const BANNER_FILE = path.resolve(__dirname, '../assets/panels/community-v1/banner.webp');
 
 function mediaUrls(payload) {
   const found = [];
@@ -63,8 +65,8 @@ function webpCanvas(bytes) {
   return canvas || codec;
 }
 
-test('the welcome panel and every information card reference their matching v2 asset path', () => {
-  assert.deepEqual(mediaUrls(buildWelcomePanel()), [ASSET_ROOT + 'banner.webp']);
+test('the welcome panel uses the original banner and information cards retain their matching v2 assets', () => {
+  assert.deepEqual(mediaUrls(buildWelcomePanel()), [BANNER_URL]);
   for (const topic of INFO_TOPICS) {
     assert.deepEqual(mediaUrls(buildInfoReply(topic)), [ASSET_ROOT + topic + '.webp']);
   }
@@ -74,7 +76,7 @@ test('the welcome panel and every information card reference their matching v2 a
 test('all eight referenced headers exist as distinct compact and structurally valid WebP banners', async () => {
   const digests = new Set();
   for (const name of ['banner', ...INFO_TOPICS]) {
-    const bytes = await fs.readFile(path.join(ASSET_DIRECTORY, name + '.webp'));
+    const bytes = await fs.readFile(name === 'banner' ? BANNER_FILE : path.join(ASSET_DIRECTORY, name + '.webp'));
     assert.ok(bytes.length <= 512 * 1024, name + ' should stay compact for a Discord information panel.');
     const { width, height } = webpCanvas(bytes);
     assert.ok(width >= 600 && width <= 4096, name + ' should be readable at normal Discord width.');

@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "version": "2026.12.07.7",
-  "bundlePath": "releases/2026.12.07.7.json",
-  "sha256": "29e1615ad2cd1444f3d4ab0af50db4c988f36005e33e9d2821505c7e87478fb1",
-  "bytes": 89980
+  "version": "2026.12.07.8",
+  "bundlePath": "releases/2026.12.07.8.json",
+  "sha256": "47d4d5fd12b9f4adbc0fc76977dab3039b2dd295b34423925a80cd8a0db4be75",
+  "bytes": 89971
 }

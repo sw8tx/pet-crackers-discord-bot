@@ -55,7 +55,7 @@ Alle sieben Stufen erscheinen im Button **Level Perks**. Die Einrichtung erstell
 
 ## Interaktives Community-Panel
 
-Ab Version `2026.12.07.4` richtet der Bot im bereits zugeordneten Kanal **📜・rules** ein englisches Welcome-/Rules-Panel mit echten Discord Components V2 ein. Die überarbeitete Version `2026.12.07.7` fasst das Panel in einer Karte mit violetter Akzentleiste zusammen und ergänzt die sieben Level-Rollen. Oben stehen **Welcome to Pet Crackers** und rechts **Visit Game**. Darunter folgen das neue Pet-Crackers-Banner, ein kurzer Hinweis zum bevorstehenden Spielstart, übersichtliche Gruppen mit anklickbaren Kanalverweisen und zwei Reihen mit den sieben Info-Buttons. Jede Info-Seite bekommt ein eigenes passendes Mini-Banner.
+Ab Version `2026.12.07.4` richtet der Bot im bereits zugeordneten Kanal **📜・rules** ein englisches Welcome-/Rules-Panel mit echten Discord Components V2 ein. Die Version `2026.12.07.7` ergänzt die sieben Level-Rollen. Auf Wunsch verwendet `2026.12.07.8` für die öffentliche Hauptnachricht wieder das ursprüngliche transparente Rules-Banner mit Buch und Pfote und entfernt den Kartenhintergrund samt violetter Seitenlinie. Oben stehen **Welcome to Pet Crackers** und rechts **Visit Game**. Darunter folgen das Banner, ein kurzer Hinweis zum bevorstehenden Spielstart, übersichtliche Gruppen mit anklickbaren Kanalverweisen und zwei Reihen mit den sieben Info-Buttons. Die sieben Info-Seiten behalten ihre eigenen neuen Mini-Banner.
 
 | Button | Inhalt |
 | --- | --- |
@@ -76,7 +76,7 @@ Der Bot benötigt im Regelkanal **Kanal ansehen**, **Nachrichten senden** und **
 
 Für diese ausdrücklich angeforderte Überarbeitung darf der Bot ein gelöschtes älteres Panel einmal wiederherstellen. Dafür muss Discord eindeutig bestätigen, dass die alte Nachricht nicht mehr existiert. Vor dem Senden gleicht der Bot den Verlauf ab; eine bereits vorhandene eigene Panel-Nachricht wird weiterverwendet. Verbindungsfehler, fehlende Rechte oder ein unvollständiger Verlauf lösen keine Ersatznachricht aus. Nach erfolgreicher Anwendung dieser Überarbeitung werden spätere manuelle Löschungen respektiert.
 
-Die acht neuen Bilder liegen dauerhaft unter `assets/panels/community-v2/`. [Designvorgaben und Exportdaten](assets/panels/community-v2/README.md). Die Bilder der ersten Version bleiben unverändert erhalten.
+Das aktuell verwendete Hauptbanner liegt unter `assets/panels/community-v1/banner.webp` ([Designvorgaben](assets/panels/community-v1/README.md)). Die sieben Info-Seiten verwenden die Bilder aus `assets/panels/community-v2/` ([Designvorgaben und Exportdaten](assets/panels/community-v2/README.md)). Alle bereits veröffentlichten Bilder bleiben unverändert erhalten.
 
 ## Einmal starten
 

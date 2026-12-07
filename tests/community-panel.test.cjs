@@ -29,7 +29,7 @@ const CHANNELS = {
   'bug-reports': '200000000000000011', welcome: '200000000000000012',
 };
 const EXPECTED_TOPICS = ['visit_game', 'rules', 'levels', 'boosters', 'creator', 'links', 'codes', 'giveaways'];
-const EXPECTED_BANNER = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-v2/banner.webp';
+const EXPECTED_BANNER = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-v1/banner.webp';
 const clone = value => JSON.parse(JSON.stringify(value));
 
 function componentsOf(payload) {
@@ -214,6 +214,7 @@ function makeInteraction(env, topic, changes = {}) {
 test('welcome panel serializes as real Components V2 with the banner, top-right game button and seven information buttons', () => {
   const payload = buildWelcomePanel({ channels: CHANNELS });
   const components = validateV2(payload);
+  assert.ok(payload.components.every(component => component.type !== ComponentType.Container), 'The welcome message must have no card background or accent line.');
   assert.equal(Number(payload.flags) & MessageFlags.Ephemeral, 0);
   const buttons = components.filter(x => x.type === ComponentType.Button);
   assert.deepEqual(buttons.map(x => x.custom_id).sort(), EXPECTED_TOPICS.map(x => CUSTOM_ID_PREFIX + x).sort());
@@ -241,7 +242,11 @@ test('all eight information routes respond privately and unavailable systems sta
     const payload = buildInfoReply(topic, { channels: CHANNELS });
     assert.ok(Number(payload.flags) & MessageFlags.Ephemeral);
     if (topic === 'visit_game') assert.equal(payload.content, 'Game will be available soon.');
-    else validateV2(payload);
+    else {
+      validateV2(payload);
+      assert.equal(payload.components.length, 1);
+      assert.equal(payload.components[0].type, ComponentType.Container, 'Information replies retain their card design.');
+    }
     assert.equal(payload.allowedMentions.parse.length, 0);
   }
   const links = textOf(buildInfoReply('links')).replaceAll('*', '');
