@@ -16,6 +16,13 @@ const { provisionBugReports, handleBugReportInteraction } = require('./bug-repor
 const { provisionApplications, handleApplicationInteraction } = require('./applications.cjs');
 const { provisionSuggestions, handleSuggestionInteraction } = require('./suggestions.cjs');
 const { provisionLeveling, handleXpMessage, handleLevelInteraction } = require('./leveling.cjs');
+const { provisionMemberHub, handleMemberHubInteraction } = require('./member-hub.cjs');
+const { provisionGameStats, handleGameStatsInteraction } = require('./game-stats.cjs');
+const { provisionGiveaways, handleGiveawayInteraction } = require('./giveaways.cjs');
+const { provisionServerGuard, handleGuardMessage, handleGuardInteraction } = require('./server-guard.cjs');
+const { provisionSupportDesk, handleSupportInteraction } = require('./support-desk.cjs');
+const { provisionServerHealth, handleServerHealthInteraction } = require('./server-health.cjs');
+const { provisionGameCodes, handleGameCodeInteraction } = require('./game-codes.cjs');
 const client = new Client({
   // XP uses message metadata only. All three intents are standard; neither
   // Message Content nor Guild Members needs enabling in the Developer Portal.
@@ -46,6 +53,7 @@ let bugsBusy = false;
 let bugsStatus = null;
 const communityJobs = new Map();
 let lastXpErrorAt = 0;
+let lastGuardErrorAt = 0;
 
 async function setupCommunityFeature(key, label, provision) {
   if (stopping || communityJobs.get(key)?.busy || !client.isReady()) return;
@@ -67,6 +75,13 @@ async function setupCommunityFeature(key, label, provision) {
 const setupApplications = () => setupCommunityFeature('applications', 'Tester- und Creator-Bewerbungen', provisionApplications);
 const setupSuggestions = () => setupCommunityFeature('suggestions', 'Vorschlaege und Abstimmungen', provisionSuggestions);
 const setupLeveling = () => setupCommunityFeature('leveling', 'XP und Level-Rollen', provisionLeveling);
+const setupMemberHub = () => setupCommunityFeature('member-hub', 'Willkommen und Rollenwahl', provisionMemberHub);
+const setupGameStats = () => setupCommunityFeature('game-stats', 'Roblox-Spielstatistiken', provisionGameStats);
+const setupGiveaways = () => setupCommunityFeature('giveaways', 'Giveaway-System', provisionGiveaways);
+const setupGuard = () => setupCommunityFeature('server-guard', 'Honeypot und Server-Schutz', provisionServerGuard);
+const setupSupport = () => setupCommunityFeature('support-desk', 'Private Support-Tickets', provisionSupportDesk);
+const setupHealth = () => setupCommunityFeature('server-health', 'Server-Diagnose', provisionServerHealth);
+const setupCodes = () => setupCommunityFeature('game-codes', 'Spielcode-Verwaltung', provisionGameCodes);
 
 async function setupBugReports() {
   if (stopping || bugsBusy || !client.isReady()) return;
@@ -144,13 +159,14 @@ async function setupLayout() {
   } finally { layoutBusy = false; }
 }
 
-function online() { offlineSince = null; }
+function online() { if (!stopping) offlineSince = null; }
 function report(type) {
   if (process.send && process.connected) {
     try { process.send({ type }, () => {}); } catch { /* Launcher already stopped. */ }
   }
 }
 function offline() {
+  if (stopping) return;
   if (offlineSince === null) {
     offlineSince = Date.now();
     report('bot-offline');
@@ -169,11 +185,13 @@ function stop(code) {
   clearInterval(applicationsRetry);
   clearInterval(suggestionsRetry);
   clearInterval(levelingRetry);
+  clearInterval(communityRetry);
   const deadline = setTimeout(() => process.exit(code), 5000);
   deadline.unref();
   Promise.resolve().then(() => client.destroy()).finally(() => process.exit(code));
 }
 client.on(Events.ClientReady, readyClient => {
+  if (stopping) return;
   online();
   report('bot-ready');
   log(`ONLINE: ${readyClient.user.tag} | Server: ${readyClient.guilds.cache.size}`);
@@ -186,9 +204,17 @@ client.on(Events.ClientReady, readyClient => {
     void setupApplications();
     void setupSuggestions();
     void setupLeveling();
+    void setupMemberHub();
+    void setupGameStats();
+    void setupGiveaways();
+    void setupGuard();
+    void setupSupport();
+    void setupHealth();
+    void setupCodes();
   });
 });
 client.on(Events.InteractionCreate, interaction => {
+  if (stopping) return;
   void (async () => {
     if (typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:bugs:')) {
       await handleBugReportInteraction(interaction);
@@ -196,6 +222,21 @@ client.on(Events.InteractionCreate, interaction => {
       await handleApplicationInteraction(interaction);
     } else if (typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:suggest:')) {
       await handleSuggestionInteraction(interaction);
+    } else if (typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:member:')) {
+      await handleMemberHubInteraction(interaction);
+    } else if (typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:stats:')) {
+      await handleGameStatsInteraction(interaction);
+    } else if (typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:giveaway:')) {
+      await handleGiveawayInteraction(interaction);
+    } else if (typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:guard:')) {
+      await handleGuardInteraction(interaction);
+    } else if (typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:support:')) {
+      await handleSupportInteraction(interaction);
+    } else if (typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:codes:')) {
+      await handleGameCodeInteraction(interaction);
+    } else if ((typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:health:')) ||
+        (interaction.isChatInputCommand?.() && interaction.commandName === 'server-status')) {
+      await handleServerHealthInteraction(interaction);
     } else if (interaction.isChatInputCommand?.() && ['rank', 'leaderboard'].includes(interaction.commandName)) {
       await handleLevelInteraction(interaction);
     } else {
@@ -207,6 +248,12 @@ client.on(Events.InteractionCreate, interaction => {
 });
 client.on(Events.MessageCreate, message => {
   if (stopping || !client.isReady()) return;
+  void handleGuardMessage(message).catch(() => {
+    if (Date.now() - lastGuardErrorAt > 60000) {
+      log('Server-Schutz prueft gespeicherte Ereignisse beim naechsten Durchlauf.');
+      lastGuardErrorAt = Date.now();
+    }
+  });
   void handleXpMessage(message).catch(() => {
     // Never log message text, member data, or raw Discord error objects.
     if (Date.now() - lastXpErrorAt > 60000) {
@@ -217,6 +264,7 @@ client.on(Events.MessageCreate, message => {
 });
 client.on(Events.ShardReady, online);
 client.on(Events.ShardResume, () => {
+  if (stopping) return;
   online();
   if (client.isReady()) report('bot-ready');
   log('Discord-Verbindung wiederhergestellt.');
@@ -244,6 +292,15 @@ const applicationsRetry = setInterval(() => { void setupApplications(); }, 60000
 const suggestionsRetry = setInterval(() => { void setupSuggestions(); }, 60000);
 // Completed provisioning still reconciles interrupted role assignments.
 const levelingRetry = setInterval(() => { void setupLeveling(); }, 60000);
+const communityRetry = setInterval(() => {
+  void setupMemberHub();
+  void setupGameStats();
+  void setupGiveaways();
+  void setupGuard();
+  void setupSupport();
+  void setupHealth();
+  void setupCodes();
+}, 60000);
 process.on('SIGINT', () => stop(0));
 process.on('SIGTERM', () => stop(0));
 process.on('message', message => {

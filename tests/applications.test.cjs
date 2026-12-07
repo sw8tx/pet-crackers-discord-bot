@@ -521,6 +521,118 @@ test('privileged or duplicated role names and hierarchy conflicts block grants; 
   assert.equal(roleCreates(env).length, 0);
 });
 
+test('Tester and Creator roles with channel allow or deny permissions remain ungranted until staff resolve the conflict', async t => {
+  for (const kind of ['tester', 'creator']) for (const direction of ['allow', 'deny']) {
+    const env = await prepared(t);
+    const record = await application(env, kind);
+    const target = env.guild.addRole(kind === 'tester' ? 'Tester' : 'Content Creator');
+    const manual = env.guild.addRole('Manual staff role', P.ManageMessages);
+    const member = await env.guild.members.fetch({ user: USER_ID, force: true, cache: false });
+    member.roles.cache.set(manual.id, manual);
+    const privateArea = env.guild.addChannel({ name: 'Existing private area', type: ChannelType.GuildCategory,
+      permissionOverwrites: [
+        { id: GUILD_ID, type: OverwriteType.Role, deny: P.ViewChannel },
+        { id: manual.id, type: OverwriteType.Role, allow: P.ViewChannel },
+        { id: target.id, type: OverwriteType.Role, [direction]: direction === 'allow' ? P.ViewChannel : P.SendMessages },
+      ] });
+    const approval = privateInteraction(env, record, 'approve', administrator);
+    await handle(env, approval);
+    assert.match(allText(approval), /ROLE_ACCESS_CONFLICT/);
+    assert.equal(roleGrants(env).length, 0);
+    assert.equal(roleCreates(env).length, 0);
+    assert.equal((await readRecord(env, record.nonce)).status, 'approving');
+    assert.equal((await readRecord(env, record.nonce)).roleGrantedAt, null);
+    assert.ok(member.roles.cache.has(manual.id));
+    assert.equal(member.roles.cache.has(target.id), false);
+    assert.equal((await readState(env)).roleIds[kind], target.id);
+    // Staff resolve the access conflict themselves. A neutral overwrite is safe;
+    // the unrelated staff permission and every manual member role stay intact.
+    privateArea.permissionOverwrites.cache.set(target.id, { id: target.id, type: OverwriteType.Role,
+      allow: new PermissionsBitField(), deny: new PermissionsBitField() });
+    assert.equal((await run(env)).status, 'complete');
+    assert.equal((await readRecord(env, record.nonce)).status, 'approved');
+    assert.equal(roleGrants(env).length, 1);
+    assert.equal(roleCreates(env).length, 0);
+    assert.ok(member.roles.cache.has(target.id));
+    assert.ok(member.roles.cache.has(manual.id));
+    assert.equal(privateArea.permissionOverwrites.cache.get(manual.id).allow.bitfield, P.ViewChannel);
+  }
+});
+
+test('application grants recheck authoritative channel permissions after the member lookup and preserve retryable intent', async t => {
+  for (const failure of ['new-overwrite', 'unavailable-list']) {
+    const env = await prepared(t);
+    const record = await application(env);
+    const channel = env.guild.addChannel({ name: 'Existing private area' });
+    const fetchMember = env.guild.members.fetch;
+    env.guild.members.fetch = async options => {
+      const member = await fetchMember(options);
+      const roleId = (await readState(env)).roleIds.tester;
+      assert.ok(roleId);
+      if (failure === 'new-overwrite') channel.permissionOverwrites.cache.set(roleId, {
+        id: roleId, type: OverwriteType.Role, allow: new PermissionsBitField(P.ViewChannel), deny: new PermissionsBitField(),
+      });
+      else env.guild.channelFetchError = Object.assign(new Error('Forbidden'), { status: 403, code: 50013 });
+      return member;
+    };
+    await handle(env, privateInteraction(env, record, 'approve', administrator));
+    const saved = await readRecord(env, record.nonce);
+    assert.equal(saved.status, 'approving');
+    assert.equal(saved.roleGrantedAt, null);
+    assert.equal(roleGrants(env).length, 0);
+    assert.equal(roleCreates(env).length, 1);
+    const roleId = (await readState(env)).roleIds.tester;
+    env.guild.members.fetch = fetchMember;
+    env.guild.channelFetchError = null;
+    channel.permissionOverwrites.cache.clear();
+    assert.equal((await run(env)).status, 'complete');
+    assert.equal((await readState(env)).roleIds.tester, roleId);
+    assert.equal(roleCreates(env).length, 1);
+    assert.equal(roleGrants(env).length, 1);
+  }
+});
+
+test('application grants reject guild privilege and hierarchy changes during member lookup without losing the approved intent', async t => {
+  for (const change of ['privilege', 'hierarchy']) {
+    const env = await prepared(t); const record = await application(env);
+    const target = env.guild.addRole('Tester'); const position = target.position;
+    const fetchMember = env.guild.members.fetch;
+    env.guild.members.fetch = async options => {
+      const member = await fetchMember(options);
+      if (change === 'privilege') target.permissions.add(P.Administrator); else target.position = 101;
+      return member;
+    };
+    const approval = privateInteraction(env, record, 'approve', administrator); await handle(env, approval);
+    assert.match(allText(approval), change === 'privilege' ? /ROLE_NAME_CONFLICT/ : /ROLE_HIERARCHY/);
+    assert.equal(roleGrants(env).length, 0); assert.equal(roleCreates(env).length, 0);
+    const pending = await readRecord(env, record.nonce); assert.equal(pending.status, 'approving'); assert.equal(pending.roleGrantedAt, null);
+    assert.equal((await readState(env)).roleIds.tester, target.id);
+    env.guild.members.fetch = fetchMember; target.permissions = new PermissionsBitField(); target.position = position;
+    assert.equal((await run(env)).status, 'complete'); assert.equal((await readRecord(env, record.nonce)).status, 'approved');
+    assert.equal(roleGrants(env).length, 1); assert.equal(roleCreates(env).length, 0);
+    assert.equal((await readState(env)).roleIds.tester, target.id);
+  }
+});
+
+test('malformed channel overwrites cannot establish application role safety', async t => {
+  for (const invalid of ['missing-cache', 'wrong-type', 'invalid-bits']) {
+    const env = await prepared(t);
+    const record = await application(env);
+    const target = env.guild.addRole('Tester');
+    const channel = env.guild.addChannel({ name: 'Existing channel' });
+    if (invalid === 'missing-cache') channel.permissionOverwrites = {};
+    else channel.permissionOverwrites.cache.set(target.id, { id: target.id,
+      type: invalid === 'wrong-type' ? OverwriteType.Member : OverwriteType.Role,
+      allow: invalid === 'invalid-bits' ? { bitfield: 0 } : new PermissionsBitField(), deny: new PermissionsBitField() });
+    const approval = privateInteraction(env, record, 'approve', administrator);
+    await handle(env, approval);
+    assert.match(allText(approval), /ROLE_STATE_UNCERTAIN/);
+    assert.equal(roleGrants(env).length, 0);
+    assert.equal(roleCreates(env).length, 0);
+    assert.equal((await readRecord(env, record.nonce)).roleGrantedAt, null);
+  }
+});
+
 test('lost channel and summary creation responses reconcile exact markers and never duplicate POSTs', async t => {
   const env = await prepared(t);
   env.guild.loseCategoryResponseOnce = true;

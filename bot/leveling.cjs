@@ -7,6 +7,7 @@ const {
   MessageFlags, MessageType, PermissionFlagsBits: P, SeparatorBuilder, SeparatorSpacingSize, TextDisplayBuilder,
 } = require('discord.js');
 const { LEVEL_ROLES_VERSION, LEVEL_ROLES } = require('./level-roles.cjs');
+const { assertRoleChannelSafety, assertRoleMutationSafety } = require('./role-safety.cjs');
 const {
   dataDirectory, readJson, writeJson, lock, problem, snowflake, object, now, loadLayout,
 } = require('./community-core.cjs');
@@ -38,7 +39,7 @@ const COMMAND_NAMES = new Set(COMMANDS.map(command => command.name));
 const SAFE_CODES = new Set([
   'STATE_INVALID', 'STATE_WRITE_FAILED', 'STATE_CAPACITY', 'LAYOUT_PENDING', 'SAVED_GUILD_UNAVAILABLE',
   'GUILD_BINDING_CONFLICT', 'BOT_BINDING_CONFLICT', 'LEVEL_ROLES_PENDING', 'SAVED_ROLE_UNAVAILABLE',
-  'ROLE_NAME_CONFLICT', 'ROLE_HIERARCHY', 'ROLE_STATE_UNCERTAIN', 'MISSING_PERMISSIONS',
+  'ROLE_NAME_CONFLICT', 'ROLE_HIERARCHY', 'ROLE_STATE_UNCERTAIN', 'ROLE_ACCESS_CONFLICT', 'MISSING_PERMISSIONS',
   'COMMAND_NAME_CONFLICT', 'COMMAND_STATE_UNCERTAIN', 'SAVED_COMMAND_UNAVAILABLE',
   'DISCORD_PERMISSION_DENIED', 'LEVELING_RATE_LIMITED', 'LEVELING_RETRY_PENDING', 'MEMBER_UNAVAILABLE',
 ]);
@@ -207,6 +208,7 @@ async function roleContext(dir, context) {
         role.managed !== false || role.permissions?.bitfield !== 0n) throw problem('ROLE_NAME_CONFLICT');
     if (typeof me.roles?.highest?.comparePositionTo !== 'function' || me.roles.highest.comparePositionTo(role) <= 0) throw problem('ROLE_HIERARCHY');
   }
+  await assertRoleChannelSafety(context.guild, ids, [context.layout.channelIds.general, context.layout.channelIds.media].filter(snowflake));
   return { ...context, me, roleIds: state.roleIds, byId };
 }
 function desiredRole(member, roles) {
@@ -235,6 +237,11 @@ async function reconcileMember(dir, state, roles, userId, timestamp) {
   const target = desiredRole(record, roles);
   const levelById = new Map(Object.entries(roles.roleIds).map(([level, id]) => [id, Number(level)]));
   const mutate = async (kind, roleId) => {
+    // A grant or lower-role cleanup must not use a channel snapshot from an
+    // earlier member in the retry batch, or from before the previous mutation.
+    await assertRoleMutationSafety(roles.guild, { botId: roles.botId,
+      roles: LEVEL_ROLES.map(spec => ({ id: roles.roleIds[String(spec.level)], name: spec.name })),
+      sourceIds: [roles.layout.channelIds.general, roles.layout.channelIds.media].filter(snowflake) });
     // Every attempted mutation is durable before dispatch; singular roles use
     // Discord's idempotent PUT/DELETE routes, never member.roles.set().
     record.roleAttempt = { kind, roleId, issuedAt: timestamp };

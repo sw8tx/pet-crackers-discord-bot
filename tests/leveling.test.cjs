@@ -6,8 +6,8 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const {
-  ApplicationCommand, ApplicationCommandManager, Collection, MessageFlags,
-  MessageType, PermissionsBitField, PermissionFlagsBits: P,
+  ApplicationCommand, ApplicationCommandManager, ChannelType, Collection, MessageFlags,
+  MessageType, OverwriteType, PermissionsBitField, PermissionFlagsBits: P,
 } = require('../bot/node_modules/discord.js');
 const { LEVEL_ROLES_VERSION, LEVEL_ROLES } = require('../bot/level-roles.cjs');
 const {
@@ -101,6 +101,20 @@ async function environment(t, { provision = true } = {}) {
           set() { assert.fail('XP must preserve unrelated/manual roles; roles.set is forbidden.'); },
         },
       };
+    },
+  };
+  const channels = new Collection([GENERAL_ID, MEDIA_ID].map(id => [id, {
+    id, guildId: GUILD_ID, type: ChannelType.GuildText, permissionOverwrites: { cache: new Collection() },
+  }]));
+  env.channels = channels;
+  env.channelFetches = 0;
+  guild.channels = {
+    cache: new Collection(channels),
+    async fetch() {
+      env.channelFetches++;
+      await env.beforeChannelFetch?.();
+      if (env.channelError) throw env.channelError;
+      return env.channelResult ?? new Collection(channels);
     },
   };
   const commands = new Collection();
@@ -391,6 +405,119 @@ test('fresh permission/hierarchy and exact unique unmanaged zero-permission role
     const record = (await readState(env)).members[USER_ID];
     assert.equal(record.xp, 105);
     assert.equal(record.roleWork, true);
+  }
+});
+
+test('level roles with allow or deny overwrites in fresh uncached channels cannot be assigned; XP and manual roles survive', async t => {
+  for (const direction of ['allow', 'deny']) {
+    const env = await environment(t);
+    const held = env.members.get(USER_ID);
+    held.add(env.manualRole.id);
+    await seedXp(env, 90);
+    const id = '200000000000000099';
+    const channel = { id, guildId: GUILD_ID, type: ChannelType.GuildText,
+      permissionOverwrites: { cache: new Collection([
+        [GUILD_ID, { id: GUILD_ID, type: OverwriteType.Role, allow: new PermissionsBitField(), deny: new PermissionsBitField(P.ViewChannel) }],
+        [env.manualRole.id, { id: env.manualRole.id, type: OverwriteType.Role, allow: new PermissionsBitField(P.ViewChannel), deny: new PermissionsBitField() }],
+        [env.roleIds[1], { id: env.roleIds[1], type: OverwriteType.Role,
+          allow: new PermissionsBitField(direction === 'allow' ? P.ViewChannel : 0n),
+          deny: new PermissionsBitField(direction === 'deny' ? P.SendMessages : 0n) }],
+      ]) } };
+    env.channels.set(id, channel);
+    assert.equal(env.guild.channels.cache.has(id), false, 'The dangerous overwrite is absent from gateway cache.');
+    const result = await xp(env, message(env));
+    assert.equal(result.code, 'ROLE_ACCESS_CONFLICT');
+    assert.equal(result.awarded, 15);
+    assert.equal(env.mutations.length, 0);
+    assert.ok(held.has(env.manualRole.id));
+    assert.equal(held.has(env.roleIds[1]), false);
+    const pending = (await readState(env)).members[USER_ID];
+    assert.equal(pending.xp, 105);
+    assert.equal(pending.roleWork, true);
+    assert.deepEqual(pending.ownedRoleIds, []);
+    channel.permissionOverwrites.cache.set(env.roleIds[1], { id: env.roleIds[1], type: OverwriteType.Role,
+      allow: new PermissionsBitField(), deny: new PermissionsBitField() });
+    env.clock += 30000;
+    assert.equal((await run(env)).status, 'complete');
+    assert.equal(env.mutations.length, 1);
+    assert.ok(held.has(env.roleIds[1]));
+    assert.ok(held.has(env.manualRole.id));
+    assert.equal((await readState(env)).members[USER_ID].xp, 105);
+    assert.equal(channel.permissionOverwrites.cache.get(env.manualRole.id).allow.bitfield, P.ViewChannel);
+  }
+});
+
+test('missing, cross-guild, malformed or unavailable authoritative channel data leaves level work pending', async t => {
+  for (const invalid of ['missing-source', 'cross-guild', 'missing-cache', 'invalid-bits', 'wrong-type', 'unavailable']) {
+    const env = await environment(t);
+    await seedXp(env, 90);
+    const channel = env.channels.get(GENERAL_ID);
+    if (invalid === 'missing-source') env.channels.delete(GENERAL_ID);
+    if (invalid === 'cross-guild') channel.guildId = OTHER_GUILD_ID;
+    if (invalid === 'missing-cache') channel.permissionOverwrites = {};
+    if (invalid === 'unavailable') env.channelError = Object.assign(new Error('Forbidden'), { status: 403, code: 50013 });
+    if (invalid === 'invalid-bits' || invalid === 'wrong-type') channel.permissionOverwrites.cache.set(env.roleIds[1], {
+      id: env.roleIds[1], type: invalid === 'wrong-type' ? OverwriteType.Member : OverwriteType.Role,
+      allow: invalid === 'invalid-bits' ? { bitfield: 0 } : new PermissionsBitField(), deny: new PermissionsBitField(),
+    });
+    const result = await xp(env, message(env));
+    assert.equal(result.awarded, 15);
+    assert.ok(result.code, invalid);
+    assert.equal(env.mutations.length, 0, invalid);
+    assert.equal((await readState(env)).members[USER_ID].roleWork, true);
+  }
+});
+
+test('promotion rechecks channel denies before removing a lower owned role and resumes only when safe', async t => {
+  const env = await environment(t);
+  const held = env.members.get(USER_ID);
+  held.add(env.roleIds[1]);
+  held.add(env.manualRole.id);
+  await seedXp(env, 2490, { ownedRoleIds: [env.roleIds[1]] });
+  const channel = env.channels.get(GENERAL_ID);
+  env.beforeRoleMutation = async (kind, id) => {
+    if (kind === 'add' && id === env.roleIds[5]) channel.permissionOverwrites.cache.set(env.roleIds[1], {
+      id: env.roleIds[1], type: OverwriteType.Role, allow: new PermissionsBitField(), deny: new PermissionsBitField(P.ViewChannel),
+    });
+  };
+  const result = await xp(env, message(env));
+  assert.equal(result.code, 'ROLE_ACCESS_CONFLICT');
+  assert.deepEqual(env.mutations.map(({ kind, id }) => ({ kind, id })), [{ kind: 'add', id: env.roleIds[5] }]);
+  assert.ok(held.has(env.roleIds[1]), 'Removing this new deny would bypass the channel restriction.');
+  assert.ok(held.has(env.roleIds[5]));
+  assert.ok(held.has(env.manualRole.id));
+  const pending = (await readState(env)).members[USER_ID];
+  assert.equal(pending.roleAttempt, null, 'No unsafe DELETE was dispatched or claimed.');
+  assert.equal(pending.roleWork, true);
+  env.beforeRoleMutation = null;
+  channel.permissionOverwrites.cache.clear();
+  env.clock = pending.nextRoleRetryAt;
+  assert.equal((await run(env)).status, 'complete');
+  assert.deepEqual(env.mutations.map(({ kind, id }) => ({ kind, id })), [
+    { kind: 'add', id: env.roleIds[5] }, { kind: 'remove', id: env.roleIds[1] },
+  ]);
+  assert.ok(held.has(env.manualRole.id));
+});
+
+test('fresh guild permission and hierarchy checks after member lookup prevent unsafe XP role grants and preserve earned XP', async t => {
+  for (const change of ['privilege', 'hierarchy']) {
+    const env = await environment(t); await seedXp(env, 90);
+    const target = env.roles.get(env.roleIds[1]); const position = target.position;
+    const fetchMember = env.guild.members.fetch;
+    env.guild.members.fetch = async options => {
+      const member = await fetchMember(options);
+      if (change === 'privilege') target.permissions.add(P.Administrator); else target.position = 101;
+      return member;
+    };
+    const result = await xp(env, message(env));
+    assert.equal(result.awarded, 15); assert.equal(result.code, change === 'privilege' ? 'ROLE_NAME_CONFLICT' : 'ROLE_HIERARCHY');
+    assert.equal(env.mutations.length, 0);
+    const pending = (await readState(env)).members[USER_ID]; assert.equal(pending.xp, 105); assert.equal(pending.roleWork, true); assert.equal(pending.roleAttempt, null);
+    env.guild.members.fetch = fetchMember; target.permissions = new PermissionsBitField(); target.position = position;
+    env.clock = pending.nextRoleRetryAt;
+    assert.equal((await run(env)).status, 'complete');
+    assert.deepEqual(env.mutations.map(({ kind, id }) => ({ kind, id })), [{ kind: 'add', id: target.id }]);
+    const done = (await readState(env)).members[USER_ID]; assert.equal(done.xp, 105); assert.equal(done.roleWork, false);
   }
 });
 

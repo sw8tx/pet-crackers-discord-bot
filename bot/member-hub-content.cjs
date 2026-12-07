@@ -1,0 +1,99 @@
+'use strict';
+
+const {
+  ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags, StringSelectMenuBuilder,
+  StringSelectMenuOptionBuilder, SeparatorBuilder, TextDisplayBuilder,
+} = require('discord.js');
+const { icon, emoji, brandedHeader } = require('./community-theme.cjs');
+
+const HUB_VERSION = 'pet-crackers-member-hub-1';
+const HUB_IDS = Object.freeze({ roles: 'pc:member:roles', profile: 'pc:member:profile', guide: 'pc:member:guide',
+  rules: 'pc:member:rules', icons: 'pc:member:icons', select: 'pc:member:select:' });
+const ROLE_SPECS = Object.freeze([
+  { key: 'member', name: 'Community Member', color: 0xBCA7FF, icon: 'pc_paw', fallback: '🐾', description: 'A community badge for acknowledging the server rules.' },
+  { key: 'updates', name: 'Game Updates', color: 0xA6CBFA, icon: 'pc_bell', fallback: '🔔', description: 'Opt in to game news and update announcements.' },
+  { key: 'giveaways', name: 'Giveaway Ping', color: 0xF5C67B, icon: 'pc_gift', fallback: '🎁', description: 'Opt in to community giveaway announcements.' },
+  { key: 'playtests', name: 'Playtest Ping', color: 0x99D7C6, icon: 'pc_potion', fallback: '🧪', description: 'Hear when the team announces playtests.' },
+  { key: 'events', name: 'Event Ping', color: 0xF1AACC, icon: 'pc_star', fallback: '⭐', description: 'Opt in to community events and activities.' },
+  { key: 'pc', name: 'PC Player', color: 0xBFC8DD, icon: 'pc_cracker', fallback: '🖥️', description: 'Show that you play on a computer.' },
+  { key: 'mobile', name: 'Mobile Player', color: 0xBFC8DD, icon: 'pc_heart', fallback: '📱', description: 'Show that you play on a phone or tablet.' },
+  { key: 'console', name: 'Console Player', color: 0xBFC8DD, icon: 'pc_boost', fallback: '🎮', description: 'Show that you play on a console.' },
+].map(Object.freeze));
+const SELECTABLE = ROLE_SPECS.filter(role => role.key !== 'member');
+const text = value => new TextDisplayBuilder().setContent(value);
+const sep = () => new SeparatorBuilder().setDivider(true);
+const channel = (channels, key) => /^[0-9]{16,22}$/.test(channels?.[key]) ? `<#${channels[key]}>` : '**#' + key + '**';
+function message(components, ephemeral = false) {
+  return { flags: MessageFlags.IsComponentsV2 | (ephemeral ? MessageFlags.Ephemeral : 0),
+    components: components.map(component => component.toJSON()), allowedMentions: { parse: [], repliedUser: false } };
+}
+function button(key, label, style, glyph, fallback, ids) {
+  return new ButtonBuilder().setCustomId(HUB_IDS[key]).setLabel(label).setStyle(style).setEmoji(emoji(ids, glyph, fallback));
+}
+function buildMemberHub({ channels = {}, emojiIds = {} } = {}) {
+  const i = (name, fallback) => icon(emojiIds, name, fallback);
+  return message([
+    brandedHeader(`## ${i('pc_paw', '🐾')} Your Pet Crackers Home`,
+      'A little place for big adventures. Set up your community profile and make yourself at home.', 'pc_paw'),
+    text(`${i('pc_book', '📖')} **Start with the rules**\nRead ${channel(channels, 'rules')}, then mark them as read below. You will receive the **Community Member** badge.\n\n`
+      + `${i('pc_bell', '🔔')} **Choose what you hear about**\nPick your news, giveaway, playtest and event roles. You can also show which platforms you play on.\n\n`
+      + `${i('pc_chat', '💬')} **Meet the community**\nSay hello in ${channel(channels, 'general')}, share a moment in ${channel(channels, 'media')}, or bring an idea to ${channel(channels, 'suggestions')}.`),
+    sep(),
+    new ActionRowBuilder().addComponents(
+      button('roles', 'Choose Roles', ButtonStyle.Success, 'pc_sparkles', '✨', emojiIds),
+      button('profile', 'My Profile', ButtonStyle.Secondary, 'pc_paw', '🐾', emojiIds),
+      button('guide', 'Server Guide', ButtonStyle.Secondary, 'pc_scroll', '📜', emojiIds),
+    ),
+    new ActionRowBuilder().addComponents(
+      button('rules', "I've Read the Rules", ButtonStyle.Primary, 'pc_check', '✅', emojiIds),
+      button('icons', 'Icon Pack', ButtonStyle.Secondary, 'pc_heart', '💜', emojiIds),
+    ),
+    text('-# These community roles carry no moderation powers or private-channel access. Game access and in-game rewards are managed separately.'),
+  ]);
+}
+function buildRolePicker({ nonce, selected = [], emojiIds = {} }) {
+  if (!/^[a-f0-9]{24}$/.test(nonce)) throw new TypeError('Invalid member preferences nonce.');
+  const menu = new StringSelectMenuBuilder().setCustomId(HUB_IDS.select + nonce)
+    .setPlaceholder('Choose your notification and platform roles').setMinValues(0).setMaxValues(SELECTABLE.length)
+    .addOptions(SELECTABLE.map(role => new StringSelectMenuOptionBuilder().setLabel(role.name).setValue(role.key)
+      .setDescription(role.description).setEmoji(emoji(emojiIds, role.icon, role.fallback)).setDefault(selected.includes(role.key))));
+  return message([
+    text('## ' + icon(emojiIds, 'pc_sparkles', '✨') + ' Make It Yours'),
+    text('Select every role you want to keep. Unselected notification and platform roles will be removed. You can select none to opt out.\n\nThe team uses notification roles for relevant announcements; choosing **Playtest Ping** does not approve a tester application.'),
+    new ActionRowBuilder().addComponents(menu),
+    text('-# This menu belongs to you and expires after 15 minutes. Open Choose Roles again to change your preferences later.'),
+  ], true);
+}
+function buildMemberStatus(content, emojiIds = {}) {
+  return message([text('## ' + icon(emojiIds, 'pc_paw', '🐾') + ' Community Profile'), text(content)], true);
+}
+function buildServerGuide({ channels = {}, emojiIds = {} } = {}) {
+  const i = (name, fallback) => icon(emojiIds, name, fallback);
+  return message([
+    text('## ' + i('pc_scroll', '📜') + ' Find Your Way'),
+    text(`${i('pc_book', '📖')} **Rules & useful links** — ${channel(channels, 'rules')}\n`
+      + `${i('pc_bell', '🔔')} **News & game stats** — ${channel(channels, 'announcements')} · ${channel(channels, 'updates')}\n`
+      + `${i('pc_chat', '💬')} **Community** — ${channel(channels, 'general')} · ${channel(channels, 'media')} · ${channel(channels, 'hangout')}\n`
+      + `${i('pc_gift', '🎁')} **Giveaways & game codes** — ${channel(channels, 'giveaways')} · ${channel(channels, 'codes')}\n`
+      + `${i('pc_sparkles', '✨')} **Ideas & voting** — ${channel(channels, 'suggestions')}\n`
+      + `${i('pc_ticket', '🎟️')} **Support & applications** — ${channel(channels, 'support')}\n`
+      + `${i('pc_alert', '⚠️')} **Private bug reports** — ${channel(channels, 'bug-reports')}`),
+    sep(), text('🌟 **Community levels**\nChat in general or media to earn 15 XP at most once per minute. Use **/rank** and **/leaderboard** to follow your progress.\n\n🛡️ **Safety**\nStaff never need your password or bot token. The marked do-not-interact channel is reserved for security checks.'),
+  ], true);
+}
+function buildIconGuide(emojiIds = {}) {
+  const groups = [
+    [['pc_paw', '🐾', 'Paw'], ['pc_heart', '💜', 'Heart'], ['pc_star', '⭐', 'Star'], ['pc_sparkles', '✨', 'Sparkles'], ['pc_cracker', '🍪', 'Cracker']],
+    [['pc_gift', '🎁', 'Gift'], ['pc_gem', '💎', 'Gem'], ['pc_coin', '🪙', 'Coin'], ['pc_crown', '👑', 'Crown'], ['pc_trophy', '🏆', 'Trophy']],
+    [['pc_potion', '🧪', 'Potion'], ['pc_boost', '🚀', 'Boost'], ['pc_luck', '🍀', 'Luck'], ['pc_ticket', '🎟️', 'Ticket'], ['pc_key', '🔑', 'Key']],
+    [['pc_shield', '🛡️', 'Shield'], ['pc_lock', '🔒', 'Lock'], ['pc_bell', '🔔', 'Bell'], ['pc_book', '📖', 'Book'], ['pc_scroll', '📜', 'Scroll']],
+    [['pc_mail', '✉️', 'Mail'], ['pc_chat', '💬', 'Chat'], ['pc_check', '✅', 'Check'], ['pc_alert', '⚠️', 'Alert'], ['pc_refresh', '🔄', 'Refresh']],
+  ];
+  return message([
+    text('## ' + icon(emojiIds, 'pc_heart', '💜') + ' A Little More Pet Crackers'),
+    text(groups.map(group => group.map(([key, fallback, name]) => icon(emojiIds, key, fallback) + ' **' + name + '**').join(' · ')).join('\n\n')),
+    sep(), text('-# Find the matching pc_ icons in the server emoji picker. Unicode symbols are shown whenever a custom icon is not currently available.'),
+  ], true);
+}
+
+module.exports = { HUB_VERSION, HUB_IDS, ROLE_SPECS, SELECTABLE, buildMemberHub, buildRolePicker, buildMemberStatus, buildServerGuide, buildIconGuide };

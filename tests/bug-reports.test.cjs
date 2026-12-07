@@ -308,6 +308,31 @@ async function prepared(t) {
   return env;
 }
 
+test('bug Visit Game uses only the same verified game binding and keeps replies private', async t => {
+  const env = await prepared(t);
+  const updatesId = '200000000000000006';
+  await fs.writeFile(path.join(env.dataDir, 'server-layout.json'), JSON.stringify({ schema: 1, guildId: GUILD_ID,
+    categoryIds: {}, channelIds: { 'bug-reports': SOURCE_ID, updates: updatesId }, completedVersion: null }));
+  const state = { schema: 1, version: 'pet-crackers-game-stats-1', guildId: GUILD_ID, channelId: updatesId,
+    botId: BOT_ID, configRevision: 1,
+    config: { placeId: '45678', universeId: '12345', rootPlaceId: '45678', connectedBy: USER_ID, connectedAt: env.time },
+    snapshot: null, lastAttemptAt: env.time, nextFetchAt: env.time + 120000, failures: 0, lastError: null };
+  await fs.writeFile(path.join(env.dataDir, 'game-stats.json'), JSON.stringify(state));
+  const clicked = interaction(env, 'pc:bugs:visit_game');
+  assert.equal(await handle(env, clicked), true);
+  assert.deepEqual(clicked.calls.map(call => call.method), ['defer', 'edit']);
+  const payload = clicked.calls.at(-1).payload;
+  validateV2(payload);
+  assert.match(JSON.stringify(payload), /https:\/\/www\.roblox\.com\/games\/45678/);
+  assert.equal(env.downloads.length, 0);
+
+  state.botId = OTHER_USER_ID;
+  await fs.writeFile(path.join(env.dataDir, 'game-stats.json'), JSON.stringify(state));
+  const foreign = interaction(env, 'pc:bugs:visit_game');
+  assert.equal(await handle(env, foreign), true);
+  assert.equal(foreign.calls.at(-1).payload.content, 'Game will be available soon.');
+});
+
 const administrator = userId => ({ user: { id: userId }, memberPermissions: new PermissionsBitField([P.Administrator]) });
 function ticketInteraction(env, report, route, changes = {}) {
   const channel = env.guild.channels.cache.get(report.channelId);

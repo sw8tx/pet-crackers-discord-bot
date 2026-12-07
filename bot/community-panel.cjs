@@ -4,6 +4,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
+const { getConfiguredGame } = require('./game-stats.cjs');
 const { ChannelType, PermissionFlagsBits: P, MessageFlags, MessageFlagsBitField } = require('discord.js');
 const {
   PANEL_VERSION, CUSTOM_ID_PREFIX, TOPICS, buildWelcomePanel, buildInfoReply,
@@ -255,7 +256,8 @@ async function provisionCommunityPanel(client, options = {}) {
     }
 
     const emojiIds = await readEmojiIds(dataDir, guild);
-    const payload = buildWelcomePanel({ channels: layout.channelIds, emojiIds });
+    const game = await getConfiguredGame(client, { dataDir });
+    const payload = buildWelcomePanel({ channels: layout.channelIds, emojiIds, gameUrl: game?.url });
     const renderHash = crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
     if (!message) {
       state.sendAttempted = true;
@@ -311,7 +313,8 @@ async function handlePanelInteraction(interaction, options = {}) {
     const guild = interaction.client.guilds.cache.get(state.guildId);
     const emojiIds = guild ? await readEmojiIds(dataDir, guild) : {};
     const topic = interaction.customId.slice(CUSTOM_ID_PREFIX.length);
-    const reply = { ...buildInfoReply(topic, { channels: layout.channelIds, emojiIds }) };
+    const game = await getConfiguredGame(interaction.client, { dataDir });
+    const reply = { ...buildInfoReply(topic, { channels: layout.channelIds, emojiIds, gameUrl: game?.url }) };
     // Visibility is fixed by deferReply. Edit flags can add V2 but cannot change Ephemeral.
     if (reply.flags !== undefined) {
       const flags = new MessageFlagsBitField(reply.flags).bitfield & ~MessageFlags.Ephemeral;

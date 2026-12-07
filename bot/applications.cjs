@@ -2,6 +2,8 @@
 
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { readEmojiIds } = require('./community-theme.cjs');
+const { assertRoleChannelSafety, assertRoleMutationSafety } = require('./role-safety.cjs');
 const fs = require('node:fs/promises');
 const { ChannelType, MessageFlags, OverwriteType, PermissionFlagsBits: P } = require('discord.js');
 const {
@@ -25,7 +27,7 @@ const REQUIRED = [P.ViewChannel, P.ReadMessageHistory, P.SendMessages, P.AttachF
 const EXTRA_CODES = ['APPLICATIONS_PENDING', 'FORM_INVALID', 'FORM_EXPIRED', 'APPLICATION_LIMIT',
   'APPLICATION_ALREADY_PENDING', 'ACTION_FORBIDDEN', 'APPLICATION_BUSY', 'CHANNEL_STATE_UNCERTAIN',
   'CHANNEL_CREATE_UNCERTAIN', 'CATEGORY_NAME_CONFLICT', 'CATEGORY_CREATE_UNCERTAIN', 'ROLE_STATE_UNCERTAIN',
-  'ROLE_NAME_CONFLICT', 'ROLE_CREATE_UNCERTAIN', 'SAVED_ROLE_UNAVAILABLE', 'ROLE_HIERARCHY', 'ROLE_GRANT_PENDING', 'MEMBER_UNAVAILABLE'];
+  'ROLE_NAME_CONFLICT', 'ROLE_CREATE_UNCERTAIN', 'SAVED_ROLE_UNAVAILABLE', 'ROLE_HIERARCHY', 'ROLE_ACCESS_CONFLICT', 'ROLE_GRANT_PENDING', 'MEMBER_UNAVAILABLE'];
 const finalStatus = status => ['approved', 'declined'].includes(status);
 const recordPath = (dir, id) => {
   if (!nonce(id)) throw problem('STATE_INVALID');
@@ -298,13 +300,14 @@ async function applicationRole(dir, client, kind) {
       await updateState(dir, client, current => { current.roleIds[kind] = role.id; });
     }
     if (!me.roles?.highest || typeof me.roles.highest.comparePositionTo !== 'function' || me.roles.highest.comparePositionTo(role) <= 0) throw problem('ROLE_HIERARCHY');
+    await assertRoleChannelSafety(guild, [role.id], [state.channelId]);
     return role;
   });
 }
 async function grantRole(dir, client, record, options) {
   if (record.roleGrantedAt !== null) return;
   const role = await applicationRole(dir, client, record.kind);
-  const { guild } = await bound(dir, client);
+  const { guild, state } = await bound(dir, client);
   const fetchMember = async () => {
     const member = await guild.members.fetch({ user: record.userId, force: true, cache: false });
     if (!member || member.id !== record.userId || !member.roles?.cache || (member.guild?.id && member.guild.id !== guild.id)) throw problem('MEMBER_UNAVAILABLE');
@@ -312,6 +315,10 @@ async function grantRole(dir, client, record, options) {
   };
   let member = await fetchMember();
   if (!member.roles.cache.has(role.id)) {
+    // Recheck after the member lookup, including roles recovered from an
+    // uncertain creation. Existing member/manual role collections stay intact.
+    await assertRoleMutationSafety(guild, { botId: client.user.id,
+      roles: [{ id: role.id, name: ROLE_NAMES[record.kind] }], sourceIds: [state.channelId] });
     let failure;
     // A single role ID uses Discord's idempotent PUT endpoint. Never replace the
     // member's whole role collection or infer approval from a cached response.
@@ -371,8 +378,10 @@ async function provisionApplications(client, options = {}) {
         const prior = await readJson(indexPath(dir), 4 * 1024 * 1024);
         if (prior) await bound(dir, client);
         else await assertNoOrphanRecords(dir);
+        const themeContext = await loadLayout(client, dir);
+        const emojiIds = await readEmojiIds(dir, themeContext.guild);
         const panel = await ensurePublicPanel(client, { dataDir: dir, feature: 'applications-panel', channelKey: 'support',
-          version: VERSION, payload: buildApplicationPanel(), expectedIds: PANEL_IDS, now: options.now });
+          version: VERSION, payload: buildApplicationPanel({ emojiIds }), expectedIds: PANEL_IDS, now: options.now });
         Object.assign(result, panel, { status: 'pending' });
         await lock(dir + ':applications-state', async () => {
           const existing = await readJson(indexPath(dir), 4 * 1024 * 1024);

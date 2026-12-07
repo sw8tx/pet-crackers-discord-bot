@@ -1,0 +1,541 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const { ChannelType, Collection, ComponentType, MessageFlags, MessageFlagsBitField, PermissionsBitField,
+  PermissionFlagsBits: P, createComponentBuilder } = require('../bot/node_modules/discord.js');
+const { HUB_IDS: IDS, ROLE_SPECS, SELECTABLE, buildMemberHub, buildRolePicker, buildMemberStatus,
+  buildServerGuide, buildIconGuide } = require('../bot/member-hub-content.cjs');
+const { provisionMemberHub, handleMemberHubInteraction } = require('../bot/member-hub.cjs');
+
+const GUILD = '100000000000000001';
+const CHANNEL = '200000000000000001';
+const BOT = '300000000000000001';
+const USER = '400000000000000001';
+const OTHER = '400000000000000002';
+const TIME = Date.parse('2026-12-07T21:40:00Z');
+const clone = value => JSON.parse(JSON.stringify(value));
+const statePath = env => path.join(env.dataDir, 'member-hub.json');
+const readState = env => fs.readFile(statePath(env), 'utf8').then(JSON.parse);
+const opts = env => ({ dataDir: env.dataDir, now: () => env.clock });
+const run = env => provisionMemberHub(env.client, opts(env));
+const handle = (env, interaction) => handleMemberHubInteraction(interaction, opts(env));
+function components(payload) {
+  const all = [];
+  function walk(value) { const raw = value.toJSON?.() || value; all.push(raw); for (const child of raw.components || []) walk(child); if (raw.accessory) walk(raw.accessory); }
+  for (const item of payload.components || []) walk(item);
+  return all;
+}
+function content(payload) { return components(payload).filter(x => x.type === ComponentType.TextDisplay).map(x => x.content).join('\n'); }
+function validateV2(payload) {
+  assert.ok(Number(payload.flags) & MessageFlags.IsComponentsV2);
+  assert.equal(payload.content, undefined);
+  assert.equal(payload.embeds, undefined);
+  assert.deepEqual(payload.allowedMentions.parse, []);
+  for (const component of payload.components) createComponentBuilder(component).toJSON();
+  const all = components(payload);
+  assert.ok(!all.some(x => x.type === ComponentType.Container));
+  assert.ok(all.length <= 40);
+  assert.ok(all.filter(x => x.type === ComponentType.TextDisplay).reduce((sum, item) => sum + item.content.length, 0) <= 4000);
+}
+
+async function environment(t) {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pc-member-hub-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const env = { dataDir, clock: TIME, sequence: 500000000000000000n, roleSequence: 600000000000000000n,
+    creates: [], mutations: [], sends: 0, edits: 0, fetches: 0 };
+  const guild = { id: GUILD, available: true, ownerId: '400000000000000099', emojis: { cache: new Collection() } };
+  const roleStore = new Collection();
+  env.addRole = (name, changes = {}) => {
+    const role = { id: (++env.roleSequence).toString(), name, managed: false, permissions: new PermissionsBitField(),
+      position: roleStore.size + 1, tags: {}, guild, ...changes };
+    roleStore.set(role.id, role);
+    return role;
+  };
+  const everyone = env.addRole('@everyone', { id: GUILD, position: 0 });
+  const manual = env.addRole('Moderator', { permissions: new PermissionsBitField([P.ManageMessages]) });
+  env.manual = manual;
+  const me = { id: BOT, permissions: new PermissionsBitField([P.ManageRoles, P.ViewChannel, P.SendMessages, P.ReadMessageHistory]),
+    roles: { highest: { comparePositionTo: role => 100 - role.position } } };
+  env.me = me;
+  env.roles = roleStore;
+  const members = new Map([[USER, new Set([GUILD, manual.id])], [OTHER, new Set([GUILD])]]);
+  env.members = members;
+  guild.roles = {
+    everyone, cache: roleStore,
+    async fetch() { env.fetches++; await env.beforeFetch?.('roles'); if (env.rolesError) throw env.rolesError; return env.rolesResult ?? new Collection(roleStore); },
+    async create(payload) {
+      const state = await readState(env);
+      const spec = ROLE_SPECS.find(x => x.name === payload.name);
+      assert.ok(spec, 'Create only the eight explicit community roles.');
+      assert.equal(state.attempted[spec.key], true, 'Persist role-create intent before Discord POST.');
+      assert.equal(payload.permissions, 0n);
+      assert.equal(payload.hoist, false);
+      assert.equal(payload.mentionable, false);
+      assert.deepEqual(payload.colors, { primaryColor: spec.color });
+      env.creates.push(payload.name);
+      if (env.rejectCreate) { const error = env.rejectCreate; env.rejectCreate = null; throw error; }
+      const role = env.addRole(payload.name);
+      if (env.loseCreate) { env.loseCreate = false; throw Object.assign(new Error('Lost POST response'), { code: 'ECONNRESET' }); }
+      return role;
+    },
+    setPositions() { assert.fail('Never reorder unrelated hierarchy.'); }, edit() { assert.fail('Never edit unrelated roles.'); },
+  };
+  guild.members = {
+    me,
+    async fetchMe(options) { env.fetches++; assert.equal(options.force, true); return me; },
+    async fetch(options) {
+      env.fetches++;
+      assert.equal(typeof options.user, 'string', 'Only single-member REST fetch; never a Guild Members list.');
+      assert.equal(options.force, true);
+      assert.equal(options.cache, false);
+      await env.beforeFetch?.('member');
+      if (env.memberError) throw env.memberError;
+      const roles = members.get(options.user);
+      if (!roles) throw Object.assign(new Error('Unknown member'), { code: 10007, status: 404 });
+      const mutate = async (kind, roleId) => {
+        const state = await readState(env);
+        assert.ok(state.members[options.user]?.pending, 'Persist declarative user intent before any role change.');
+        assert.ok(Object.values(state.roleIds).includes(roleId));
+        assert.equal(typeof roleId, 'string', 'Singular idempotent PUT/DELETE only.');
+        await env.beforeRoleMutation?.(kind, roleId, options.user);
+        env.mutations.push({ kind, roleId, userId: options.user });
+        if (env.rejectMutation === kind) { env.rejectMutation = null; throw Object.assign(new Error('Forbidden'), { status: 403, code: 50013 }); }
+        if (kind === 'add') roles.add(roleId); else roles.delete(roleId);
+        if (env.loseMutation === kind) { env.loseMutation = null; throw Object.assign(new Error('Lost role response'), { code: 'ECONNRESET' }); }
+      };
+      return { id: options.user, guild, user: { id: options.user, bot: false }, roles: {
+        cache: new Collection([...roles].map(id => [id, roleStore.get(id)])), add: roleId => mutate('add', roleId), remove: roleId => mutate('remove', roleId),
+        set() { assert.fail('Member role collections must never be replaced.'); },
+      } };
+    },
+  };
+  const messages = new Collection();
+  const channel = { id: CHANNEL, guildId: GUILD, type: ChannelType.GuildText, flags: { bitfield: 0n }, viewable: true,
+    permissionOverwrites: { cache: new Collection() },
+    permissionsFor(subject) { return subject?.id === BOT ? me.permissions : new PermissionsBitField(env.private ? [] : [P.ViewChannel]); },
+    messages: { cache: messages },
+    async send(payload) {
+      assert.equal(payload.enforceNonce, true); validateV2(payload); env.sends++;
+      const result = env.addMessage(payload);
+      if (env.loseSend) { env.loseSend = false; throw Object.assign(new Error('Lost message response'), { code: 'ECONNRESET' }); }
+      return result;
+    },
+  };
+  env.addMessage = payload => {
+    const message = { id: (++env.sequence).toString(), author: { id: BOT }, components: clone(payload.components),
+      async edit(next) { validateV2(next); env.edits++; message.components = clone(next.components); return message; } };
+    messages.set(message.id, message); return message;
+  };
+  channel.messages.fetch = async query => {
+    env.fetches++;
+    if (query.message) {
+      if (!messages.has(query.message)) throw Object.assign(new Error('Unknown Message'), { code: 10008, status: 404 });
+      return messages.get(query.message);
+    }
+    return new Collection([...messages].filter(([id]) => !query.before || BigInt(id) < BigInt(query.before))
+      .sort(([a], [b]) => BigInt(a) > BigInt(b) ? -1 : 1).slice(0, query.limit));
+  };
+  const channels = new Collection([[CHANNEL, channel]]);
+  guild.channels = { cache: channels, async fetch(id) { env.fetches++; await env.beforeFetch?.('channels'); return id ? channels.get(id) || null : new Collection(channels); } };
+  env.channel = channel; env.guild = guild;
+  env.client = { user: { id: BOT }, guilds: { cache: new Collection([[GUILD, guild]]) } };
+  await fs.writeFile(path.join(dataDir, 'server-layout.json'), JSON.stringify({
+    schema: 1, guildId: GUILD, categoryIds: {}, channelIds: { welcome: CHANNEL }, completedVersion: null,
+  }));
+  return env;
+}
+function interaction(env, customId, changes = {}) {
+  const calls = [];
+  const value = {
+    id: (++env.sequence).toString(), customId, guildId: GUILD, channelId: CHANNEL, client: env.client,
+    user: { id: USER, bot: false }, guild: env.guild, channel: env.channel, message: env.channel.messages.cache.first(),
+    deferred: false, replied: false, calls, values: [],
+    isButton: () => !customId.startsWith(IDS.select), isStringSelectMenu: () => customId.startsWith(IDS.select),
+    async deferReply(payload) { assert.equal(this.deferred || this.replied, false); assert.equal(payload.flags, MessageFlags.Ephemeral); this.deferred = true; calls.push({ method: 'defer', payload }); await env.beforeAck?.(this); },
+    async editReply(payload) {
+      assert.equal(this.deferred, true); assert.equal(Number(payload.flags) & MessageFlags.Ephemeral, 0); validateV2(payload);
+      calls.push({ method: 'edit', payload });
+      const message = { id: (++env.sequence).toString(), author: { id: BOT }, components: clone(payload.components),
+        flags: new MessageFlagsBitField(MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral) };
+      this.replyMessage = message; return message;
+    },
+    ...changes,
+  };
+  return value;
+}
+async function picker(env, userId = USER) {
+  const opened = interaction(env, IDS.roles, { user: { id: userId, bot: false } });
+  await handle(env, opened);
+  const menu = components(opened.calls.at(-1)?.payload || {}).find(x => x.type === ComponentType.StringSelect);
+  assert.ok(menu, JSON.stringify(opened.calls));
+  return { opened, customId: menu.custom_id, message: opened.replyMessage, menu };
+}
+async function select(env, values, userId = USER) {
+  const form = await picker(env, userId);
+  const submitted = interaction(env, form.customId, { user: { id: userId, bot: false }, message: form.message, values });
+  await handle(env, submitted);
+  return submitted;
+}
+
+test('real SDK hub, role picker, guide and 25-icon gallery are flat V2 with bounded selectable roles', () => {
+  for (const payload of [buildMemberHub(), buildRolePicker({ nonce: 'a'.repeat(24) }), buildMemberStatus('Ready'), buildServerGuide(), buildIconGuide()]) validateV2(payload);
+  assert.equal(ROLE_SPECS.length, 8);
+  assert.equal(SELECTABLE.length, 7);
+  const picker = components(buildRolePicker({ nonce: 'a'.repeat(24), selected: ['updates', 'pc'] })).find(x => x.type === ComponentType.StringSelect);
+  assert.equal(picker.min_values, 0);
+  assert.equal(picker.max_values, 7);
+  assert.deepEqual(picker.options.filter(x => x.default).map(x => x.value), ['updates', 'pc']);
+  assert.equal(picker.options.some(x => x.value === 'member'), false);
+  assert.match(content(buildMemberHub()), /no moderation powers or private-channel access/);
+});
+
+test('provisions exactly eight harmless roles and one saved-guild panel, then remains idempotent', async t => {
+  const env = await environment(t);
+  env.client.guilds.cache.set('100000000000000002', { id: '100000000000000002' });
+  assert.equal((await run(env)).status, 'complete');
+  const state = await readState(env);
+  assert.equal(Object.keys(state.roleIds).length, 8);
+  assert.deepEqual(new Set(env.creates), new Set(ROLE_SPECS.map(x => x.name)));
+  assert.equal(env.sends, 1);
+  assert.equal(env.mutations.length, 0);
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal(env.creates.length, 8);
+  assert.equal(env.sends, 1);
+  assert.equal(env.edits, 0);
+});
+
+test('reuses unique existing harmless roles without renaming, recoloring or rewriting the hierarchy', async t => {
+  const env = await environment(t);
+  const existing = ROLE_SPECS.map(spec => env.addRole(spec.name, { color: 0x123456, hoist: true, mentionable: true }));
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal(env.creates.length, 0);
+  const state = await readState(env);
+  for (let i = 0; i < existing.length; i++) {
+    assert.equal(state.roleIds[ROLE_SPECS[i].key], existing[i].id);
+    assert.equal(existing[i].color, 0x123456);
+    assert.equal(existing[i].hoist, true);
+  }
+});
+
+test('missing permission, privileged/managed/duplicate roles, hierarchy and channel access conflicts block creation preflight', async t => {
+  for (const kind of ['permission', 'privileged', 'managed', 'duplicate', 'hierarchy', 'tags', 'allow', 'deny']) {
+    const env = await environment(t);
+    const role = env.addRole(ROLE_SPECS[0].name);
+    if (kind === 'permission') env.me.permissions.remove(P.ManageRoles);
+    if (kind === 'privileged') role.permissions.add(P.Administrator);
+    if (kind === 'managed') role.managed = true;
+    if (kind === 'duplicate') env.addRole(role.name);
+    if (kind === 'hierarchy') role.position = 101;
+    if (kind === 'tags') role.tags = { botId: BOT };
+    if (['allow', 'deny'].includes(kind)) env.channel.permissionOverwrites.cache.set(role.id, {
+      id: role.id, allow: new PermissionsBitField(kind === 'allow' ? [P.ViewChannel] : []), deny: new PermissionsBitField(kind === 'deny' ? [P.SendMessages] : []),
+    });
+    const result = await run(env);
+    assert.equal(result.status, 'pending', kind);
+    if (['allow', 'deny'].includes(kind)) assert.equal(result.code, 'ROLE_ACCESS_CONFLICT');
+    assert.equal(env.creates.length, 0, kind);
+    assert.equal(env.mutations.length, 0, kind);
+  }
+});
+
+test('lost role and panel creation responses reconcile before retry, with no duplicate roles or panels', async t => {
+  const env = await environment(t);
+  env.loseCreate = true;
+  env.loseSend = true;
+  assert.equal((await run(env)).status, 'pending');
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal(env.creates.length, 8);
+  assert.equal(env.sends, 1);
+});
+
+test('manual deletion or rename of saved role and deletion of saved panel do not trigger replacements', async t => {
+  const env = await environment(t);
+  await run(env);
+  const state = await readState(env);
+  const role = env.roles.get(state.roleIds.updates);
+  role.name = 'Renamed by owner';
+  assert.equal((await run(env)).code, 'ROLE_NAME_CONFLICT');
+  role.name = 'Game Updates';
+  env.roles.delete(role.id);
+  assert.equal((await run(env)).code, 'SAVED_ROLE_UNAVAILABLE');
+  assert.equal(env.creates.length, 8);
+  env.channel.messages.cache.clear();
+  assert.equal((await run(env)).status, 'pending');
+  assert.equal(env.sends, 1);
+});
+
+test('role picker acknowledges privately before network access and uses actual current roles as defaults', async t => {
+  const env = await environment(t);
+  await run(env);
+  const state = await readState(env);
+  env.members.get(USER).add(state.roleIds.mobile);
+  const opened = interaction(env, IDS.roles);
+  env.beforeFetch = async () => assert.equal(opened.deferred, true);
+  await handle(env, opened);
+  assert.equal(opened.calls[0].method, 'defer');
+  const menu = components(opened.calls.at(-1).payload).find(x => x.type === ComponentType.StringSelect);
+  assert.deepEqual(menu.options.filter(x => x.default).map(x => x.value), ['mobile']);
+  const form = JSON.parse(await fs.readFile(path.join(env.dataDir, 'member-hub', 'forms', USER + '.json'), 'utf8'));
+  assert.equal(form.userId, USER);
+  assert.equal(form.sourceMessageId, env.channel.messages.cache.first().id);
+  assert.equal(form.expiresAt, TIME + 15 * 60_000);
+});
+
+test('self-service selection changes only allowlisted roles and preserves unrelated manual roles', async t => {
+  const env = await environment(t);
+  await run(env);
+  const state = await readState(env);
+  await select(env, ['updates', 'giveaways', 'pc']);
+  assert.ok(env.members.get(USER).has(env.manual.id));
+  for (const key of ['updates', 'giveaways', 'pc']) assert.ok(env.members.get(USER).has(state.roleIds[key]));
+  assert.ok(!env.members.get(USER).has(state.roleIds.member));
+  await select(env, ['mobile']);
+  assert.ok(env.members.get(USER).has(state.roleIds.mobile));
+  for (const key of ['updates', 'giveaways', 'pc']) assert.ok(!env.members.get(USER).has(state.roleIds[key]));
+  assert.ok(env.members.get(USER).has(env.manual.id));
+  assert.deepEqual((await readState(env)).members[USER].selection, ['mobile']);
+  await select(env, []);
+  assert.deepEqual([...env.members.get(USER)].sort(), [GUILD, env.manual.id].sort());
+});
+
+test('role menus reject actor, guild, channel, nonce, expiry, bot, non-ephemeral and unapproved choices', async t => {
+  for (const kind of ['actor', 'guild', 'channel', 'nonce', 'expiry', 'bot', 'public', 'choice', 'duplicate', 'foreign']) {
+    const env = await environment(t);
+    await run(env);
+    const form = await picker(env);
+    const submitted = interaction(env, form.customId, { message: form.message, values: ['pc'] });
+    if (kind === 'actor') submitted.user = { id: OTHER, bot: false };
+    if (kind === 'guild') submitted.guildId = '100000000000000002';
+    if (kind === 'channel') submitted.channelId = '200000000000000002';
+    if (kind === 'nonce') submitted.customId = IDS.select + 'b'.repeat(24);
+    if (kind === 'expiry') env.clock += 15 * 60_000;
+    if (kind === 'bot') submitted.user.bot = true;
+    if (kind === 'public') submitted.message = { ...submitted.message, flags: new MessageFlagsBitField(MessageFlags.IsComponentsV2) };
+    if (kind === 'choice') submitted.values = ['member'];
+    if (kind === 'duplicate') submitted.values = ['pc', 'pc'];
+    if (kind === 'foreign') submitted.message = { ...submitted.message, author: { id: OTHER } };
+    await handle(env, submitted);
+    assert.equal(env.mutations.length, 0, kind);
+  }
+});
+
+test('latest role picker invalidates earlier menus and a consumed selection cannot be replayed', async t => {
+  const env = await environment(t);
+  await run(env);
+  const older = await picker(env);
+  const current = await picker(env);
+  await handle(env, interaction(env, older.customId, { message: older.message, values: ['pc'] }));
+  assert.equal(env.mutations.length, 0);
+  const first = interaction(env, current.customId, { message: current.message, values: ['mobile'] });
+  await handle(env, first);
+  const mutations = env.mutations.length;
+  await handle(env, interaction(env, current.customId, { message: current.message, values: ['console'] }));
+  assert.equal(env.mutations.length, mutations);
+  assert.deepEqual((await readState(env)).members[USER].selection, ['mobile']);
+});
+
+test('old interaction watermarks preserve current choices and report that the action was already handled', async t => {
+  const env = await environment(t);
+  await run(env);
+  await select(env, ['mobile']);
+  const state = await readState(env);
+  const form = await picker(env);
+  const mutations = env.mutations.length;
+  const older = interaction(env, form.customId, { id: state.members[USER].lastInteractionId,
+    message: form.message, values: ['console'] });
+  await handle(env, older);
+  assert.match(content(older.calls.at(-1).payload), /already handled/);
+  assert.doesNotMatch(content(older.calls.at(-1).payload), /✅/);
+  const oldRules = interaction(env, IDS.rules, { id: state.members[USER].lastInteractionId });
+  await handle(env, oldRules);
+  assert.match(content(oldRules.calls.at(-1).payload), /already handled/);
+  assert.doesNotMatch(content(oldRules.calls.at(-1).payload), /✅/);
+  assert.equal(env.mutations.length, mutations);
+  assert.deepEqual((await readState(env)).members[USER], state.members[USER]);
+  assert.equal(env.members.get(USER).has(state.roleIds.member), false);
+});
+
+test('rules acknowledgement grants only the harmless badge and retains notification/platform choices', async t => {
+  const env = await environment(t);
+  await run(env);
+  await select(env, ['pc', 'updates']);
+  const state = await readState(env);
+  await handle(env, interaction(env, IDS.rules));
+  const updated = await readState(env);
+  assert.equal(updated.members[USER].rulesReadAt, TIME);
+  assert.deepEqual(updated.members[USER].selection, ['pc', 'updates']);
+  assert.ok(env.members.get(USER).has(state.roleIds.member));
+  const count = env.mutations.length;
+  await handle(env, interaction(env, IDS.rules));
+  assert.equal(env.mutations.length, count);
+  assert.ok(env.members.get(USER).has(env.manual.id));
+});
+
+test('lost single-role PUT and DELETE responses recover the persisted desired set without duplicating effects', async t => {
+  for (const kind of ['add', 'remove']) {
+    const env = await environment(t);
+    await run(env);
+    if (kind === 'remove') await select(env, ['pc']);
+    env.loseMutation = kind;
+    await select(env, kind === 'add' ? ['pc'] : []);
+    const state = await readState(env);
+    assert.ok(state.members[USER].pending);
+    const count = env.mutations.length;
+    env.clock = state.members[USER].retryAt;
+    await run(env);
+    assert.equal(env.mutations.length, count, 'Authoritative recovery sees that the idempotent operation already succeeded.');
+    const after = await readState(env);
+    assert.equal(after.members[USER].pending, null);
+    assert.deepEqual(after.members[USER].selection, kind === 'add' ? ['pc'] : []);
+  }
+});
+
+test('a deleted public hub does not block a previously consented role-change retry or recreate the panel', async t => {
+  const env = await environment(t);
+  await run(env);
+  env.rejectMutation = 'add';
+  await select(env, ['pc']);
+  const pending = await readState(env);
+  assert.ok(pending.members[USER].pending);
+  assert.equal(env.members.get(USER).has(pending.roleIds.pc), false);
+  env.channel.messages.cache.clear();
+  env.clock = pending.members[USER].retryAt;
+  const result = await run(env);
+  assert.equal(result.code, 'MESSAGE_UNAVAILABLE');
+  assert.equal((await readState(env)).members[USER].pending, null);
+  assert.deepEqual((await readState(env)).members[USER].selection, ['pc']);
+  assert.ok(env.members.get(USER).has(pending.roleIds.pc));
+  assert.ok(env.members.get(USER).has(env.manual.id));
+  assert.equal(env.sends, 1);
+  assert.equal(env.channel.messages.cache.size, 0);
+  assert.equal(env.creates.length, 8);
+});
+
+test('permission, hierarchy or channel-overwrite changes after opening a menu block member mutations', async t => {
+  for (const kind of ['permission', 'hierarchy', 'access']) {
+    const env = await environment(t);
+    await run(env);
+    const form = await picker(env);
+    const state = await readState(env);
+    const target = env.roles.get(state.roleIds.pc);
+    if (kind === 'permission') env.me.permissions.remove(P.ManageRoles);
+    if (kind === 'hierarchy') target.position = 101;
+    if (kind === 'access') env.channel.permissionOverwrites.cache.set(target.id, { allow: new PermissionsBitField([P.ViewChannel]), deny: new PermissionsBitField() });
+    await handle(env, interaction(env, form.customId, { message: form.message, values: ['pc'] }));
+    assert.equal(env.mutations.length, 0, kind);
+    assert.ok((await readState(env)).members[USER].pending, 'Requested choice remains durable for a safe later retry.');
+  }
+});
+
+test('a new private-channel allow introduced during member lookup blocks assignment and retains a safely retryable selection', async t => {
+  const env = await environment(t); await run(env);
+  const form = await picker(env); const before = await readState(env);
+  const roleId = before.roleIds.pc;
+  const channelId = '200000000000000099';
+  const overwrite = { id: roleId, type: 0, allow: new PermissionsBitField(P.ViewChannel), deny: new PermissionsBitField() };
+  let inserted = false;
+  env.beforeFetch = async kind => {
+    if (kind !== 'member' || inserted) return;
+    inserted = true;
+    env.guild.channels.cache.set(channelId, { id: channelId, guildId: GUILD, type: ChannelType.GuildText,
+      permissionOverwrites: { cache: new Collection([[roleId, overwrite]]) } });
+  };
+  await handle(env, interaction(env, form.customId, { message: form.message, values: ['pc'] }));
+  assert.equal(inserted, true); assert.equal(env.mutations.length, 0);
+  const waiting = await readState(env); assert.deepEqual(waiting.members[USER].pending.selection, ['pc']);
+  assert.equal(env.members.get(USER).has(roleId), false);
+  env.beforeFetch = null;
+  env.guild.channels.cache.get(channelId).permissionOverwrites.cache.delete(roleId);
+  env.clock += 31_000;
+  assert.equal((await run(env)).status, 'complete');
+  const finished = await readState(env); assert.equal(finished.members[USER].pending, null);
+  assert.deepEqual(finished.members[USER].selection, ['pc']); assert.equal(env.members.get(USER).has(roleId), true);
+  assert.equal(env.mutations.filter(item => item.kind === 'add' && item.roleId === roleId).length, 1);
+  assert.ok(env.members.get(USER).has(env.manual.id)); assert.equal(env.creates.length, 8);
+});
+
+test('a new restrictive deny between role mutations blocks removal, then a safe retry finishes only the remaining change', async t => {
+  const env = await environment(t); await run(env); await select(env, ['pc']);
+  const form = await picker(env); const before = await readState(env);
+  const pcId = before.roleIds.pc; const updatesId = before.roleIds.updates;
+  const channelId = '200000000000000099'; const start = env.mutations.length;
+  env.beforeRoleMutation = async (kind, roleId) => {
+    if (kind !== 'add' || roleId !== updatesId) return;
+    env.guild.channels.cache.set(channelId, { id: channelId, guildId: GUILD, type: ChannelType.GuildText,
+      permissionOverwrites: { cache: new Collection([[pcId, { id: pcId, type: 0,
+        allow: new PermissionsBitField(), deny: new PermissionsBitField(P.ViewChannel) }]]) } });
+    env.beforeRoleMutation = null;
+  };
+  await handle(env, interaction(env, form.customId, { message: form.message, values: ['updates'] }));
+  assert.deepEqual(env.mutations.slice(start).map(item => [item.kind, item.roleId]), [['add', updatesId]]);
+  assert.equal(env.members.get(USER).has(pcId), true);
+  assert.deepEqual((await readState(env)).members[USER].pending.selection, ['updates']);
+  env.guild.channels.cache.get(channelId).permissionOverwrites.cache.delete(pcId);
+  env.clock += 31_000;
+  assert.equal((await run(env)).status, 'complete');
+  assert.deepEqual(env.mutations.slice(start).map(item => [item.kind, item.roleId]), [['add', updatesId], ['remove', pcId]]);
+  const finished = await readState(env); assert.equal(finished.members[USER].pending, null);
+  assert.deepEqual(finished.members[USER].selection, ['updates']); assert.equal(env.members.get(USER).has(pcId), false);
+  assert.equal(env.members.get(USER).has(updatesId), true); assert.ok(env.members.get(USER).has(env.manual.id));
+});
+
+test('guild privilege or hierarchy changes between preference writes block the next grant and recover the same selection safely', async t => {
+  for (const change of ['privilege', 'hierarchy']) {
+    const env = await environment(t); await run(env);
+    const form = await picker(env); const before = await readState(env);
+    const pcId = before.roleIds.pc; const updatesId = before.roleIds.updates;
+    const target = env.roles.get(pcId); const position = target.position;
+    env.beforeRoleMutation = async (kind, roleId) => {
+      if (kind !== 'add' || roleId !== updatesId) return;
+      if (change === 'privilege') target.permissions.add(P.Administrator); else target.position = 101;
+      env.beforeRoleMutation = null;
+    };
+    await handle(env, interaction(env, form.customId, { message: form.message, values: ['updates', 'pc'] }));
+    assert.deepEqual(env.mutations.map(item => [item.kind, item.roleId]), [['add', updatesId]], change);
+    assert.equal(env.members.get(USER).has(pcId), false);
+    const pending = await readState(env); assert.deepEqual(pending.members[USER].pending.selection, ['pc', 'updates']);
+    target.permissions = new PermissionsBitField(); target.position = position;
+    env.clock = pending.members[USER].retryAt;
+    assert.equal((await run(env)).status, 'complete');
+    assert.deepEqual(env.mutations.map(item => [item.kind, item.roleId]), [['add', updatesId], ['add', pcId]]);
+    assert.equal((await readState(env)).members[USER].pending, null); assert.equal(env.creates.length, 8);
+    assert.ok(env.members.get(USER).has(env.manual.id));
+  }
+});
+
+test('a slow role mutation does not delay a second interaction acknowledgement and user choices remain serialized', async t => {
+  const env = await environment(t);
+  await run(env);
+  const form = await picker(env);
+  let release;
+  let start;
+  const started = new Promise(resolve => { start = resolve; });
+  env.beforeRoleMutation = async () => { start(); await new Promise(resolve => { release = resolve; }); env.beforeRoleMutation = null; };
+  const pending = handle(env, interaction(env, form.customId, { message: form.message, values: ['pc'] }));
+  await started;
+  const profile = interaction(env, IDS.profile);
+  const following = handle(env, profile);
+  assert.equal(profile.deferred, true);
+  const other = interaction(env, IDS.guide, { user: { id: OTHER, bot: false } });
+  await handle(env, other);
+  assert.equal(other.calls.at(-1).method, 'edit');
+  release();
+  await Promise.all([pending, following]);
+  assert.deepEqual((await readState(env)).members[USER].selection, ['pc']);
+});
+
+test('a removed index with a surviving panel or corrupt saved state cannot reset bindings or create replacements', async t => {
+  const env = await environment(t);
+  await run(env);
+  await fs.unlink(statePath(env));
+  assert.equal((await run(env)).code, 'STATE_INVALID');
+  assert.equal(env.creates.length, 8);
+  assert.equal(env.sends, 1);
+  await fs.writeFile(statePath(env), '{broken');
+  assert.equal((await run(env)).code, 'STATE_INVALID');
+  assert.equal(await fs.readFile(statePath(env), 'utf8'), '{broken');
+});

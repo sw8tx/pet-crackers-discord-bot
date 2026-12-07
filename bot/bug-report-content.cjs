@@ -6,6 +6,7 @@ const {
   ModalBuilder, SectionBuilder, SeparatorBuilder, SeparatorSpacingSize,
   TextDisplayBuilder, TextInputBuilder, TextInputStyle,
 } = require('discord.js');
+const { emoji: themedEmoji } = require('./community-theme.cjs');
 
 const BUG_REPORT_VERSION = 'pet-crackers-bug-reports-1';
 // Rendering revisions are independent from the persistent report schema.
@@ -46,7 +47,7 @@ function separator() {
   return new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small);
 }
 function button(customId, label, style, emoji) {
-  return new ButtonBuilder().setCustomId(customId).setLabel(label).setStyle(style).setEmoji({ name: emoji });
+  return new ButtonBuilder().setCustomId(customId).setLabel(label).setStyle(style).setEmoji(typeof emoji === 'string' ? { name: emoji } : emoji);
 }
 function textLength(components) {
   return components.reduce((total, component) => total
@@ -87,10 +88,9 @@ function buildBugReportPanel({ channels = {}, emojiIds = {} } = {}) {
   // The runtime uses the saved channel map to choose the posting destination.
   // No Container is used: the panel sits directly on Discord's chat background.
   void channels;
-  void emojiIds;
   const heading = new SectionBuilder()
     .addTextDisplayComponents(text('## 🐛 Bug Reports'))
-    .setButtonAccessory(button(BUG_REPORT_IDS.visitGame, 'Visit Game', ButtonStyle.Secondary, '🐾'));
+    .setButtonAccessory(button(BUG_REPORT_IDS.visitGame, 'Visit Game', ButtonStyle.Secondary, themedEmoji(emojiIds, 'pc_paw', '🐾')));
   const banner = new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder()
     .setURL(BUG_REPORT_BANNER_URL)
     .setDescription('Pet Crackers bug reports banner'));
@@ -104,8 +104,8 @@ function buildBugReportPanel({ channels = {}, emojiIds = {} } = {}) {
     separator(),
     new ActionRowBuilder().addComponents(
       button(BUG_REPORT_IDS.report, 'Report a Bug', ButtonStyle.Success, '🐛'),
-      button(BUG_REPORT_IDS.mine, 'My Report', ButtonStyle.Secondary, '📂'),
-      button(BUG_REPORT_IDS.tips, 'Reporting Tips', ButtonStyle.Secondary, '💡'),
+      button(BUG_REPORT_IDS.mine, 'My Report', ButtonStyle.Secondary, themedEmoji(emojiIds, 'pc_scroll', '📂')),
+      button(BUG_REPORT_IDS.tips, 'Reporting Tips', ButtonStyle.Secondary, themedEmoji(emojiIds, 'pc_book', '💡')),
     ),
     text('-# One active report per member · Up to 3 files, 8 MiB total.'),
   ]);

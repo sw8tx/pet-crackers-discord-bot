@@ -4,6 +4,7 @@ const {
   ActionRowBuilder, ButtonBuilder, ButtonStyle, LabelBuilder, MessageFlags,
   ModalBuilder, SeparatorBuilder, TextDisplayBuilder, TextInputBuilder, TextInputStyle,
 } = require('discord.js');
+const { icon, emoji, brandedHeader } = require('./community-theme.cjs');
 
 const APPLICATION_VERSION = 'pet-crackers-applications-1';
 const APPLICATION_IDS = Object.freeze({
@@ -43,17 +44,17 @@ function requireNonce(value) {
   if (typeof value !== 'string' || !/^[a-f0-9]{24}$/.test(value)) throw new TypeError('Invalid application nonce.');
   return value;
 }
-function buildApplicationPanel() {
+function buildApplicationPanel({ emojiIds = {} } = {}) {
   return message([
-    text('## 🌟 Join the Pet Crackers Team'),
-    text('Help shape **Pet Crackers** before launch and beyond. Choose the role that suits you.'),
+    brandedHeader('## ' + icon(emojiIds, 'pc_crown', '🌟') + ' Join the Pet Crackers Team',
+      'Help shape **Pet Crackers** before launch and beyond. Choose the role that suits you.', 'pc_crown'),
     text('🧪 **Tester**\nTry upcoming features, report clear bugs and share thoughtful feedback. Tell us your Roblox username, devices and availability.\n\n'
       + '🎬 **Content Creator**\nMake original Pet Crackers videos, streams or posts. Share your public profiles, example content and your plans.'),
     new SeparatorBuilder().setDivider(true),
     new ActionRowBuilder().addComponents(
-      button(APPLICATION_IDS.tester, 'Apply for Tester', ButtonStyle.Success, '🧪'),
-      button(APPLICATION_IDS.creator, 'Apply as Creator', ButtonStyle.Primary, '🎬'),
-      button(APPLICATION_IDS.mine, 'My Applications', ButtonStyle.Secondary, '📂'),
+      button(APPLICATION_IDS.tester, 'Apply for Tester', ButtonStyle.Success, emoji(emojiIds, 'pc_potion', '🧪')),
+      button(APPLICATION_IDS.creator, 'Apply as Creator', ButtonStyle.Primary, emoji(emojiIds, 'pc_crown', '🎬')),
+      button(APPLICATION_IDS.mine, 'My Applications', ButtonStyle.Secondary, emoji(emojiIds, 'pc_scroll', '📂')),
     ),
     text('-# Your form opens a private application channel. One pending application per type. Administrators review applications; approval adds the matching Discord role. Game access and rewards are announced separately.'),
   ]);

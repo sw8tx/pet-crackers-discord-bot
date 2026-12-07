@@ -5,6 +5,7 @@ const {
   ModalBuilder, SeparatorBuilder, SeparatorSpacingSize, StringSelectMenuBuilder,
   StringSelectMenuOptionBuilder, TextDisplayBuilder, TextInputBuilder, TextInputStyle,
 } = require('discord.js');
+const { icon, emoji, brandedHeader } = require('./community-theme.cjs');
 
 const SUGGESTIONS_VERSION = 'pet-crackers-suggestions-1';
 const SUGGESTION_IDS = Object.freeze({
@@ -45,9 +46,9 @@ function text(value) { return new TextDisplayBuilder().setContent(value); }
 function separator() {
   return new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small);
 }
-function button(customId, label, style, emoji, disabled = false) {
+function button(customId, label, style, symbol, disabled = false) {
   return new ButtonBuilder().setCustomId(customId).setLabel(label).setStyle(style)
-    .setEmoji({ name: emoji }).setDisabled(disabled);
+    .setEmoji(typeof symbol === 'string' ? { name: symbol } : symbol).setDisabled(disabled);
 }
 function textLength(components) {
   return components.reduce((total, component) => total + (component.type === 10 ? component.content.length : 0)
@@ -61,18 +62,18 @@ function message(components, ephemeral = false) {
     components: serialized, allowedMentions: { parse: [], repliedUser: false },
   };
 }
-function buildSuggestionPanel() {
+function buildSuggestionPanel({ emojiIds = {} } = {}) {
   return message([
-    text('## 💡 Share a Little Spark'),
-    text('Have an idea for **Pet Crackers**? Help shape the next pets, features and quality-of-life improvements.'),
+    brandedHeader('## ' + icon(emojiIds, 'pc_sparkles', '💡') + ' Share a Little Spark',
+      'Have an idea for **Pet Crackers**? Help shape the next pets, features and quality-of-life improvements.', 'pc_sparkles'),
     text('📝 **One idea, clearly explained**\nTell us what you would change and why players would enjoy it.\n\n'
       + '🐾 **Make your voice count**\nVote on ideas below. Select the same vote again to remove it.\n\n'
       + '🗓️ **Follow its progress**\nThe team can mark ideas Under Review, Planned, Added or Declined.'),
     separator(),
     new ActionRowBuilder().addComponents(
-      button(SUGGESTION_IDS.submit, 'Submit Suggestion', ButtonStyle.Success, '💡'),
-      button(SUGGESTION_IDS.mine, 'My Suggestions', ButtonStyle.Secondary, '📂'),
-      button(SUGGESTION_IDS.help, 'How It Works', ButtonStyle.Secondary, '❔'),
+      button(SUGGESTION_IDS.submit, 'Submit Suggestion', ButtonStyle.Success, emoji(emojiIds, 'pc_sparkles', '💡')),
+      button(SUGGESTION_IDS.mine, 'My Suggestions', ButtonStyle.Secondary, emoji(emojiIds, 'pc_scroll', '📂')),
+      button(SUGGESTION_IDS.help, 'How It Works', ButtonStyle.Secondary, emoji(emojiIds, 'pc_book', '❔')),
     ),
     text('-# Submissions and your name are public in this channel. One submission every 10 minutes · Up to 3 unresolved ideas.'),
   ]);

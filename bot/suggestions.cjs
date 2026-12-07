@@ -3,6 +3,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { readEmojiIds } = require('./community-theme.cjs');
 const { MessageFlags, PermissionFlagsBits: P } = require('discord.js');
 const {
   dataDirectory, readJson, writeJson, lock, problem, safeCode, snowflake, nonce, object, now,
@@ -399,10 +400,12 @@ async function provisionSuggestions(client, options = {}) {
     const state = await initialize(client, dir);
     result.guildId = state.guildId;
     result.channelId = state.channelId;
+    const themeContext = await loadLayout(client, dir);
+    const emojiIds = await readEmojiIds(dir, themeContext.guild);
     try {
       Object.assign(result, await ensurePublicPanel(client, { ...options, dataDir: dir,
         feature: 'suggestions-panel', channelKey: 'suggestions', version: SUGGESTIONS_VERSION,
-        payload: buildSuggestionPanel(), expectedIds: PANEL_IDS }));
+        payload: buildSuggestionPanel({ emojiIds }), expectedIds: PANEL_IDS }));
     } catch (error) { result.code = safeCode(error, EXTRA_CODES); }
     const recovery = await scanPending(dir, client);
     result.updated ||= recovery.updated;

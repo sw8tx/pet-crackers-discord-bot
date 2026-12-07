@@ -4,6 +4,9 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
+const { readEmojiIds } = require('./community-theme.cjs');
+const { getConfiguredGame } = require('./game-stats.cjs');
+const { buildGameLink } = require('./game-stats-content.cjs');
 const { ChannelType, PermissionFlagsBits: P, OverwriteType, MessageFlags, FileBuilder } = require('discord.js');
 const {
   BUG_REPORT_VERSION, TICKET_UI_VERSION, BUG_REPORT_IDS: IDS, BUG_REPORT_FIELD_IDS: FIELDS,
@@ -753,7 +756,7 @@ async function provisionPanel(dir, client, options) {
         await saveJson(path.join(dir, 'bug-reports.json'), state);
       });
     }
-    const payload = buildBugReportPanel({ channels: layout.channelIds });
+    const payload = buildBugReportPanel({ channels: layout.channelIds, emojiIds: await readEmojiIds(dir, guild) });
     const renderHash = hash(JSON.stringify(payload));
     let message = await existingMessage(channel, state.panel.messageId, client.user.id);
     let created = false;
@@ -1148,7 +1151,14 @@ async function handleBugReportInteraction(interaction, options = {}) {
     } else if (id === IDS.tips) {
       const payload = buildReportingTips(); payload.flags = MessageFlags.IsComponentsV2;
       await interaction.editReply(payload);
-    } else if (id === IDS.visitGame) await interaction.editReply({ content: 'Game will be available soon.', allowedMentions: { parse: [] } });
+    } else if (id === IDS.visitGame) {
+      const game = await getConfiguredGame(interaction.client, { dataDir: dir });
+      if (game) {
+        const reply = buildGameLink(game.url);
+        reply.flags = MessageFlags.IsComponentsV2;
+        await interaction.editReply(reply);
+      } else await interaction.editReply({ content: 'Game will be available soon.', allowedMentions: { parse: [] } });
+    }
   } catch (error) {
     const code = safeCode(error);
     const message = ['FORM_INVALID', 'FORM_EXPIRED'].includes(code) ?

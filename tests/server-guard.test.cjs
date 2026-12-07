@@ -1,0 +1,494 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const os = require('node:os');
+const { AutoModerationRule, Collection, ChannelType, PermissionsBitField, PermissionFlagsBits: P, MessageFlags, MessageType, createComponentBuilder } = require('../bot/node_modules/discord.js');
+const { provisionServerGuard, handleGuardMessage, handleGuardInteraction } = require('../bot/server-guard.cjs');
+const { GUARD_IDS: IDS, buildGuardPanel, buildGuardHelp, buildGuardCase } = require('../bot/guard-content.cjs');
+
+const GUILD = '100000000000000001';
+const GENERAL = '200000000000000001';
+const BOT = '300000000000000001';
+const USER = '400000000000000001';
+const USER2 = '400000000000000002';
+const ADMIN = '400000000000000003';
+const OWNER = '400000000000000004';
+const TIME = Date.parse('2026-12-07T22:00:00Z');
+const clone = value => JSON.parse(JSON.stringify(value));
+const opt = env => ({ dataDir: env.dataDir, now: () => env.clock });
+const read = env => fs.readFile(path.join(env.dataDir, 'server-guard.json'), 'utf8').then(JSON.parse);
+const run = env => provisionServerGuard(env.client, opt(env));
+function validateV2(payload) {
+  assert.ok(Number(payload.flags) & MessageFlags.IsComponentsV2);
+  assert.equal(payload.content, undefined);
+  assert.equal(payload.embeds, undefined);
+  assert.deepEqual(payload.allowedMentions.parse, []);
+  let total = 0;
+  for (const component of payload.components) {
+    createComponentBuilder(component).toJSON();
+    assert.notEqual(component.type, 17, 'Safety panels must remain flat.');
+    if (component.type === 10) total += component.content.length;
+  }
+  assert.ok(total <= 4000);
+}
+async function environment(t, setup = true) {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pc-guard-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const env = { dataDir, clock: TIME, nextId: 500000000000000000n, mutations: [], timeouts: new Map(),
+    members: new Map([[USER, { permissions: 0n, position: 1 }], [USER2, { permissions: 0n, position: 1 }],
+      [ADMIN, { permissions: P.Administrator, position: 10 }], [OWNER, { permissions: 0n, position: 20 }]]) };
+  const guild = { id: GUILD, ownerId: OWNER, available: true };
+  const me = { id: BOT, permissions: new PermissionsBitField(PermissionsBitField.All),
+    roles: { highest: { comparePositionTo: role => 100 - role.position } } };
+  guild.roles = { everyone: { id: GUILD } };
+  guild.members = {
+    me, fetchMe: async () => { env.beforeIo?.(); return me; },
+    async fetch(options) {
+      env.beforeIo?.();
+      assert.equal(options.force, true); assert.equal(options.cache, false);
+      const state = env.members.get(options.user);
+      if (!state) throw Object.assign(new Error('Unknown member'), { code: 10007, status: 404 });
+      return { id: options.user, guild, user: { id: options.user, bot: !!state.bot },
+        permissions: new PermissionsBitField(state.permissions), roles: { highest: { position: state.position } },
+        moderatable: state.moderatable ?? true,
+        communicationDisabledUntilTimestamp: env.timeouts.get(options.user) ?? null,
+        async disableCommunicationUntil(until) {
+          env.beforeIo?.();
+          const saved = await read(env);
+          const record = Object.values(saved.cases).find(item => item.userId === options.user && item.action);
+          assert.ok(record?.action.attempted, 'The moderation intent must be durable before PATCH.');
+          await env.beforeTimeout?.(until);
+          env.mutations.push({ kind: 'timeout', userId: options.user, until });
+          if (env.rejectTimeoutOnce) { const error = env.rejectTimeoutOnce; env.rejectTimeoutOnce = null; throw error; }
+          if (env.timeoutAbsentOnce) { env.timeoutAbsentOnce = false; throw Object.assign(new Error('Unknown response'), { code: 'ECONNRESET' }); }
+          if (until === null) env.timeouts.delete(options.user); else env.timeouts.set(options.user, until);
+          if (env.loseTimeoutOnce) { env.loseTimeoutOnce = false; throw Object.assign(new Error('Lost timeout response'), { code: 'ECONNRESET' }); }
+        },
+      };
+    },
+  };
+  const channels = new Collection();
+  env.addChannel = options => {
+    const channel = { id: options.id || (++env.nextId).toString(), guildId: GUILD, guild,
+      name: options.name, type: options.type ?? ChannelType.GuildText, parentId: options.parent || null,
+      topic: options.topic ?? null, viewable: true, flags: { bitfield: 0n },
+      permissionOverwrites: { cache: new Collection((options.permissionOverwrites || []).map(x => [x.id, {
+        id: x.id, type: x.type, allow: new PermissionsBitField(x.allow), deny: new PermissionsBitField(x.deny),
+      }])) },
+    };
+    channel.permissionsFor = subject => {
+      if (subject?.id === BOT) return me.permissions;
+      const overwrite = channel.permissionOverwrites.cache.get(GUILD);
+      if (!overwrite) return new PermissionsBitField([P.ViewChannel, P.ReadMessageHistory, P.SendMessages]);
+      return new PermissionsBitField(((P.ViewChannel | P.ReadMessageHistory | P.SendMessages) & ~overwrite.deny.bitfield) | overwrite.allow.bitfield);
+    };
+    const messages = new Collection();
+    channel.addMessage = payload => {
+      const message = { id: (++env.nextId).toString(), author: { id: BOT }, components: clone(payload.components),
+        async edit(data) {
+          env.beforeIo?.(); validateV2(data); env.mutations.push({ kind: 'edit', channelId: channel.id });
+          message.components = clone(data.components);
+          if (env.loseEditOnce) { env.loseEditOnce = false; throw Object.assign(new Error('Lost message edit'), { code: 'ECONNRESET' }); }
+          return message;
+        } };
+      messages.set(message.id, message); return message;
+    };
+    channel.messages = { cache: messages, async fetch(options) {
+      env.beforeIo?.();
+      if (options.message) {
+        if (env.nullMessageOnce) { env.nullMessageOnce = false; return null; }
+        const found = messages.get(options.message);
+        if (!found) throw Object.assign(new Error('Unknown Message'), { code: 10008, status: 404 });
+        return found;
+      }
+      const rows = [...messages].filter(([id]) => !options.before || BigInt(id) < BigInt(options.before))
+        .sort(([a], [b]) => BigInt(a) > BigInt(b) ? -1 : 1).slice(0, options.limit);
+      return new Collection(rows);
+    } };
+    channel.send = async payload => {
+      env.beforeIo?.(); validateV2(payload);
+      assert.equal(payload.enforceNonce, true); assert.match(payload.nonce, /^[a-f0-9]{24}$/);
+      env.mutations.push({ kind: 'send', channelId: channel.id });
+      if (env.absentSendOnce) { env.absentSendOnce = false; throw Object.assign(new Error('Lost response'), { code: 'ECONNRESET' }); }
+      const message = channel.addMessage(payload);
+      if (env.loseSendOnce) { env.loseSendOnce = false; throw Object.assign(new Error('Lost response'), { code: 'ECONNRESET' }); }
+      return message;
+    };
+    channels.set(channel.id, channel); return channel;
+  };
+  env.addChannel({ id: GENERAL, name: 'general' });
+  guild.channels = { cache: channels,
+    async fetch(id) { env.beforeIo?.(); return id ? channels.get(id) || null : new Collection(channels); },
+    async create(options) {
+      env.beforeIo?.();
+      const saved = await read(env);
+      const kind = options.type === ChannelType.GuildCategory ? 'category' : options.name === 'security-log' ? 'log' : 'trap';
+      assert.equal(saved.attempted[kind], true);
+      env.mutations.push({ kind: 'create', channelKind: kind, options });
+      if (env.absentCreateOnce === kind) { env.absentCreateOnce = null; throw Object.assign(new Error('Unknown creation'), { code: 'ECONNRESET' }); }
+      const channel = env.addChannel(options);
+      if (env.loseCreateOnce === kind) { env.loseCreateOnce = null; throw Object.assign(new Error('Lost create response'), { code: 'ECONNRESET' }); }
+      return channel;
+    },
+  };
+  env.client = { user: { id: BOT }, guilds: { cache: new Collection([[GUILD, guild]]) } };
+  env.guild = guild;
+  await fs.writeFile(path.join(dataDir, 'server-layout.json'), JSON.stringify({ schema: 1, guildId: GUILD,
+    categoryIds: {}, channelIds: { general: GENERAL }, completedVersion: null }));
+  if (setup) assert.equal((await run(env)).status, 'complete');
+  return env;
+}
+async function post(env, changes = {}) {
+  const state = await read(env);
+  const message = { id: (++env.nextId).toString(), client: env.client, guildId: GUILD, channelId: state.channels.trap,
+    author: { id: USER, bot: false }, type: MessageType.Default, createdTimestamp: env.clock, ...changes };
+  Object.defineProperty(message, 'content', { get() { assert.fail('Message content must never be read.'); } });
+  return { message, result: await handleGuardMessage(message, opt(env)) };
+}
+async function caseRecord(env) { return Object.values((await read(env)).cases).at(-1); }
+async function interaction(env, action, changes = {}) {
+  const state = await read(env);
+  const record = Object.values(state.cases).at(-1);
+  const channelId = action === 'about' ? state.channels.trap : state.channels.log;
+  const messageId = action === 'about' ? state.panel.messageId : record.messageId;
+  return {
+    id: (++env.nextId).toString(), client: env.client, guildId: GUILD, channelId,
+    customId: action === 'about' ? IDS.about : IDS[action] + record.nonce,
+    message: env.guild.channels.cache.get(channelId).messages.cache.get(messageId),
+    user: { id: ADMIN, bot: false }, memberPermissions: new PermissionsBitField(P.Administrator),
+    isButton: () => true, deferred: false, replied: false, responses: [],
+    async deferReply(payload) { assert.equal(Number(payload.flags), MessageFlags.Ephemeral); this.deferred = true; },
+    async editReply(payload) { assert.equal(this.deferred, true); assert.equal(Number(payload.flags) & MessageFlags.Ephemeral, 0); validateV2(payload); this.responses.push(payload); },
+    async reply(payload) { this.replied = true; this.responses.push(payload); }, ...changes,
+  };
+}
+const act = (env, action) => handleGuardInteraction(action, opt(env));
+function nativeRules(env) {
+  const rules = new Collection();
+  env.guild.roles.cache = new Collection([[GUILD, env.guild.roles.everyone]]);
+  const add = (data, creatorId = BOT) => {
+    const rule = new AutoModerationRule(env.client, { id: (++env.nextId).toString(), creator_id: creatorId,
+      name: data.name, event_type: data.eventType ?? 1, trigger_type: data.triggerType ?? 5,
+      trigger_metadata: { mention_total_limit: data.triggerMetadata?.mentionTotalLimit ?? 8,
+        mention_raid_protection_enabled: data.triggerMetadata?.mentionRaidProtectionEnabled ?? false },
+      actions: (data.actions || [{ type: 1, metadata: { customMessage: 'Existing protection' } }]).map(action => ({
+        type: action.type, metadata: { custom_message: action.metadata?.customMessage },
+      })), enabled: data.enabled ?? true, exempt_roles: data.exemptRoles || [], exempt_channels: data.exemptChannels || [],
+    }, env.guild);
+    rules.set(rule.id, rule); return rule;
+  };
+  env.guild.autoModerationRules = {
+    async fetch() { env.beforeIo?.(); return new Collection(rules); },
+    async create(data) {
+      env.beforeIo?.(); assert.equal((await read(env)).mentionRule.attempted, true);
+      env.mutations.push({ kind: 'automod.create', data });
+      if (env.rejectRuleOnce) { const error = env.rejectRuleOnce; env.rejectRuleOnce = null; throw error; }
+      if (env.absentRuleOnce) { env.absentRuleOnce = false; throw Object.assign(new Error('Unknown rule result'), { code: 'ECONNRESET' }); }
+      const rule = add(data);
+      if (env.loseRuleOnce) { env.loseRuleOnce = false; throw Object.assign(new Error('Lost rule response'), { code: 'ECONNRESET' }); }
+      return rule;
+    },
+    edit() { assert.fail('Manual AutoMod settings must never be overwritten.'); },
+    delete() { assert.fail('AutoMod rules must never be deleted.'); },
+  };
+  return { rules, add };
+}
+
+test('real SDK guard panels and cases are flat, bounded, English and use safe private mention settings', () => {
+  validateV2(buildGuardPanel({ generalId: GENERAL, emojiIds: { pc_shield: '600000000000000001' } }));
+  validateV2(buildGuardHelp());
+  validateV2(buildGuardCase({ nonce: 'a'.repeat(24), guildId: GUILD, trapId: GENERAL, userId: USER,
+    firstMessageId: '500000000000000001', createdAt: TIME, count: 1000000, stage: 'review',
+    action: null, notice: null, timeoutUntil: null, lastActorId: null, timeoutAttempted: false }));
+  assert.match(JSON.stringify(buildGuardPanel()), /No automatic bans, kicks or timeouts/);
+});
+
+test('creates only three bound safety channels, with a writable honeypot and genuinely private log', async t => {
+  const env = await environment(t);
+  const state = await read(env);
+  assert.equal(env.mutations.filter(x => x.kind === 'create').length, 3);
+  const trap = env.guild.channels.cache.get(state.channels.trap);
+  const log = env.guild.channels.cache.get(state.channels.log);
+  assert.equal(trap.permissionsFor(env.guild.roles.everyone).has(P.ViewChannel | P.SendMessages), true);
+  assert.equal(log.permissionsFor(env.guild.roles.everyone).has(P.ViewChannel), false);
+  assert.equal(log.permissionOverwrites.cache.size, 2);
+  const before = env.mutations.length;
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal(env.mutations.length, before);
+});
+
+test('conflicting channel names and missing permissions fail before creating or modifying channels', async t => {
+  for (const kind of ['name', 'permission']) {
+    const env = await environment(t, false);
+    if (kind === 'name') env.addChannel({ name: 'security-log' });
+    else env.guild.members.me.permissions = new PermissionsBitField([P.ViewChannel]);
+    assert.equal((await run(env)).status, 'pending');
+    assert.equal(env.mutations.length, 0);
+  }
+});
+
+test('lost channel and warning-message responses recover without duplicate creations or posts', async t => {
+  for (const kind of ['category', 'trap', 'log', 'panel']) {
+    const env = await environment(t, false);
+    if (kind === 'panel') env.loseSendOnce = true; else env.loseCreateOnce = kind;
+    assert.equal((await run(env)).status, 'pending');
+    assert.equal((await run(env)).status, 'complete');
+    assert.equal(env.mutations.filter(x => x.kind === 'create').length, 3, kind);
+    assert.equal(env.mutations.filter(x => x.kind === 'send').length, 1, kind);
+  }
+});
+
+test('uncertain absent channel creation and manual channel or warning deletion are never repeated', async t => {
+  const uncertain = await environment(t, false);
+  uncertain.absentCreateOnce = 'trap';
+  await run(uncertain);
+  const before = uncertain.mutations.length;
+  assert.equal((await run(uncertain)).code, 'GUARD_CHANNEL_CREATE_UNCERTAIN');
+  assert.equal(uncertain.mutations.length, before);
+  for (const target of ['channel', 'panel']) {
+    const env = await environment(t); const state = await read(env);
+    if (target === 'channel') env.guild.channels.cache.delete(state.channels.log);
+    else env.guild.channels.cache.get(state.channels.trap).messages.cache.delete(state.panel.messageId);
+    const old = env.mutations.length;
+    assert.equal((await run(env)).status, 'pending');
+    assert.equal(env.mutations.length, old);
+  }
+});
+
+test('detects only fresh human honeypot messages and never copies message content or attachments', async t => {
+  const env = await environment(t);
+  for (const changes of [{ channelId: GENERAL }, { author: { id: BOT, bot: true } }, { author: { id: ADMIN, bot: false } },
+    { author: { id: OWNER, bot: false } }, { webhookId: BOT }, { system: true }, { createdTimestamp: env.clock - 120001 }, { guildId: '100000000000000002' }]) {
+    await post(env, changes);
+  }
+  assert.equal(Object.keys((await read(env)).cases).length, 0);
+  const value = await post(env);
+  assert.equal(value.result.logged, true);
+  const record = await caseRecord(env);
+  assert.equal(record.userId, USER); assert.equal(record.count, 1);
+  assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0);
+  assert.equal((await read(env)).members[USER].lastMessageId, value.message.id);
+  assert.equal('content' in record, false); assert.equal('attachments' in record, false);
+});
+
+test('coalesces repeated posts for sixty seconds, rejects replay and keeps per-member cases separate', async t => {
+  const env = await environment(t);
+  const first = await post(env);
+  await handleGuardMessage(first.message, opt(env));
+  await post(env);
+  assert.equal(Object.keys((await read(env)).cases).length, 1);
+  assert.equal((await caseRecord(env)).count, 2);
+  await post(env, { author: { id: USER2, bot: false } });
+  assert.equal(Object.keys((await read(env)).cases).length, 2);
+  env.clock += 60001;
+  await post(env);
+  assert.equal(Object.keys((await read(env)).cases).length, 3);
+});
+
+test('case posts recover lost responses; an uncertain absent send cannot flood the log', async t => {
+  for (const absent of [false, true]) {
+    const env = await environment(t);
+    if (absent) env.absentSendOnce = true; else env.loseSendOnce = true;
+    await post(env);
+    const before = env.mutations.filter(x => x.kind === 'send').length;
+    const result = await run(env);
+    assert.equal(env.mutations.filter(x => x.kind === 'send').length, before);
+    assert.equal(result.status, absent ? 'pending' : 'complete');
+    if (!absent) assert.ok((await caseRecord(env)).messageId);
+  }
+});
+
+test('admin actions acknowledge before I/O, bind exact sources, and deny ordinary users and private-log tampering', async t => {
+  const env = await environment(t); await post(env);
+  const forbidden = await interaction(env, 'timeout', { user: { id: USER }, memberPermissions: new PermissionsBitField(0n) });
+  await act(env, forbidden);
+  assert.equal((await caseRecord(env)).stage, 'review');
+  const forged = await interaction(env, 'timeout'); forged.message = { ...forged.message, author: { id: USER } };
+  await act(env, forged);
+  const click = await interaction(env, 'timeout');
+  env.beforeIo = () => assert.equal(click.deferred, true);
+  const log = env.guild.channels.cache.get((await read(env)).channels.log);
+  log.permissionOverwrites.cache.set(USER2, { id: USER2, type: 1, allow: new PermissionsBitField(P.ViewChannel), deny: new PermissionsBitField(0n) });
+  await act(env, click);
+  assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0);
+});
+
+test('administrator timeout uses an absolute ten-minute expiry and clearing only that timeout is confirmed', async t => {
+  const env = await environment(t); await post(env);
+  await act(env, await interaction(env, 'timeout'));
+  const record = await caseRecord(env);
+  assert.equal(record.stage, 'timed_out'); assert.equal(record.timeoutUntil, TIME + 600000); assert.equal(record.timeoutActorId, ADMIN);
+  assert.equal(env.timeouts.get(USER), TIME + 600000);
+  env.clock += 20000;
+  await run(env);
+  assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 1);
+  await act(env, await interaction(env, 'clear'));
+  assert.equal((await caseRecord(env)).stage, 'cleared'); assert.equal(env.timeouts.has(USER), false);
+  await act(env, await interaction(env, 'timeout'));
+  assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 2, 'The same case cannot apply another timeout.');
+});
+
+test('lost successful timeout and clear responses reconcile without repeating or extending the PATCH', async t => {
+  const env = await environment(t); await post(env);
+  env.loseTimeoutOnce = true;
+  await act(env, await interaction(env, 'timeout'));
+  assert.equal((await caseRecord(env)).action.kind, 'timeout');
+  env.clock += 20000;
+  await run(env);
+  assert.equal((await caseRecord(env)).stage, 'timed_out');
+  assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 1);
+  assert.equal(env.timeouts.get(USER), TIME + 600000);
+  env.loseTimeoutOnce = true;
+  await act(env, await interaction(env, 'clear'));
+  await run(env);
+  assert.equal((await caseRecord(env)).stage, 'cleared');
+  assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 2);
+});
+
+test('a matching staff timeout appearing before the first PATCH is never claimed or cleared by the case', async t => {
+  const env = await environment(t); await post(env);
+  const fetchMember = env.guild.members.fetch;
+  let memberReads = 0;
+  env.guild.members.fetch = async options => {
+    // The initial review preflight sees no timeout. A separate staff action
+    // lands before resumeAction performs its fresh member read.
+    if (options.user === USER && ++memberReads === 2) env.timeouts.set(USER, TIME + 600000);
+    return fetchMember(options);
+  };
+  const click = await interaction(env, 'timeout');
+  await act(env, click);
+  const record = await caseRecord(env);
+  assert.equal(record.stage, 'review');
+  assert.equal(record.action, null);
+  assert.equal(record.notice, 'existing_timeout');
+  assert.equal(record.timeoutUntil, null);
+  assert.equal(record.timeoutActorId, null);
+  assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0);
+  assert.equal(env.timeouts.get(USER), TIME + 600000);
+  env.guild.members.fetch = fetchMember;
+  await act(env, await interaction(env, 'clear'));
+  await run(env);
+  assert.equal(env.timeouts.get(USER), TIME + 600000);
+  assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0);
+  assert.equal((await caseRecord(env)).stage, 'review');
+});
+
+test('ambiguous absent timeout is never resent and expires at its original deadline', async t => {
+  const env = await environment(t); await post(env);
+  env.timeoutAbsentOnce = true;
+  await act(env, await interaction(env, 'timeout'));
+  env.clock += 60000;
+  assert.equal((await run(env)).code, 'GUARD_TIMEOUT_UNCERTAIN');
+  assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 1);
+  env.clock = TIME + 600001;
+  await run(env);
+  assert.equal((await caseRecord(env)).stage, 'expired');
+  assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 1);
+});
+
+test('unrelated active timeouts, permission loss and hierarchy/admin changes prevent moderation', async t => {
+  for (const kind of ['existing', 'hierarchy', 'admin', 'permission']) {
+    const env = await environment(t); await post(env);
+    if (kind === 'existing') env.timeouts.set(USER, TIME + 999999);
+    if (kind === 'hierarchy') env.members.get(USER).position = 200;
+    if (kind === 'admin') env.members.get(USER).permissions = P.Administrator;
+    if (kind === 'permission') env.guild.members.me.permissions.remove(P.ModerateMembers | P.Administrator);
+    await act(env, await interaction(env, 'timeout'));
+    assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0, kind);
+  }
+  const env = await environment(t); await post(env);
+  await act(env, await interaction(env, 'timeout'));
+  env.timeouts.set(USER, TIME + 800000);
+  await act(env, await interaction(env, 'clear'));
+  assert.equal(env.timeouts.get(USER), TIME + 800000);
+  assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 1);
+});
+
+test('dismissal is durable and never punishes; corrupt state and deleted case messages are preserved', async t => {
+  const env = await environment(t); await post(env);
+  const click = await interaction(env, 'dismiss'); await act(env, click); await act(env, click);
+  assert.equal((await caseRecord(env)).stage, 'dismissed');
+  assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0);
+  const state = await read(env); const record = await caseRecord(env);
+  env.guild.channels.cache.get(state.channels.log).messages.cache.delete(record.messageId);
+  await act(env, await interaction(env, 'timeout', { message: click.message }));
+  assert.equal(env.mutations.filter(x => x.kind === 'timeout').length, 0);
+  await fs.writeFile(path.join(env.dataDir, 'server-guard.json'), '{broken');
+  const before = env.mutations.length;
+  assert.equal((await run(env)).code, 'STATE_INVALID');
+  assert.equal(env.mutations.length, before);
+  assert.equal(await fs.readFile(path.join(env.dataDir, 'server-guard.json'), 'utf8'), '{broken');
+});
+
+test('public explanation replies privately and a null saved-message response never authorizes recreation', async t => {
+  const env = await environment(t);
+  const about = await interaction(env, 'about', { user: { id: USER }, memberPermissions: new PermissionsBitField(0n) });
+  await act(env, about); assert.equal(about.responses.length, 1); assert.equal(about.deferred, true);
+  const before = env.mutations.length;
+  env.nullMessageOnce = true;
+  assert.equal((await run(env)).code, 'HISTORY_UNCERTAIN');
+  assert.equal(env.mutations.length, before);
+});
+
+test('native mention protection uses the real SDK, blocks only messages over eight unique mentions and creates once', async t => {
+  const env = await environment(t); nativeRules(env);
+  assert.equal((await run(env)).mentionProtection, 'active');
+  const action = env.mutations.find(x => x.kind === 'automod.create');
+  assert.equal(action.data.triggerType, 5);
+  assert.equal(action.data.triggerMetadata.mentionTotalLimit, 8);
+  assert.equal(action.data.triggerMetadata.mentionRaidProtectionEnabled, false);
+  assert.deepEqual(action.data.actions.map(x => x.type), [1]);
+  assert.equal((await read(env)).mentionRule.mode, 'owned');
+  await run(env);
+  assert.equal(env.mutations.filter(x => x.kind === 'automod.create').length, 1);
+});
+
+test('native mention protection preserves a pre-existing rule, even if it is later disabled or removed', async t => {
+  const env = await environment(t); const fixture = nativeRules(env);
+  const rule = fixture.add({ name: 'Existing team rule', triggerMetadata: { mentionTotalLimit: 5 } }, ADMIN);
+  assert.equal((await run(env)).mentionProtection, 'existing_rule_preserved');
+  assert.equal((await read(env)).mentionRule.mode, 'external');
+  rule.enabled = false;
+  assert.equal((await run(env)).mentionProtection, 'existing_rule_disabled');
+  fixture.rules.delete(rule.id);
+  assert.equal((await run(env)).mentionProtection, 'external_rule_removed');
+  assert.equal(env.mutations.filter(x => x.kind === 'automod.create').length, 0);
+});
+
+test('a saved native rule is never restored, re-enabled or retuned after staff changes', async t => {
+  const env = await environment(t); const fixture = nativeRules(env);
+  await run(env);
+  const rule = fixture.rules.first();
+  rule.name = 'Staff renamed it'; rule.enabled = false; rule.triggerMetadata.mentionTotalLimit = 12;
+  assert.equal((await run(env)).mentionProtection, 'changed_by_staff');
+  fixture.rules.delete(rule.id);
+  assert.equal((await run(env)).mentionProtection, 'removed_by_staff');
+  assert.equal(env.mutations.filter(x => x.kind === 'automod.create').length, 1);
+});
+
+test('lost native rule creation is recovered by exact ownership/configuration and unknown absent creation never repeats', async t => {
+  for (const absent of [false, true]) {
+    const env = await environment(t); nativeRules(env);
+    if (absent) env.absentRuleOnce = true; else env.loseRuleOnce = true;
+    assert.equal((await run(env)).mentionProtection, 'pending');
+    assert.equal((await run(env)).mentionProtection, absent ? 'pending' : 'active');
+    assert.equal(env.mutations.filter(x => x.kind === 'automod.create').length, 1);
+  }
+});
+
+test('missing native-rule permissions do not block honeypot review and explicit rule rejection remains retryable', async t => {
+  const env = await environment(t); nativeRules(env);
+  env.guild.members.me.permissions.remove(P.ManageGuild | P.Administrator);
+  assert.equal((await run(env)).mentionProtection, 'permission_required');
+  assert.equal((await post(env)).result.logged, true);
+  assert.equal(env.mutations.filter(x => x.kind === 'automod.create').length, 0);
+  env.guild.members.me.permissions.add(P.ManageGuild);
+  env.rejectRuleOnce = Object.assign(new Error('Forbidden'), { status: 403, code: 50013 });
+  assert.equal((await run(env)).mentionProtection, 'pending');
+  assert.equal((await read(env)).mentionRule.attempted, false);
+  assert.equal((await run(env)).mentionProtection, 'active');
+  assert.equal(env.mutations.filter(x => x.kind === 'automod.create').length, 2);
+});

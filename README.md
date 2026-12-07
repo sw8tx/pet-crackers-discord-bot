@@ -4,6 +4,22 @@ Status: **🐾 Playing Pet Crackers**
 
 Dieses neue Projekt verbindet den Bot mit einem automatischen Updater. Der Discord-Token wird einmal auf deinem Windows-PC hinterlegt und bleibt bei Code-Updates erhalten. Für Updates ist kein GitHub-Token erforderlich.
 
+## Server-Ausbau · 2026.12.07.13
+
+Diese Version ergänzt Rollen zum Selbstauswählen, einen privaten Support Desk, native Giveaways, verwaltete Spielcodes, einen Honeypot mit manueller Team-Prüfung, öffentliche Roblox-Statistiken und die private Diagnose **/server-status**. Alle Discord-Texte sind auf Englisch. Die vorhandenen 25 Icons werden in den neuen V2-Oberflächen verwendet; das gewünschte alte, transparente Rules-Banner bleibt erhalten.
+
+| Wo? | Neue Funktion |
+| --- | --- |
+| **welcome** | Member Hub: Rollenwahl, Regel-Bestätigung, eigenes Profil, Server Guide und Icon Pack. |
+| **support** | Support Desk für General Help, Player Report, Appeal und Partnership; daneben die vorhandenen Tester-/Creator-Bewerbungen. |
+| **giveaways** | Giveaway Hub mit Erstellen, Teilnehmen, Verlassen, automatischer Auslosung und Team-Verwaltung. |
+| **codes** | Game Codes: vom Team veröffentlichte Codes mit Beschreibung, optionalem Ablaufdatum und Rücknahme. |
+| **updates** | Roblox Live Stats mit aktuellem Spielerstand, Besuchen, Favoriten und Servergröße, sobald das richtige Spiel verbunden ist. |
+| **Server Safety** | Deutlich markierter Honeypot und ein ausschließlich für Administratoren und Bot sichtbares Prüfprotokoll. |
+| **/server-status** | Nur für Administratoren: aktuelle Verbindung, Laufzeit, Version dieser Instanz und Zustand der einzelnen Systeme. |
+
+Der vorhandene Updater übernimmt die Veröffentlichung beim nächsten erfolgreichen Abruf. Der gespeicherte Token bleibt erhalten. Ohne Geräte- oder Discord-Zugriff kann die Veröffentlichung hier geprüft werden, aber nicht der tatsächliche Empfang durch einen bestimmten Windows-Prozess.
+
 ## Automatisches Server-Layout
 
 Die Version `2026.12.07.2` richtet beim nächsten automatischen Bot-Start zwölf Kanäle in vier Kategorien ein. Eine bereits eingerichtete Installation benötigt dafür keinen erneuten Download und keine erneute Token-Eingabe.
@@ -15,7 +31,7 @@ Die Version `2026.12.07.2` richtet beim nächsten automatischen Bot-Start zwölf
 | Community | 💬・general · 📸・media · 🔊・hangout (Sprache) |
 | Support | 🐛・bug-reports · 🎫・support |
 
-Neue Informationskanäle werden für normale Mitglieder schreibgeschützt angelegt. Passende vorhandene öffentliche Kanäle werden weiterverwendet; ihre Nachrichten und Berechtigungen bleiben erhalten. Die Kanaleinrichtung selbst postet keine Nachrichten; die Community- und Bug-Report-Panels werden anschließend separat eingerichtet. `support` bleibt öffentlich und enthält zusätzlich das Bewerbungs-Panel. Eingereichte Bug Reports sowie Tester- und Creator-Bewerbungen erhalten jeweils private Kanäle.
+Neue Informationskanäle werden für normale Mitglieder schreibgeschützt angelegt. Passende vorhandene öffentliche Kanäle werden weiterverwendet; ihre Nachrichten und Berechtigungen bleiben erhalten. Die Kanaleinrichtung selbst postet keine Nachrichten; die Funktions-Panels werden anschließend separat eingerichtet. `support` bleibt öffentlich und enthält den Support Desk sowie das Bewerbungs-Panel. Eingereichte Support-Tickets, Bug Reports sowie Tester- und Creator-Bewerbungen erhalten jeweils private Kanäle. Der Ausbau ergänzt nur die beiden eigenen Sicherheitskanäle; die vorhandenen zwölf Hauptkanäle werden nicht neu angelegt.
 
 Bei der ersten Einrichtung bindet sich der Bot an seinen einzigen aktuellen Server. Bei mehreren Servern oder nicht eindeutig zuordenbaren beziehungsweise privaten vorhandenen Kanälen wartet die Einrichtung, statt einen Server oder Zugriff zu erraten. Der Bot braucht die Rechte **Kanäle verwalten**, **Kanäle sehen**, **Nachrichtenverlauf lesen** und **Nachrichten senden**, damit er die vorgesehenen Berechtigungen für neue Kanäle anlegen kann. Bei fehlenden Rechten oder vorübergehenden Verbindungsfehlern versucht er die Einrichtung nach einer Minute erneut.
 
@@ -59,18 +75,18 @@ Ab Version `2026.12.07.4` richtet der Bot im bereits zugeordneten Kanal **📜�
 
 | Button | Inhalt |
 | --- | --- |
-| Visit Game | Antwortet genau mit `Game will be available soon.` |
+| Visit Game | Antwortet ohne Spielverbindung genau mit `Game will be available soon.`; nach geprüfter Verbindung öffnet eine private Antwort den richtigen Roblox-Link. |
 | Server Rules | Respekt, sichere Inhalte, passende Kanäle, Fairplay, Meldungen und Teamregeln. |
 | Level Perks | Sieben Stufen: 1, 5, 10, 25, 50, 75 und 100, mit passenden Rollenfarben und geplanten späteren Belohnungen. |
-| Booster Perks | Custom Role auf Anfrage, Priority Support beim Start des Ticketsystems und geplante kosmetische Spielbelohnungen. |
+| Booster Perks | Custom Role und bevorzugte Bearbeitung auf Anfrage beim Team sowie ausdrücklich geplante kosmetische Spielbelohnungen. |
 | Content Creator | Private Bewerbung über **Apply as Creator** im Support-Kanal, mit Profilen, Beispielen und Content-Plänen. |
-| Links | TikTok, YouTube und Roblox Group stehen auf `Placeholder`; Game auf `Coming soon`. |
-| Codes | Verweist auf den vorhandenen Codes-Kanal; noch keine aktiven Spielcodes. |
-| Giveaways | Kurze Anleitung zur Teilnahme und zur Abstimmung eigener Giveaways mit dem Team. |
+| Links | TikTok, YouTube und Roblox Group stehen auf `Placeholder`; Game zeigt nach Verbindung den geprüften Roblox-Link, vorher `Coming soon`. |
+| Codes | Verweist auf die vom Team verwaltete Code-Liste und erklärt das Einlösen im Spiel. |
+| Giveaways | Anleitung für den Giveaway Hub, Teilnahme, automatische Auslosung und Erstellung durch Administratoren. |
 
 Button-Antworten sind nur für die klickende Person sichtbar. Der Bot nutzt die importierten Pet-Crackers-Icons, sobald sie verfügbar sind; bis dahin passende Unicode-Emojis. Der Standard-Intent `GuildExpressions` hält den Emoji-Bestand aktuell, auch wenn Icons später gelöscht oder umbenannt werden. Dafür ist kein zusätzlicher Schalter im Developer Portal nötig. Das Panel wird bei Änderungen in derselben Nachricht aktualisiert und bei einem Neustart nicht erneut gepostet. Die Buttons funktionieren auch nach einem Neustart weiter.
 
-Das Panel erklärt die sieben Level-Rollen und das aktive XP-System. Spielbelohnungen bleiben als geplant gekennzeichnet; der Bot verteilt keine In-game-Items. Private Bug Reports sowie Tester- und Creator-Bewerbungen sind implementiert. Allgemeine Support- und Account-Tickets sowie automatisch veranstaltete Giveaways bleiben separate spätere Funktionen.
+Das Panel erklärt die sieben Level-Rollen und das aktive XP-System. Spielbelohnungen bleiben als geplant gekennzeichnet; der Bot verteilt keine In-game-Items. Private Bug Reports, Tester- und Creator-Bewerbungen sowie der allgemeine Support Desk sind implementiert. Giveaways werden von Administratoren angelegt und anschließend automatisch ausgelost.
 
 Der Bot benötigt im Regelkanal **Kanal ansehen**, **Nachrichten senden** und **Nachrichtenverlauf lesen**. Er speichert die zugeordnete Server-, Kanal- und Nachrichten-ID in `%LOCALAPPDATA%\PetCrackersBot\community-panel.json`; das Ergebnis steht in `community-panel-status.json`. Ein gültig gespeicherter öffentlicher Regelkanal kann bereits verwendet werden, während andere Kanäle noch auf ihre Einrichtung warten. Ohne gespeicherte Regelkanal-ID oder bei fehlenden Rechten wartet das Panel weiter.
 
@@ -86,11 +102,11 @@ Ab Version `2026.12.07.10` veröffentlicht der Bot ein englisches **Bug Reports*
 
 **Report a Bug** öffnet ein echtes Discord-Pop-up mit kurzem Titel, Fehlerbeschreibung, Schritten zum Nachstellen, optionalem erwarteten Ergebnis und einem optionalen Dateifeld. Es sind bis zu **drei Dateien mit zusammen höchstens 8 MiB** erlaubt. Die Prüfung erfolgt vor der Erstellung des privaten Channels. Erfolgreich eingereichte Anhänge werden als tatsächliche Dateien in die Report-Nachricht übernommen, damit der Report nicht auf die kurzlebigen Upload-Links des Formulars angewiesen ist.
 
-Nach dem Absenden erstellt der Bot einen privaten Textkanal in einer eigenen privaten Kategorie **Bug Reports**. Sichtbar ist er für die meldende Person, den Bot und Serveradministratoren. Ohne ausdrücklich konfigurierte Team-Rolle bekommen andere Mitglieder oder Rollen keinen zusätzlichen Zugang. **My Report** führt zum eigenen offenen Report; **Reporting Tips** zeigt Hinweise nur der klickenden Person. Pro Mitglied ist ein Report gleichzeitig offen. **Visit Game** antwortet weiterhin mit `Game will be available soon.`
+Nach dem Absenden erstellt der Bot einen privaten Textkanal in einer eigenen privaten Kategorie **Bug Reports**. Sichtbar ist er für die meldende Person, den Bot und Serveradministratoren. Ohne ausdrücklich konfigurierte Team-Rolle bekommen andere Mitglieder oder Rollen keinen zusätzlichen Zugang. **My Report** führt zum eigenen offenen Report; **Reporting Tips** zeigt Hinweise nur der klickenden Person. Pro Mitglied ist ein Report gleichzeitig offen. **Visit Game** verwendet die geprüfte Spielverbindung oder antwortet ohne Verbindung mit `Game will be available soon.`
 
 Die meldende Person oder ein Serveradministrator kann **Close Report** verwenden. Der Kanal bleibt als schreibgeschütztes Archiv erhalten; es werden keine Nachrichten oder Dateien gelöscht. Danach kann die Person eine neue Fehlermeldung öffnen. Nach einem Neustart setzt der Bot gespeicherte Vorgänge fort und gleicht unklare Antworten mit Discord ab, bevor er weitere Kanäle oder Nachrichten anlegt.
 
-Der Bot braucht **Kanäle verwalten**, **Rollen verwalten** (zum Bearbeiten der Kanalberechtigungen), **Kanal ansehen**, **Nachrichten senden**, **Nachrichtenverlauf lesen** und **Dateien anhängen**. Außerdem prüft er die Rechte **Öffentliche Threads erstellen**, **Private Threads erstellen** und **Nachrichten in Threads senden**, um diese für Report-Mitglieder ausdrücklich sperren zu können. Bei fehlenden Rechten wartet die Einrichtung, während der Bot online bleibt. Ein allgemeines Support-Formular bleibt von diesem Bug-Report-Formular getrennt und ist weiterhin offen für die spätere Vorgabe des Nutzers.
+Der Bot braucht **Kanäle verwalten**, **Rollen verwalten** (zum Bearbeiten der Kanalberechtigungen), **Kanal ansehen**, **Nachrichten senden**, **Nachrichtenverlauf lesen** und **Dateien anhängen**. Außerdem prüft er die Rechte **Öffentliche Threads erstellen**, **Private Threads erstellen** und **Nachrichten in Threads senden**, um diese für Report-Mitglieder ausdrücklich sperren zu können. Bei fehlenden Rechten wartet die Einrichtung, während der Bot online bleibt. Der allgemeine Support Desk verwendet ein eigenes Formular und eigene private Kanäle.
 
 Die Daten liegen außerhalb der wechselnden Bot-Versionen in `%LOCALAPPDATA%\PetCrackersBot`: `bug-reports.json`, `bug-reports-status.json` sowie einzelne Report-Datensätze unter `bug-reports/reports/`. Dateien für noch nicht abgeschlossene Uploads liegen vorübergehend unter `bug-reports/files/`. Diese privaten Laufzeitdaten gehören nicht in GitHub oder ein öffentliches Versionspaket. Das Banner liegt unter `assets/panels/bug-reports-v1/banner.webp` ([Design- und Exportdaten](assets/panels/bug-reports-v1/README.md)).
 
@@ -111,7 +127,7 @@ Der Status zeigt **Open**, **In Review**, **Waiting on You** oder **Closed**. Di
 
 Das HTML-Protokoll funktioniert ohne externe Bilder, Skripte oder Dienste und lässt sich auch auf dem Handy öffnen. Es enthält keine temporären Upload-Links. Die eigentlichen Anhänge bleiben im privaten Discord-Ticket; ein Link im Protokoll führt dorthin. **Frei in den Channel geschriebene Chat-Nachrichten sind nicht Bestandteil dieses Exports.** Rückfragen und Antworten über **Request Info** und **Add Details** werden dagegen im Protokoll erfasst. Dafür ist kein zusätzlicher privilegierter Intent und kein neuer Schalter im Developer Portal notwendig.
 
-Die Erweiterung verwendet den vorhandenen Token und denselben automatischen Updater. Sie setzt bestehende Report-Daten nicht zurück und eröffnet kein zusätzliches allgemeines Support-, Account- oder Creator-Ticketsystem.
+Die Erweiterung verwendet den vorhandenen Token und denselben automatischen Updater. Sie setzt bestehende Report-Daten nicht zurück. Support und Bewerbungen werden von eigenen Modulen mit jeweils eigener Zustandsdatei verwaltet.
 
 ## Community-Erweiterungen
 
@@ -144,6 +160,89 @@ Pro Mitglied zählt eine Stimme: erneutes Klicken nimmt sie zurück, die andere 
 Die neuen Module verwenden `community-core.cjs` für begrenzte, atomare lokale Datenzugriffe sowie die Prüfung gespeicherter Server-, Kanal- und Nachrichtenbindungen. `applications-panel.json` und `suggestions-panel.json` speichern die öffentlichen Panels; `applications.json` und `suggestions.json` sowie ihre Unterordner speichern Formulare und Vorgänge. Statusdateien enthalten nur technische Ergebnisse, keine privaten Bewerbungstexte.
 
 Formulare sind an Person, Server, Ausgangsnachricht und Ablaufzeit gebunden. Änderungen werden vor der Darstellung gespeichert. Bei verlorenen Discord-Antworten gleicht der Bot den tatsächlichen Zustand ab; unklare Ergebnisse dürfen keine zweite Bewerbung, keinen zweiten Vorschlag oder doppelte Panels erzeugen. Fremde Nachrichten, ungültige Daten und manuell gelöschte abgeschlossene Panels werden nicht ersetzt. Neue Funktionen blockieren weder die Discord-Anmeldung noch das Ready-Signal an den Updater.
+
+## Member Hub und frei wählbare Rollen
+
+Der Member Hub liegt im gespeicherten **welcome**-Kanal. **Choose Roles** öffnet eine private Auswahl mit sieben optionalen Rollen:
+
+| Gruppe | Rollen |
+| --- | --- |
+| Benachrichtigungswünsche | Game Updates · Giveaway Ping · Playtest Ping · Event Ping |
+| Spielplattform | PC Player · Mobile Player · Console Player |
+
+Die Auswahl speichert den gewünschten vollständigen Zustand dieser sieben Rollen. Nicht gewählte Rollen aus dieser Auswahl werden entfernt, andere Mitgliedsrollen bleiben unberührt. Es werden keine Nachrichten oder Pings allein durch die Auswahl versendet. **I've Read the Rules** vergibt zusätzlich **Community Member** als einfache Bestätigung; dies ist keine Identitätsprüfung und schaltet keinen privaten Bereich frei.
+
+**My Profile** zeigt die aktuellen Rollen und eine eventuell noch ausstehende Änderung. **Server Guide** verlinkt die vorhandenen Bereiche; **Icon Pack** zeigt alle 25 Pet-Crackers-Icons mit verständlichen Namen. Neue Rollen haben null Berechtigungen, sind nicht erwähnbar und werden nicht separat in der Mitgliederliste gruppiert. Vor einer automatischen Rollenvergabe prüft der Bot auch kanalbezogene Rollen-Berechtigungen: Eine Rolle, die darüber Zugang gewährt oder einschränkt, wird nicht als harmlose Auswahl- oder Belohnungsrolle übernommen.
+
+Rollen und laufende Änderungen sind dauerhaft gespeichert. Gelöschte oder nachträglich veränderte zugeordnete Rollen werden nicht still ersetzt. Eine bereits bestätigte ausstehende Rollenänderung kann auch dann abgeschlossen werden, wenn das öffentliche Panel später manuell gelöscht wurde.
+
+## Allgemeiner privater Support Desk
+
+Im bestehenden **support**-Kanal öffnet **Choose a support area** direkt ein natives Formular. Es gibt **General Help**, **Player Report**, **Appeal** und **Partnership**. Das Formular fragt nach einem kurzen Betreff, den Details und optional dem Roblox-Benutzernamen. Screenshots oder Dateien können anschließend im privaten Ticket hochgeladen werden; im allgemeinen Support-Formular gibt es kein Upload-Feld. Das separate Bug-Formular behält seinen Datei-Upload.
+
+Pro Person darf ein allgemeines Support-Ticket aktiv sein. Die private Kategorie **Support Tickets** enthält jeweils einen Kanal für die anfragende Person, den Bot und Serveradministratoren. **My Ticket** führt zum aktuellen beziehungsweise letzten eigenen Ticket. Die Regeln gelten unabhängig vom eigenen aktiven Bug Report oder einer Bewerbung.
+
+Administratoren können **Claim** verwenden; **Release** steht nur der Person zu, die das Ticket übernommen hat. Die anfragende Person oder ein Administrator kann das Ticket schließen und später denselben Kanal wieder öffnen, sofern kein anderes eigenes Support-Ticket offen ist. Ein geschlossenes Ticket bleibt mit allen Nachrichten und Dateien als schreibgeschütztes Archiv erhalten. Ein Neustart mitten im Schließen oder Wiederöffnen führt den gespeicherten Vorgang weiter. Der Bot erstellt für allgemeine Tickets keinen Chat-Export.
+
+## Native Giveaways
+
+**Create Giveaway** öffnet für Administratoren ein Formular mit Preis, Dauer, Gewinnerzahl und optionalen Details. Erlaubt sind **10 Minuten bis 7 Tage**, **1 bis 10 Gewinner** und höchstens **10 gleichzeitig laufende Giveaways**. Zwischen Erstellungen derselben Person liegt mindestens eine Minute.
+
+Mitglieder wählen **Enter** oder **Leave** direkt auf der Giveaway-Nachricht. Pro Person zählt eine Teilnahme; Bots und verspätete Einträge werden abgewiesen. Nach Ablauf lost der Bot innerhalb seines regulären Prüfzyklus von ungefähr einer Minute aus. Die Auswahl erfolgt zufällig ohne doppelte Gewinner. Gibt es weniger Teilnehmer als Gewinnerplätze, gewinnen nur die tatsächlich vorhandenen Teilnehmer.
+
+Die Gewinner werden dauerhaft festgehalten, bevor die Ergebnis-Nachricht bearbeitet wird. Verlorene Antworten oder Neustarts lösen keine neue Auslosung aus. Administratoren können vorzeitig beenden oder mit Begründung abbrechen. **Active Giveaways** listet laufende Aktionen. Der Bot verschickt keine DMs, verteilt keine Items und garantiert keine Preislieferung; Prüfung der Teilnahmebedingungen und Übergabe des Preises übernimmt das veranstaltende Team.
+
+## Vom Team verwaltete Spielcodes
+
+Im bestehenden **codes**-Kanal erscheint ein Game-Codes-Panel. Ohne Einträge zeigt es, dass noch keine Codes veröffentlicht wurden. Administratoren können über **Add Code** einen Code, eine kurze Beschreibung der Belohnung und optional die Gültigkeitsdauer in Tagen eintragen. Das Formular weist darauf hin, dass Absenden den Eintrag öffentlich im Codes-Kanal veröffentlicht.
+
+Codes bestehen aus höchstens 40 Buchstaben, Ziffern, Unterstrichen oder Bindestrichen. Die eingegebene Groß-/Kleinschreibung bleibt zum Kopieren und Einlösen erhalten. Nur die Duplikatprüfung ignoriert Groß-/Kleinschreibung, damit derselbe Code nicht zweimal angelegt wird. Eine bekannte Gültigkeitsdauer liegt zwischen 1 und 365 Tagen; ein leeres Feld bedeutet, dass kein Ablaufdatum angegeben wurde. Es können höchstens 25 Einträge gleichzeitig gelistet sein.
+
+Jede Karte zeigt den kopierbaren Code, die vom Team angegebene Belohnung, die veröffentlichende Person sowie den bekannten Ablaufzeitpunkt. **Active Codes** führt zu den derzeit gelisteten Einträgen. Der Bot markiert abgelaufene Codes automatisch und erlaubt Administratoren eine Rücknahme mit Begründung. Wiederholte Anfragen und Neustarts erzeugen keine zweiten Karten; manuell gelöschte Karten werden nicht wiederhergestellt.
+
+Der Status **Listed** bedeutet ausschließlich, dass das Team diesen Code veröffentlicht hat. Der Bot kann die Einlösbarkeit im Spiel nicht prüfen und gibt keine Items aus. Das Einlösen erfolgt im tatsächlichen Spiel nach dessen Anleitung. Es werden keine Beispielcodes als vermeintlich gültige Belohnungen veröffentlicht.
+
+## Honeypot und Server-Schutz
+
+Der Bot legt eine eigene Kategorie **Server Safety** mit **⛔・do-not-interact** und dem privaten **security-log** an. Der Honeypot ist ausdrücklich als Bereich markiert, in dem Mitglieder nichts schreiben sollen. Er enthält kein Gewinnversprechen und keine Aufforderung zur Verifizierung. Normale Mitglieder haben dort 60 Sekunden Slowmode und können keine Dateien, Embeds, Massen-Erwähnungen oder Threads erstellen.
+
+Eine frische Nachricht eines normalen Mitglieds erzeugt einen privaten Prüffall. Gespeichert werden nur Mitglied, Nachrichtenlink, Zeit und Anzahl der Treffer; Nachrichtentexte und Anhänge werden nicht kopiert. Wiederholte Treffer derselben Person innerhalb einer Minute werden zusammengefasst. Bots, Webhooks, Systemnachrichten, Serverinhaber und Administratoren werden nicht als Treffer behandelt.
+
+**Ein Treffer löst keine automatische Strafe aus.** Ein Administrator prüft den Fall und wählt **Dismiss** oder ausdrücklich **Timeout 10m**. Der Bot prüft vorher seine Rechte, die Rollenhierarchie und vorhandene Moderation. Ein Timeout behält bei Wiederholung dieselbe Endzeit. **Clear Timeout** entfernt nur den unveränderten Timeout, den dieser Fall tatsächlich ausgelöst hat; separate Team-Moderation bleibt erhalten.
+
+Wenn **Server verwalten / Manage Guild** verfügbar ist und noch keine entsprechende Regel existiert, ergänzt der Bot eine native Discord-AutoMod-Regel gegen übermäßige Erwähnungen mit einem Grenzwert von acht eindeutigen Mitglieds-/Rollen-Erwähnungen. Diese blockiert die Nachricht; sie setzt keinen automatischen Timeout. Bestehende Regeln sowie spätere Team-Änderungen, Deaktivierungen oder Löschungen werden respektiert. Fehlt das optionale Recht, kann der Honeypot trotzdem eingerichtet werden. Für manuell ausgelöste Timeouts benötigt der Bot **Mitglieder moderieren / Moderate Members** und eine passende Rollenhierarchie.
+
+## Roblox Live Stats
+
+Der Nutzer hat bestätigt, dass es noch keinen Roblox-Spiel-Link beziehungsweise keine veröffentlichte Place-ID gibt. Das Panel im gespeicherten **updates**-Kanal zeigt deshalb vorerst **Coming Soon** und den Hinweis zum bevorstehenden Spielstart. Sobald das richtige Spiel veröffentlicht und verbunden ist, zeigt es öffentliche Daten von Roblox: **Playing now**, **Total visits**, **Favorites** und **Players per server**. Es werden keine Beispielwerte als echte Spielerzahlen angezeigt.
+
+Ein Serveradministrator kann über **Connect Game** den öffentlichen Roblox-Spiel-Link oder eine Place-ID eingeben. Der Bot löst die Place-ID über Roblox in die zugehörige Experience auf und prüft die Antwort, bevor er sie speichert. Dafür werden keine Roblox-Cookies, Passwörter oder API-Schlüssel benötigt. Eine neue Eingabe ersetzt die bisherige Verbindung ausdrücklich. **Visit Game** im Rules-Panel, bei Bug Reports und bei den Statistiken verwendet anschließend dieselbe geprüfte Verbindung. Andere Social-Links bleiben Platzhalter.
+
+Öffentliche Daten werden ungefähr alle zwei Minuten abgefragt. **Refresh** verwendet denselben Cache, damit viele Klicks keine Abrufwelle auslösen. Bei einem Fehler bleiben die letzten erfolgreichen Werte mit **Last known values** und einem Zeitstempel sichtbar. Roblox kann seine eigenen Werte zwischenspeichern. Favoriten oder andere nicht gelieferte Werte stehen auf **Unavailable**, nicht auf einer geratenen Null.
+
+Hatches, Coins, Verkäufe und individuelle Spielstände sind keine öffentlichen Experience-Statistiken. Dafür fehlt in diesem Projekt eine Verbindung zum tatsächlichen Roblox-Spielcode; sie werden nicht als bereits angebunden dargestellt.
+
+## Private Server-Diagnose
+
+**/server-status** ist ein einzelner serverbezogener Befehl für Administratoren. Er zeigt privat die aktuelle Discord-Verbindung, Laufzeit, Gateway-Latenz und den zuletzt gemeldeten Zustand von 14 Systemen. **Refresh Status** aktualisiert dieselbe private Ansicht bis zu 15 Minuten lang. Andere Slash-Befehle bleiben erhalten.
+
+Die laufende Release-Version wird nur aus einem Launcher-Bericht übernommen, der zu diesem Bot-Prozess und dessen tatsächlichem Elternprozess gehört. Ein fehlender oder veralteter Bericht wird nicht als bestätigte neue Version ausgegeben. Jeder Funktionsstatus hat einen eigenen Prüfzeitpunkt. Die Diagnose zeigt feste verständliche Hinweise statt Rohfehlern und liest keine Ticketinhalte, Formulare, Chattexte, Zugangsdaten oder privaten Dateien aus.
+
+### Zusätzliche dauerhafte Daten
+
+Die folgenden Daten liegen wie bisher unter `%LOCALAPPDATA%\PetCrackersBot`, außerhalb der wechselnden Bot-Versionen:
+
+| System | Gespeicherte Daten |
+| --- | --- |
+| Member Hub | `member-hub.json`, `member-hub-panel.json`, `member-hub/forms/` |
+| Support Desk | `support-desk.json`, `support-desk-panel.json`, `support-desk/` |
+| Giveaways | `giveaways.json`, `giveaways-panel.json`, `giveaways/` |
+| Game Codes | `game-codes.json`, `game-codes-panel.json`, `game-codes/` |
+| Server Guard | `server-guard.json` mit Kanalbindung, Prüffällen und gespeicherten Moderationsabsichten |
+| Game Stats | `game-stats.json`, `game-stats-panel.json`, `game-stats/forms/` |
+| Server Health | `server-health.json`, `server-health/` |
+
+Jedes Modul schreibt zusätzlich seinen technischen Status. Wiederherstellung und neue Einrichtung sind getrennt: Fehlende oder beschädigte Zustandsdateien werden nicht als Erlaubnis verstanden, fremde Rollen, Kanäle oder Nachrichten zu übernehmen. Private Vorgänge und ausstehende Aktionen können unabhängig von gelöschten öffentlichen Panels weiter abgeglichen werden. Es werden weiterhin ausschließlich die Standard-Intents **Guilds**, **GuildExpressions** und **GuildMessages** genutzt.
 
 ## Einmal starten
 
@@ -198,7 +297,7 @@ Beispiel für eine neue Version:
 ```sh
 npm run check
 npm test
-node scripts/build-release.cjs 2026.12.07.2
+node scripts/build-release.cjs 2026.12.07.14
 ```
 
 Danach Quellcode, neues Versionspaket, `bootstrap.json` und `latest.json` gemeinsam in einem Commit veröffentlichen. Gleiche Versionsnummern dürfen nicht mit anderen Inhalten überschrieben werden. Details stehen in `AGENTS.md`.
@@ -209,4 +308,8 @@ Der Updater prüft Größe, Dateipfade und Hashes, installiert Pakete anhand der
 
 Die automatischen Prüfungen testen den Wechsel zwischen Bot-Versionen, fehlgeschlagene Starts, Rückkehr zur vorherigen Version und abgewiesene Pakete. Windows-PowerShell-Dateien werden zusätzlich auf Windows geprüft. Eine echte Anmeldung bei Discord benötigt den lokal gespeicherten Token und wird nicht in öffentlichen Tests ausgeführt.
 
+Für `2026.12.07.13` wurden lokal **339 Tests erfolgreich ausgeführt**. Darunter sind native Discord-Komponenten und Formulare, private Kanalberechtigungen, Rollenänderungen während laufender Zuweisungen, verlorene API-Antworten, doppelte Klicks, Ablaufzeiten, Neustarts und die tatsächliche Ereignisweiterleitung des Bot-Einstiegs. Das Release-Paket enthält 34 geprüfte Bot-Dateien. Die GitHub-Actions-Prüfung führt dieselbe Suite zusätzlich unter Linux und Windows aus; ihr Ergebnis ist im jeweiligen [Workflow-Lauf](https://github.com/sw8tx/pet-crackers-discord-bot/actions) sichtbar.
+
 Offizielle Dokumentation: [Discord-Aktivitäten](https://docs.discord.com/developers/events/gateway-events#activity-object), [Discord-Gateway-Intents](https://docs.discord.com/developers/events/gateway#list-of-intents), [Windows-Tokenverschlüsselung](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/convertfrom-securestring?view=powershell-5.1), [GitHub-Dateizugriff](https://docs.github.com/en/rest/repos/contents).
+
+Referenzen für den Server-Ausbau: [Discord Components V2 und Formulare](https://docs.discord.com/developers/components/reference), [Discord-Rollen und Kanalberechtigungen](https://docs.discord.com/developers/topics/permissions), [native Auto Moderation](https://docs.discord.com/developers/resources/auto-moderation), [öffentliche Roblox-Games-Endpunkte](https://create.roblox.com/docs/cloud/reference/domains/games).

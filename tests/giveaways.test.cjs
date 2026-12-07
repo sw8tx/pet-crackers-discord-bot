@@ -1,0 +1,595 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const os = require('node:os');
+const {
+  Client, Collection, ChannelType, ComponentType, MessageFlags, MessagePayload, ModalBuilder,
+  ModalSubmitFields, PermissionsBitField, PermissionFlagsBits: P, createComponentBuilder,
+} = require('../bot/node_modules/discord.js');
+const { provisionGiveaways, handleGiveawayInteraction, parseDuration, drawWinners } = require('../bot/giveaways.cjs');
+const {
+  GIVEAWAY_IDS: IDS, buildGiveawayPanel, buildGiveawayModal, buildGiveawayCard,
+  buildGiveawayHelp, buildActiveGiveaways, buildGiveawayStatus,
+} = require('../bot/giveaway-content.cjs');
+
+const GUILD_ID = '100000000000000001';
+const OTHER_GUILD_ID = '100000000000000002';
+const CHANNEL_ID = '200000000000000001';
+const OTHER_CHANNEL_ID = '200000000000000002';
+const BOT_ID = '300000000000000001';
+const USER_ID = '300000000000000002';
+const OTHER_USER_ID = '300000000000000003';
+const ADMIN_ID = '300000000000000004';
+const clone = value => JSON.parse(JSON.stringify(value));
+
+function messageText(payload) {
+  let result = payload.content || '';
+  function walk(value) {
+    result += '\n' + (value.content || '');
+    for (const child of value.components || []) walk(child);
+    if (value.accessory) walk(value.accessory);
+  }
+  for (const component of payload.components || []) walk(component);
+  return result;
+}
+function validateV2(payload) {
+  assert.ok(Number(payload.flags) & MessageFlags.IsComponentsV2);
+  assert.equal(payload.content, undefined);
+  assert.equal(payload.embeds, undefined);
+  assert.deepEqual(payload.allowedMentions.parse, []);
+  assert.ok(messageText(payload).length < 4050);
+  assert.ok(payload.components.every(component => component.type !== ComponentType.Container));
+  for (const component of payload.components) createComponentBuilder(component).toJSON();
+}
+function guild(id = GUILD_ID) {
+  const everyone = { id, permissions: new PermissionsBitField([P.ViewChannel, P.SendMessages, P.ReadMessageHistory]) };
+  const me = { id: BOT_ID, permissions: new PermissionsBitField([P.ViewChannel, P.SendMessages, P.ReadMessageHistory]) };
+  const value = {
+    id, available: true, ownerId: ADMIN_ID, mutations: [],
+    roles: { everyone }, members: { me, fetchMe: async () => me },
+    channels: { cache: new Collection() },
+  };
+  let nextMessage = 400000000000000000n;
+  value.addChannel = channelId => {
+    const messages = new Collection();
+    const channel = {
+      id: channelId, guildId: id, guild: value, type: ChannelType.GuildText,
+      viewable: true, flags: { bitfield: 0n },
+      permissionsFor(subject) { return subject?.id === BOT_ID ? me.permissions : everyone.permissions; },
+      messages: { cache: messages },
+    };
+    channel.addMessage = (payload, authorId = BOT_ID) => {
+      const message = {
+        id: (++nextMessage).toString(), channelId, guildId: id, author: { id: authorId, bot: authorId === BOT_ID },
+        webhookId: null, nonce: payload.nonce, components: clone(payload.components || []),
+        async edit(edit) {
+          value.ioGuard?.();
+          validateV2(edit);
+          await value.beforeEdit?.(message, edit);
+          value.mutations.push({ action: 'edit', channelId, messageId: message.id, payload: edit });
+          if (value.rejectEditOnce) { const error = value.rejectEditOnce; value.rejectEditOnce = null; throw error; }
+          message.components = clone(edit.components);
+          if (value.loseEditResponseOnce) {
+            value.loseEditResponseOnce = false;
+            throw Object.assign(new Error('Lost edit response'), { code: 'ECONNRESET' });
+          }
+          return message;
+        },
+      };
+      messages.set(message.id, message);
+      return message;
+    };
+    channel.messages.fetch = async options => {
+      value.ioGuard?.();
+      if (value.fetchError) throw value.fetchError;
+      const messageId = typeof options === 'string' ? options : options?.message;
+      if (messageId) {
+        if (!messages.has(messageId)) throw Object.assign(new Error('Unknown Message'), { code: 10008, status: 404 });
+        return messages.get(messageId);
+      }
+      const rows = [...messages.values()].filter(message => !options?.before || BigInt(message.id) < BigInt(options.before));
+      rows.sort((a, b) => BigInt(a.id) > BigInt(b.id) ? -1 : 1);
+      return new Collection(rows.slice(0, options?.limit || 100).map(message => [message.id, message]));
+    };
+    channel.send = async payload => {
+      value.ioGuard?.();
+      validateV2(payload);
+      assert.equal(payload.enforceNonce, true);
+      assert.match(payload.nonce, /^[a-f0-9]{24}$/);
+      value.mutations.push({ action: 'send', channelId, payload });
+      if (value.rejectSendOnce) { const error = value.rejectSendOnce; value.rejectSendOnce = null; throw error; }
+      const message = channel.addMessage(payload);
+      if (value.loseSendResponseOnce) {
+        value.loseSendResponseOnce = false;
+        throw Object.assign(new Error('Lost send response'), { code: 'ECONNRESET' });
+      }
+      return message;
+    };
+    value.channels.cache.set(channelId, channel);
+    return channel;
+  };
+  value.channels.fetch = async channelId => { value.ioGuard?.(); return value.channels.cache.get(channelId) || null; };
+  value.channels.create = async () => { throw new Error('Giveaways must never create a channel.'); };
+  value.channel = value.addChannel(CHANNEL_ID);
+  value.addChannel(OTHER_CHANNEL_ID);
+  return value;
+}
+async function environment(t) {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pet-crackers-giveaways-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const primary = guild();
+  const other = guild(OTHER_GUILD_ID);
+  const client = { user: { id: BOT_ID }, guilds: { cache: new Collection([[GUILD_ID, primary], [OTHER_GUILD_ID, other]]) } };
+  const env = { dataDir, guild: primary, other, client, time: Date.now(), nextInteraction: 500000000000000000n };
+  await fs.writeFile(path.join(dataDir, 'server-layout.json'), JSON.stringify({ schema: 1, guildId: GUILD_ID,
+    categoryIds: {}, channelIds: { giveaways: CHANNEL_ID }, completedVersion: null }));
+  return env;
+}
+const options = env => ({ dataDir: env.dataDir, now: () => env.time });
+const run = env => provisionGiveaways(env.client, options(env));
+const handle = (env, interaction) => handleGiveawayInteraction(interaction, options(env));
+const readIndex = env => fs.readFile(path.join(env.dataDir, 'giveaways.json'), 'utf8').then(JSON.parse);
+const readRecord = (env, nonce) => fs.readFile(path.join(env.dataDir, 'giveaways', 'items', nonce + '.json'), 'utf8').then(JSON.parse);
+const sends = env => env.guild.mutations.filter(item => item.action === 'send');
+const edits = env => env.guild.mutations.filter(item => item.action === 'edit');
+function interaction(env, customId, changes = {}) {
+  const calls = [];
+  return {
+    id: (++env.nextInteraction).toString(), client: env.client, guildId: GUILD_ID, guild: env.guild,
+    channelId: CHANNEL_ID, channel: env.guild.channel, user: { id: USER_ID, bot: false },
+    memberPermissions: new PermissionsBitField(), message: env.guild.channel.messages.cache.first(),
+    customId, calls, deferred: false, replied: false,
+    isButton: () => true, isModalSubmit: () => false, isStringSelectMenu: () => false, isFromMessage: () => true,
+    async showModal(modal) {
+      assert.equal(this.deferred || this.replied, false);
+      calls.push({ action: 'modal', payload: modal.toJSON() }); this.replied = true;
+    },
+    async deferReply(payload) {
+      assert.ok(Number(payload.flags) & MessageFlags.Ephemeral);
+      calls.push({ action: 'defer', payload }); this.deferred = true;
+    },
+    async reply(payload) {
+      assert.ok(Number(payload.flags) & MessageFlags.Ephemeral);
+      calls.push({ action: 'reply', payload }); this.replied = true;
+    },
+    async editReply(payload) {
+      assert.equal(this.deferred, true);
+      assert.equal(Number(payload.flags || 0) & MessageFlags.Ephemeral, 0);
+      calls.push({ action: 'reply', payload }); this.replied = true;
+    },
+    ...changes,
+  };
+}
+async function prepared(t) {
+  const env = await environment(t);
+  assert.equal((await run(env)).status, 'complete');
+  return env;
+}
+const admin = { user: { id: ADMIN_ID, bot: false }, memberPermissions: new PermissionsBitField(P.Administrator) };
+async function openForm(env, changes = {}) {
+  const event = interaction(env, IDS.create, { ...admin, ...changes });
+  assert.equal(await handle(env, event), true);
+  assert.equal(event.calls[0]?.action, 'modal');
+  return event.calls[0].payload.custom_id.slice(IDS.form.length);
+}
+function submit(env, nonce, changes = {}) {
+  const values = { prize: 'A custom community role', duration: '1h', winners: '2', details: 'Staff arrange delivery in this server.', ...changes.values };
+  const fields = new ModalSubmitFields(Object.entries(values).map(([customId, value]) => ({
+    type: ComponentType.Label, component: { type: ComponentType.TextInput, customId, value },
+  })));
+  return interaction(env, IDS.form + nonce, { ...admin, isButton: () => false, isModalSubmit: () => true, fields, ...changes });
+}
+async function publish(env, values = {}, changes = {}) {
+  const nonce = await openForm(env, changes);
+  const event = submit(env, nonce, { values, ...changes });
+  await handle(env, event);
+  return readRecord(env, nonce);
+}
+function cardAction(env, record, action, changes = {}) {
+  return interaction(env, IDS[action] + record.nonce, {
+    message: env.guild.channel.messages.cache.get(record.messageId), ...changes,
+  });
+}
+function responseText(event) { return event.calls.filter(call => call.action === 'reply').map(call => messageText(call.payload)).join('\n'); }
+
+test('real SDK Components V2, native Label modals, English content and all entry routes serialize', () => {
+  const nonce = 'a'.repeat(24);
+  const record = { nonce, guildId: GUILD_ID, channelId: CHANNEL_ID, messageId: '400000000000000001', hostId: ADMIN_ID,
+    prize: 'Custom role ' + '*'.repeat(88), details: '@everyone **[]**'.repeat(31), winnerCount: 10, entries: {},
+    endsAt: Date.now() + 3600000, status: 'open', winners: [], cancelReason: '' };
+  for (const payload of [buildGiveawayPanel(), buildGiveawayCard({ giveaway: record }), buildGiveawayHelp(),
+    buildActiveGiveaways(Array(10).fill(record)), buildGiveawayStatus('Saved.', record)]) validateV2(payload);
+  const custom = buildGiveawayPanel({ emojiIds: { pc_gift: '600000000000000001' } });
+  assert.ok(JSON.stringify(custom).includes('600000000000000001'));
+  for (const kind of ['create', 'cancel']) {
+    const modal = buildGiveawayModal({ nonce, kind }).toJSON();
+    assert.equal(modal.custom_id, IDS.form + nonce);
+    assert.equal(modal.components.length, kind === 'create' ? 4 : 1);
+    assert.ok(modal.components.every(component => component.type === ComponentType.Label));
+    assert.deepEqual(new ModalBuilder(modal).toJSON(), modal);
+  }
+  const payload = buildGiveawayCard({ giveaway: record });
+  const rest = MessagePayload.create({ client: new Client({ intents: [] }) }, payload).resolveBody().body;
+  assert.ok(rest.flags & MessageFlags.IsComponentsV2);
+  assert.equal(rest.embeds, undefined);
+  assert.doesNotMatch(messageText(payload), /@everyone/);
+});
+
+test('duration bounds and crypto draw selection enforce unique winners without replacement', () => {
+  assert.equal(parseDuration('10m'), 600000);
+  assert.equal(parseDuration('1h'), 3600000);
+  assert.equal(parseDuration('7d'), 604800000);
+  assert.equal(parseDuration('30'), 1800000);
+  for (const value of ['9m', '8d', '0', '-1h', '1.5h', '999999999d', '1h 2m', 'NaN']) assert.throws(() => parseDuration(value));
+  const ids = Array.from({ length: 100 }, (_, i) => (700000000000000001n + BigInt(i)).toString());
+  const calls = [];
+  const winners = drawWinners(ids, 10, size => { calls.push(size); return size - 1; });
+  assert.equal(new Set(winners).size, 10);
+  assert.deepEqual(calls, [100, 99, 98, 97, 96, 95, 94, 93, 92, 91]);
+  assert.deepEqual(drawWinners([], 3), []);
+  assert.deepEqual(new Set(drawWinners(ids.slice(0, 2), 10)), new Set(ids.slice(0, 2)));
+  assert.throws(() => drawWinners([USER_ID, USER_ID], 1));
+  assert.throws(() => drawWinners(ids, 10, () => 100));
+});
+
+test('the hub posts once in the saved public channel and respects manual deletion and wrong bindings', async t => {
+  const env = await prepared(t);
+  assert.equal(sends(env).length, 1);
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal(sends(env).length, 1);
+  assert.equal(env.other.mutations.length, 0);
+  env.guild.channel.messages.cache.clear();
+  assert.equal((await run(env)).code, 'MESSAGE_UNAVAILABLE');
+  assert.equal(sends(env).length, 1);
+  const state = await readIndex(env);
+  state.guildId = OTHER_GUILD_ID;
+  await fs.writeFile(path.join(env.dataDir, 'giveaways.json'), JSON.stringify(state));
+  assert.equal((await run(env)).code, 'GUILD_BINDING_CONFLICT');
+  assert.equal(sends(env).length, 1);
+});
+
+test('only administrators open creation forms; opening the modal performs no network calls', async t => {
+  const env = await prepared(t);
+  env.guild.ioGuard = () => assert.fail('No network is allowed before showModal.');
+  const unauthorized = interaction(env, IDS.create);
+  await handle(env, unauthorized);
+  assert.match(responseText(unauthorized), /Only server administrators/);
+  assert.equal(unauthorized.calls.some(call => call.action === 'modal'), false);
+  const nonce = await openForm(env);
+  assert.match(nonce, /^[a-f0-9]{24}$/);
+});
+
+test('submission acknowledges before network calls, saves its slot before posting, and replay cannot duplicate', async t => {
+  const env = await prepared(t);
+  const nonce = await openForm(env);
+  const event = submit(env, nonce);
+  env.guild.ioGuard = () => assert.equal(event.deferred, true);
+  const original = env.guild.channel.send;
+  env.guild.channel.send = async payload => {
+    const state = await readIndex(env);
+    const record = await readRecord(env, nonce);
+    assert.equal(state.active[nonce], true);
+    assert.equal(record.messageAttempted, true);
+    return original(payload);
+  };
+  await handle(env, event);
+  delete env.guild.ioGuard;
+  const record = await readRecord(env, nonce);
+  assert.ok(record.messageId);
+  assert.equal(record.status, 'open');
+  const replay = submit(env, nonce);
+  await handle(env, replay);
+  assert.equal(sends(env).length, 2);
+  assert.match(responseText(replay), /already used/);
+});
+
+test('forged actors, source messages, expired forms and invalid durations cannot create giveaways', async t => {
+  for (const kind of ['actor', 'message', 'guild', 'expired', 'duration', 'winners']) {
+    const env = await prepared(t);
+    const nonce = await openForm(env);
+    const event = submit(env, nonce);
+    if (kind === 'actor') event.user = { id: OTHER_USER_ID, bot: false };
+    if (kind === 'message') event.message = { ...event.message, id: '400000000000000099' };
+    if (kind === 'guild') event.guildId = OTHER_GUILD_ID;
+    if (kind === 'expired') env.time += 16 * 60000;
+    if (kind === 'duration') event.fields = submit(env, nonce, { values: { duration: '8d' } }).fields;
+    if (kind === 'winners') event.fields = submit(env, nonce, { values: { winners: '11' } }).fields;
+    await handle(env, event);
+    assert.equal(Object.keys((await readIndex(env)).records).length, 0, kind);
+    assert.equal(sends(env).length, 1, kind);
+  }
+});
+
+test('human entries are directional, independent, replay-safe and never accept bots or forged cards', async t => {
+  const env = await prepared(t);
+  const record = await publish(env);
+  const entry = cardAction(env, record, 'enter');
+  await handle(env, entry);
+  await handle(env, cardAction(env, record, 'enter'));
+  let saved = await readRecord(env, record.nonce);
+  assert.equal(saved.entries[USER_ID].entered, true);
+  await handle(env, cardAction(env, record, 'leave'));
+  await handle(env, cardAction(env, record, 'leave'));
+  await handle(env, cardAction(env, record, 'enter', { id: entry.id }));
+  saved = await readRecord(env, record.nonce);
+  assert.equal(saved.entries[USER_ID].entered, false);
+  await handle(env, cardAction(env, record, 'enter', { user: { id: OTHER_USER_ID, bot: false } }));
+  await handle(env, cardAction(env, record, 'enter', { user: { id: BOT_ID, bot: true } }));
+  const forged = cardAction(env, record, 'enter');
+  forged.message = { ...forged.message, author: { id: OTHER_USER_ID } };
+  await handle(env, forged);
+  saved = await readRecord(env, record.nonce);
+  assert.equal(saved.entries[OTHER_USER_ID].entered, true);
+  assert.equal(saved.entries[USER_ID].entered, false);
+  assert.equal(saved.entries[BOT_ID], undefined);
+});
+
+test('out-of-order ACK responses cannot reverse Enter then Leave and both ACKs start immediately', async t => {
+  const env = await prepared(t);
+  const record = await publish(env);
+  let firstAck;
+  const enter = cardAction(env, record, 'enter', { async deferReply(payload) {
+    this.calls.push({ action: 'defer', payload });
+    await new Promise(resolve => { firstAck = resolve; });
+    this.deferred = true;
+  } });
+  const leave = cardAction(env, record, 'leave');
+  const pending = handle(env, enter);
+  const second = handle(env, leave);
+  assert.equal(leave.deferred, true);
+  assert.equal(typeof firstAck, 'function');
+  firstAck();
+  await Promise.all([pending, second]);
+  assert.equal((await readRecord(env, record.nonce)).entries[USER_ID].entered, false);
+});
+
+test('deadline draw saves unique winners once and closes entry even before the next polling tick', async t => {
+  const env = await prepared(t);
+  const record = await publish(env, { duration: '10m', winners: '10' });
+  await handle(env, cardAction(env, record, 'enter'));
+  await handle(env, cardAction(env, record, 'enter', { user: { id: OTHER_USER_ID, bot: false } }));
+  env.time = record.endsAt;
+  const late = cardAction(env, record, 'enter', { user: { id: ADMIN_ID, bot: false } });
+  await handle(env, late);
+  const ended = await readRecord(env, record.nonce);
+  assert.equal(ended.status, 'ended');
+  assert.deepEqual(new Set(ended.winners), new Set([USER_ID, OTHER_USER_ID]));
+  assert.equal(ended.entries[ADMIN_ID], undefined);
+  const frozen = clone(ended.winners);
+  await handle(env, cardAction(env, ended, 'end', admin));
+  await run(env);
+  assert.deepEqual((await readRecord(env, record.nonce)).winners, frozen);
+  assert.equal((await readIndex(env)).active[record.nonce], undefined);
+});
+
+test('polling after a restart ends due giveaways, including an empty draw, even if the hub was removed', async t => {
+  const env = await prepared(t);
+  const record = await publish(env, { duration: '10m' });
+  env.guild.channel.messages.cache.delete(env.guild.channel.messages.cache.first().id);
+  env.time = record.endsAt + 1000;
+  await run(env);
+  const ended = await readRecord(env, record.nonce);
+  assert.equal(ended.status, 'ended');
+  assert.deepEqual(ended.winners, []);
+  assert.equal(ended.finalizedBy, BOT_ID);
+  assert.equal(env.guild.channel.messages.cache.size, 1);
+});
+
+test('End Now requires current administrator permissions and commits winners before the public edit', async t => {
+  const env = await prepared(t);
+  const record = await publish(env);
+  await handle(env, cardAction(env, record, 'enter'));
+  const forbidden = cardAction(env, record, 'end');
+  await handle(env, forbidden);
+  assert.match(responseText(forbidden), /Only server administrators/);
+  assert.equal((await readRecord(env, record.nonce)).status, 'open');
+  env.guild.beforeEdit = async () => {
+    const saved = await readRecord(env, record.nonce);
+    assert.equal(saved.status, 'ended');
+    assert.deepEqual(saved.winners, [USER_ID]);
+  };
+  await handle(env, cardAction(env, record, 'end', admin));
+  delete env.guild.beforeEdit;
+  const ended = await readRecord(env, record.nonce);
+  assert.equal(ended.finalizedBy, ADMIN_ID);
+  assert.deepEqual(ended.winners, [USER_ID]);
+});
+
+test('lost result-edit response cannot redraw, and stored winners repair their public card after restart', async t => {
+  const env = await prepared(t);
+  const record = await publish(env, { duration: '10m', winners: '1' });
+  await handle(env, cardAction(env, record, 'enter'));
+  await handle(env, cardAction(env, record, 'enter', { user: { id: OTHER_USER_ID, bot: false } }));
+  env.time = record.endsAt + 1;
+  env.guild.loseEditResponseOnce = true;
+  await run(env);
+  const pending = await readRecord(env, record.nonce);
+  assert.equal(pending.status, 'ended');
+  assert.equal(pending.winners.length, 1);
+  assert.notEqual(pending.renderedRevision, pending.revision);
+  assert.equal((await readIndex(env)).active[record.nonce], true);
+  const original = clone(pending.winners);
+  await run(env);
+  const recovered = await readRecord(env, record.nonce);
+  assert.deepEqual(recovered.winners, original);
+  assert.equal(recovered.renderedRevision, recovered.revision);
+  assert.equal((await readIndex(env)).active[record.nonce], undefined);
+});
+
+test('cancel is an administrator-only, bound reason modal that draws nobody and survives replay', async t => {
+  const env = await prepared(t);
+  const record = await publish(env);
+  await handle(env, cardAction(env, record, 'enter'));
+  const forbidden = cardAction(env, record, 'cancel');
+  await handle(env, forbidden);
+  assert.equal(forbidden.calls.some(call => call.action === 'modal'), false);
+  const start = cardAction(env, record, 'cancel', admin);
+  env.guild.ioGuard = () => assert.fail('Cancel modal must not wait for REST.');
+  await handle(env, start);
+  delete env.guild.ioGuard;
+  const formId = start.calls[0].payload.custom_id.slice(IDS.form.length);
+  const fields = new ModalSubmitFields([{ type: ComponentType.Label, component: { type: ComponentType.TextInput, customId: 'reason', value: 'The advertised prize is unavailable.' } }]);
+  const submitted = interaction(env, IDS.form + formId, { ...admin, message: start.message,
+    isButton: () => false, isModalSubmit: () => true, fields });
+  await handle(env, submitted);
+  const cancelled = await readRecord(env, record.nonce);
+  assert.equal(cancelled.status, 'cancelled');
+  assert.deepEqual(cancelled.winners, []);
+  assert.equal(cancelled.cancelReason, 'The advertised prize is unavailable.');
+  assert.equal((await readIndex(env)).active[record.nonce], undefined);
+  await handle(env, interaction(env, IDS.form + formId, { ...admin, message: start.message, isButton: () => false, isModalSubmit: () => true, fields }));
+  assert.deepEqual((await readRecord(env, record.nonce)).winners, []);
+});
+
+test('a lost successful giveaway POST recovers by its exact nonce without another send', async t => {
+  const env = await prepared(t);
+  env.guild.loseSendResponseOnce = true;
+  const record = await publish(env);
+  assert.equal(record.messageId, null);
+  assert.equal(record.messageAttempted, true);
+  assert.equal(sends(env).length, 2);
+  await run(env);
+  const recovered = await readRecord(env, record.nonce);
+  assert.ok(recovered.messageId);
+  assert.equal(sends(env).length, 2);
+});
+
+test('an uncertain absent POST is not retried, while a definitive rejection can retry safely', async t => {
+  for (const rejected of [false, true]) {
+    const env = await prepared(t);
+    env.guild.rejectSendOnce = rejected ? Object.assign(new Error('Forbidden'), { status: 403, code: 50013 })
+      : Object.assign(new Error('Uncertain request'), { code: 'ECONNRESET' });
+    const record = await publish(env);
+    assert.equal(record.messageAttempted, !rejected);
+    await run(env);
+    assert.equal(sends(env).length, rejected ? 3 : 2);
+    assert.equal(!!(await readRecord(env, record.nonce)).messageId, rejected);
+  }
+});
+
+test('deleted giveaway cards remain deleted and inconclusive reads never mark deletion or consume entries', async t => {
+  const env = await prepared(t);
+  const record = await publish(env);
+  const originalFetch = env.guild.channel.messages.fetch;
+  env.guild.channel.messages.fetch = async options => options.message === record.messageId ? null : originalFetch(options);
+  await handle(env, cardAction(env, record, 'enter'));
+  let saved = await readRecord(env, record.nonce);
+  assert.equal(saved.unavailable, false);
+  assert.deepEqual(saved.entries, {});
+  env.guild.channel.messages.fetch = originalFetch;
+  const event = cardAction(env, record, 'enter');
+  env.guild.channel.messages.cache.delete(record.messageId);
+  await handle(env, event);
+  saved = await readRecord(env, record.nonce);
+  assert.equal(saved.unavailable, true);
+  assert.equal((await readIndex(env)).active[record.nonce], undefined);
+  await run(env);
+  assert.equal(sends(env).length, 2);
+  assert.equal(env.guild.channel.messages.cache.size, 1);
+});
+
+test('one-minute host cooldown and ten active giveaways are enforced without extra posts', async t => {
+  const env = await prepared(t);
+  await publish(env);
+  let nonce = await openForm(env);
+  const tooSoon = submit(env, nonce);
+  await handle(env, tooSoon);
+  assert.match(responseText(tooSoon), /one minute/);
+  assert.equal(sends(env).length, 2);
+  for (let i = 0; i < 9; i++) { env.time += 60001; await publish(env, { duration: '7d' }); }
+  env.time += 60001;
+  nonce = await openForm(env);
+  const full = submit(env, nonce);
+  await handle(env, full);
+  assert.match(responseText(full), /Ten giveaways/);
+  assert.equal(Object.keys((await readIndex(env)).active).length, 10);
+  assert.equal(sends(env).length, 11);
+});
+
+test('a crash between record and index writes recovers a single giveaway and missing index never resets surviving records', async t => {
+  const env = await prepared(t);
+  const record = await publish(env);
+  const state = await readIndex(env);
+  delete state.records[record.nonce];
+  delete state.active[record.nonce];
+  await fs.writeFile(path.join(env.dataDir, 'giveaways.json'), JSON.stringify(state));
+  await run(env);
+  assert.equal((await readIndex(env)).active[record.nonce], true);
+  assert.equal(sends(env).length, 2);
+  await fs.unlink(path.join(env.dataDir, 'giveaways.json'));
+  assert.equal((await run(env)).code, 'STATE_INVALID');
+  assert.equal(sends(env).length, 2);
+});
+
+test('private or moved public channels and tampered persisted states cannot publish or change entries', async t => {
+  const env = await prepared(t);
+  const record = await publish(env);
+  env.guild.roles.everyone.permissions = new PermissionsBitField();
+  await handle(env, cardAction(env, record, 'enter'));
+  assert.deepEqual((await readRecord(env, record.nonce)).entries, {});
+  env.guild.roles.everyone.permissions = new PermissionsBitField(P.ViewChannel);
+  const file = path.join(env.dataDir, 'giveaways', 'items', record.nonce + '.json');
+  const original = await fs.readFile(file, 'utf8');
+  await fs.writeFile(file, '{broken');
+  await handle(env, cardAction(env, record, 'enter'));
+  assert.equal(await fs.readFile(file, 'utf8'), '{broken');
+  await fs.writeFile(file, original);
+  assert.equal(sends(env).length, 2);
+});
+
+test('a new unique giveaway can publish in a channel with more than a thousand unrelated messages', async t => {
+  const env = await prepared(t);
+  for (let i = 0; i < 1001; i++) env.guild.channel.addMessage({ components: [] }, OTHER_USER_ID);
+  const record = await publish(env);
+  assert.ok(record.messageId);
+  assert.equal(sends(env).length, 2);
+});
+
+test('active list and help replies remain private and do not send new channel messages', async t => {
+  const env = await prepared(t);
+  const record = await publish(env);
+  for (const id of [IDS.active, IDS.help]) {
+    const event = interaction(env, id);
+    await handle(env, event);
+    assert.equal(event.calls[0].action, 'defer');
+    assert.ok(event.calls[0].payload.flags & MessageFlags.Ephemeral);
+    assert.equal(sends(env).length, 2);
+  }
+  const active = interaction(env, IDS.active);
+  await handle(env, active);
+  assert.match(responseText(active), new RegExp(record.messageId));
+});
+
+test('polling completes at most five due giveaways per pass and continues the rest on the next pass', async t => {
+  const env = await prepared(t);
+  const records = [];
+  for (let i = 0; i < 10; i++) {
+    records.push(await publish(env, { duration: '7d' }));
+    env.time += 60001;
+  }
+  env.time = Math.max(...records.map(record => record.endsAt)) + 1;
+  assert.equal((await run(env)).completed, 5);
+  assert.equal(Object.keys((await readIndex(env)).active).length, 5);
+  assert.equal((await run(env)).completed, 5);
+  assert.equal(Object.keys((await readIndex(env)).active).length, 0);
+  assert.equal(sends(env).length, 11);
+});
+
+test('a definitively rejected unpublished giveaway expires without posting a late entry card or drawing winners', async t => {
+  const env = await prepared(t);
+  env.guild.rejectSendOnce = Object.assign(new Error('Forbidden'), { status: 403, code: 50013 });
+  const record = await publish(env, { duration: '10m' });
+  assert.equal(record.messageId, null);
+  assert.equal(record.messageAttempted, false);
+  env.time = record.endsAt + 1;
+  await run(env);
+  const expired = await readRecord(env, record.nonce);
+  assert.equal(expired.status, 'cancelled');
+  assert.match(expired.cancelReason, /Publishing did not complete/);
+  assert.deepEqual(expired.winners, []);
+  assert.equal(sends(env).length, 2);
+  assert.equal((await readIndex(env)).active[record.nonce], undefined);
+});

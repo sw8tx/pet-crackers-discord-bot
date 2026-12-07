@@ -534,6 +534,41 @@ test('all eight buttons continue to respond after a restart without public reply
   assert.equal(env.guild.mutations.filter(x => x.method === 'send').length, 1);
 });
 
+test('a verified game binding updates the original panel in place and powers private Visit Game and Links', async t => {
+  const env = await environment(t);
+  assert.equal((await run(env)).status, 'complete');
+  const original = await readState(env);
+  const timestamp = Date.now();
+  const state = { schema: 1, version: 'pet-crackers-game-stats-1', guildId: GUILD_ID,
+    channelId: CHANNELS.updates, botId: BOT_ID, configRevision: 1,
+    config: { placeId: '45678', universeId: '12345', rootPlaceId: '45678', connectedBy: OTHER_USER_ID, connectedAt: timestamp },
+    snapshot: null, lastAttemptAt: timestamp, nextFetchAt: timestamp + 120000, failures: 0, lastError: null };
+  await fs.writeFile(path.join(env.dataDir, 'game-stats.json'), JSON.stringify(state));
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal((await readState(env)).messageId, original.messageId);
+  assert.equal((await readState(env)).repostRevision, original.repostRevision);
+  const updated = env.rules.messages.cache.get(original.messageId);
+  assert.match(textOf(updated), /Roblox page connected/);
+  assert.equal(componentsOf(updated).find(x => x.type === ComponentType.MediaGallery).items[0].media.url, EXPECTED_BANNER);
+  for (const topic of ['visit_game', 'links']) {
+    const interaction = makeInteraction(env, topic);
+    assert.equal(await handlePanelInteraction(interaction, { dataDir: env.dataDir }), true);
+    const reply = interaction.calls.at(-1).payload;
+    validateV2(reply);
+    assert.equal(Number(reply.flags) & MessageFlags.Ephemeral, 0);
+    assert.match(JSON.stringify(reply), /https:\/\/www\.roblox\.com\/games\/45678/);
+    assert.doesNotMatch(textOf(reply), /Game will be available soon/);
+  }
+  assert.equal(env.guild.mutations.filter(x => x.method === 'send').length, 1);
+
+  // An unrelated saved guild cannot replace the original placeholder with a link.
+  state.guildId = OTHER_GUILD_ID;
+  await fs.writeFile(path.join(env.dataDir, 'game-stats.json'), JSON.stringify(state));
+  const foreign = makeInteraction(env, 'visit_game');
+  assert.equal(await handlePanelInteraction(foreign, { dataDir: env.dataDir }), true);
+  assert.equal(foreign.calls.at(-1).payload.content, 'Game will be available soon.');
+});
+
 test('foreign messages, guilds, channels and unknown button IDs receive no response', async t => {
   const env = await environment(t);
   assert.equal((await run(env)).status, 'complete');

@@ -1,0 +1,519 @@
+'use strict';
+
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { AutoModerationActionType, AutoModerationRuleEventType, AutoModerationRuleTriggerType,
+  ChannelType, MessageFlags, MessageType, OverwriteType, PermissionFlagsBits: P } = require('discord.js');
+const { dataDirectory, readJson, writeJson, lock, problem, safeCode, snowflake, nonce, object, now,
+  loadLayout, isOwnedMessage, fetchOwnedMessage, findOwnedMessage } = require('./community-core.cjs');
+const { GUARD_VERSION: VERSION, GUARD_IDS: IDS, caseIds, buildGuardPanel, buildGuardHelp, buildGuardCase, buildGuardStatus } = require('./guard-content.cjs');
+const { readEmojiIds } = require('./community-theme.cjs');
+
+const READ = P.ViewChannel | P.ReadMessageHistory;
+const THREADS = P.CreatePublicThreads | P.CreatePrivateThreads | P.SendMessagesInThreads;
+const WRITE = P.SendMessages | P.AttachFiles | P.EmbedLinks | P.MentionEveryone;
+const BOT = READ | P.SendMessages | P.ManageChannels;
+const CHANNELS = Object.freeze({ category: 'Server Safety', trap: '⛔・do-not-interact', log: 'security-log' });
+const COALESCE_MS = 60_000;
+const TIMEOUT_MS = 10 * 60_000;
+const MAX_CASES = 2000;
+const MAX_RECORD_BYTES = 8 * 1024 * 1024;
+const MENTION_RULE_NAME = 'Pet Crackers · Mention Safety';
+const MENTION_BLOCK_MESSAGE = 'Please use no more than 8 unique user or role mentions in one message.';
+const EXTRA_CODES = ['GUARD_PENDING', 'GUARD_CAPACITY', 'GUARD_CHANNEL_CONFLICT', 'GUARD_CHANNEL_CREATE_UNCERTAIN',
+  'GUARD_ACTION_FORBIDDEN', 'GUARD_SOURCE_INVALID', 'GUARD_MEMBER_UNAVAILABLE', 'GUARD_ROLE_HIERARCHY',
+  'GUARD_EXISTING_TIMEOUT', 'GUARD_ACTION_PENDING', 'GUARD_ACTION_ALREADY_USED', 'GUARD_TIMEOUT_UNCERTAIN',
+  'GUARD_AUTOMOD_UNAVAILABLE', 'GUARD_AUTOMOD_CONFLICT', 'GUARD_AUTOMOD_CREATE_UNCERTAIN'];
+const filename = dir => path.join(dir, 'server-guard.json');
+const queue = dir => dir + ':server-guard';
+const randomNonce = () => crypto.randomBytes(12).toString('hex');
+const timestamp = value => Number.isSafeInteger(value) && value >= 0 && value <= 8640000000000000;
+const nullableId = value => value === null || snowflake(value);
+const rejected = error => [400, 401, 403, 404, 405, 413, 415, 422, 429].includes(error?.status);
+const marker = (state, kind) => 'Pet Crackers server safety ' + state.installNonce + ' | ' + kind;
+
+function validateState(state, context) {
+  if (!object(state) || state.schema !== 1 || state.version !== VERSION || !snowflake(state.guildId) || !snowflake(state.botId) ||
+      !nonce(state.installNonce) || !timestamp(state.activatedAt) || !object(state.channels) || !object(state.attempted) ||
+      !Object.keys(CHANNELS).every(key => nullableId(state.channels[key]) && typeof state.attempted[key] === 'boolean' &&
+        (!state.channels[key] || state.attempted[key])) || Object.keys(state.channels).length !== 3 || Object.keys(state.attempted).length !== 3 ||
+      !object(state.panel) || !nullableId(state.panel.messageId) || !nonce(state.panel.nonce) || typeof state.panel.attempted !== 'boolean' ||
+      (state.panel.hash !== null && !/^[a-f0-9]{64}$/.test(state.panel.hash)) || !object(state.members) || !object(state.cases) ||
+      Object.keys(state.cases).length > MAX_CASES || Object.keys(state.members).length > MAX_CASES ||
+      (state.scanAfter !== null && !nonce(state.scanAfter))) throw problem('STATE_INVALID');
+  if (!object(state.mentionRule) || !['pending', 'owned', 'external'].includes(state.mentionRule.mode) ||
+      !nullableId(state.mentionRule.id) || typeof state.mentionRule.attempted !== 'boolean' ||
+      (state.mentionRule.mode !== 'pending' && !state.mentionRule.id) ||
+      (state.mentionRule.mode === 'pending' && state.mentionRule.id) ||
+      (state.mentionRule.mode === 'owned' && !state.mentionRule.attempted) ||
+      (state.mentionRule.mode === 'external' && state.mentionRule.attempted)) throw problem('STATE_INVALID');
+  if (state.guildId !== context.guild.id || state.botId !== context.botId) throw problem('GUILD_BINDING_CONFLICT');
+  for (const [userId, member] of Object.entries(state.members)) {
+    if (!snowflake(userId) || !object(member) || !snowflake(member.lastMessageId) || !nonce(member.caseId) ||
+        state.cases[member.caseId]?.userId !== userId) throw problem('STATE_INVALID');
+  }
+  for (const [id, record] of Object.entries(state.cases)) {
+    if (!nonce(id) || !object(record) || record.nonce !== id || record.guildId !== state.guildId || record.trapId !== state.channels.trap ||
+        !snowflake(record.userId) || !snowflake(record.firstMessageId) || !snowflake(record.lastMessageId) || !timestamp(record.createdAt) ||
+        !timestamp(record.lastAt) || !Number.isSafeInteger(record.count) || record.count < 1 || record.count > 1_000_000 ||
+        !['review', 'dismissed', 'timed_out', 'cleared', 'expired'].includes(record.stage) ||
+        !nullableId(record.messageId) || typeof record.messageAttempted !== 'boolean' || (record.messageId && !record.messageAttempted) ||
+        typeof record.unavailable !== 'boolean' || (record.unavailable && !record.messageId) || typeof record.timeoutAttempted !== 'boolean' ||
+        !nullableId(record.lastActorId) || !nullableId(record.lastInteractionId) ||
+        (record.timeoutUntil !== null && !timestamp(record.timeoutUntil)) ||
+        (record.timeoutActorId !== null && !snowflake(record.timeoutActorId)) ||
+        ![null, 'existing_timeout', 'uncertain', 'rejected'].includes(record.notice) ||
+        !Number.isSafeInteger(record.revision) || record.revision < 0 ||
+        (record.renderedRevision !== null && (!Number.isSafeInteger(record.renderedRevision) || record.renderedRevision < 0 || record.renderedRevision > record.revision))) throw problem('STATE_INVALID');
+    if (record.action !== null && (!object(record.action) || !['timeout', 'clear'].includes(record.action.kind) ||
+        !snowflake(record.action.actorId) || !snowflake(record.action.interactionId) || !timestamp(record.action.at) ||
+        !timestamp(record.action.until) || typeof record.action.attempted !== 'boolean')) throw problem('STATE_INVALID');
+    if (['timed_out', 'cleared', 'expired'].includes(record.stage) && (!timestamp(record.timeoutUntil) || !snowflake(record.timeoutActorId))) throw problem('STATE_INVALID');
+  }
+  return state;
+}
+async function bound(client, dir, initialize = false, options = {}) {
+  const context = await loadLayout(client, dir);
+  let state = await readJson(filename(dir), MAX_RECORD_BYTES);
+  if (!state) {
+    if (!initialize) throw problem('GUARD_PENDING');
+    state = { schema: 1, version: VERSION, guildId: context.guild.id, botId: context.botId,
+      installNonce: randomNonce(), activatedAt: now(options), channels: { category: null, trap: null, log: null },
+      attempted: { category: false, trap: false, log: false }, panel: { messageId: null, nonce: randomNonce(), attempted: false, hash: null },
+      mentionRule: { mode: 'pending', id: null, attempted: false }, members: {}, cases: {}, scanAfter: null };
+    await writeJson(filename(dir), state);
+  }
+  validateState(state, context);
+  return { ...context, state };
+}
+async function save(dir, state) { await writeJson(filename(dir), state); }
+function overwrites(guildId, botId, kind) {
+  return [
+    { id: guildId, type: OverwriteType.Role, allow: kind === 'log' ? 0n : READ | (kind === 'trap' ? P.SendMessages : 0n),
+      deny: kind === 'log' ? P.ViewChannel : THREADS | (kind === 'trap' ? WRITE & ~P.SendMessages : WRITE) },
+    { id: botId, type: OverwriteType.Member, allow: BOT, deny: 0n },
+  ];
+}
+function assertChannel(channel, context, kind) {
+  const { guild, botId, state } = context;
+  if (!channel || !snowflake(channel.id) || channel.guildId !== guild.id ||
+      channel.type !== (kind === 'category' ? ChannelType.GuildCategory : ChannelType.GuildText) ||
+      (kind !== 'category' && (channel.parentId !== state.channels.category || channel.topic !== marker(state, kind)))) throw problem('GUARD_CHANNEL_CONFLICT');
+  const wanted = overwrites(guild.id, botId, kind);
+  const current = channel.permissionOverwrites?.cache;
+  if (!current || current.size !== wanted.length) throw problem('GUARD_CHANNEL_CONFLICT');
+  for (const item of wanted) {
+    const actual = current.get(item.id);
+    if (!actual || actual.type !== item.type || actual.allow?.bitfield !== item.allow || actual.deny?.bitfield !== item.deny) throw problem('GUARD_CHANNEL_CONFLICT');
+  }
+  const visible = channel.permissionsFor(guild.roles.everyone)?.has(P.ViewChannel);
+  if (kind === 'log' ? visible !== false : visible !== true) throw problem('GUARD_CHANNEL_CONFLICT');
+  if (![P.ViewChannel, P.ReadMessageHistory, P.SendMessages].every(bit => channel.permissionsFor(guild.members.me)?.has(bit))) throw problem('MISSING_PERMISSIONS');
+  return channel;
+}
+async function freshChannels(context) {
+  const channels = await context.guild.channels.fetch();
+  if (!channels || typeof channels.values !== 'function') throw problem('GUARD_CHANNEL_CONFLICT');
+  for (const channel of channels.values()) if (!snowflake(channel?.id) || channel.guildId !== context.guild.id) throw problem('GUARD_CHANNEL_CONFLICT');
+  return channels;
+}
+async function ensureChannels(dir, context) {
+  const { guild, botId, state } = context;
+  const me = await guild.members.fetchMe({ force: true });
+  if (!me || me.id !== botId || ![P.ManageChannels, P.ManageRoles, P.ViewChannel, P.ReadMessageHistory, P.SendMessages,
+    P.AttachFiles, P.EmbedLinks, P.MentionEveryone, P.CreatePublicThreads, P.CreatePrivateThreads, P.SendMessagesInThreads].every(bit => me.permissions?.has(bit))) throw problem('MISSING_PERMISSIONS');
+  let channels = await freshChannels(context);
+  // Preflight every unsaved name before making any change. Never take over an
+  // existing channel merely because its name resembles the new safety area.
+  for (const kind of Object.keys(CHANNELS)) {
+    if (!state.channels[kind] && !state.attempted[kind] && [...channels.values()].some(channel => channel.name === CHANNELS[kind])) throw problem('GUARD_CHANNEL_CONFLICT');
+  }
+  for (const kind of Object.keys(CHANNELS)) {
+    if (state.channels[kind]) {
+      if (!channels.has(state.channels[kind])) throw problem('SAVED_CHANNEL_UNAVAILABLE');
+      assertChannel(channels.get(state.channels[kind]), context, kind);
+      continue;
+    }
+    const matches = [...channels.values()].filter(channel => kind === 'category' ? channel.name === CHANNELS[kind] : channel.topic === marker(state, kind));
+    if (matches.length > 1 || (matches.length && !state.attempted[kind])) throw problem('GUARD_CHANNEL_CONFLICT');
+    let channel = matches[0];
+    if (!channel) {
+      if (state.attempted[kind]) throw problem('GUARD_CHANNEL_CREATE_UNCERTAIN');
+      state.attempted[kind] = true;
+      await save(dir, state);
+      try {
+        channel = await guild.channels.create({ name: CHANNELS[kind],
+          type: kind === 'category' ? ChannelType.GuildCategory : ChannelType.GuildText,
+          ...(kind === 'category' ? {} : { parent: state.channels.category, topic: marker(state, kind), rateLimitPerUser: kind === 'trap' ? 60 : 0 }),
+          permissionOverwrites: overwrites(guild.id, botId, kind), reason: 'Requested Pet Crackers server safety area' });
+      } catch (error) {
+        if (rejected(error)) { state.attempted[kind] = false; await save(dir, state); }
+        throw error;
+      }
+    }
+    assertChannel(channel, context, kind);
+    state.channels[kind] = channel.id;
+    await save(dir, state);
+    channels = await freshChannels(context);
+  }
+  return channels;
+}
+async function getChannels(context) {
+  if (!Object.values(context.state.channels).every(snowflake)) throw problem('GUARD_PENDING');
+  const channels = await freshChannels(context);
+  for (const kind of Object.keys(CHANNELS)) {
+    if (!channels.has(context.state.channels[kind])) throw problem('SAVED_CHANNEL_UNAVAILABLE');
+    assertChannel(channels.get(context.state.channels[kind]), context, kind);
+  }
+  return { trap: channels.get(context.state.channels.trap), log: channels.get(context.state.channels.log) };
+}
+function exactMentionRule(rule, context) {
+  const metadata = rule?.triggerMetadata;
+  return rule && snowflake(rule.id) && rule.guild?.id === context.guild.id && rule.creatorId === context.botId &&
+    rule.name === MENTION_RULE_NAME && rule.eventType === AutoModerationRuleEventType.MessageSend &&
+    rule.triggerType === AutoModerationRuleTriggerType.MentionSpam && rule.enabled === true &&
+    metadata?.mentionTotalLimit === 8 && metadata.mentionRaidProtectionEnabled === false &&
+    ['keywordFilter', 'regexPatterns', 'presets', 'allowList'].every(key => Array.isArray(metadata[key]) && !metadata[key].length) &&
+    rule.exemptRoles?.size === 0 && rule.exemptChannels?.size === 0 && rule.actions?.length === 1 &&
+    rule.actions[0].type === AutoModerationActionType.BlockMessage && rule.actions[0].metadata?.customMessage === MENTION_BLOCK_MESSAGE &&
+    rule.actions[0].metadata.channelId == null && rule.actions[0].metadata.durationSeconds == null;
+}
+async function ensureMentionRule(dir, context) {
+  const { guild, botId, state } = context;
+  const me = await guild.members.fetchMe({ force: true });
+  // This optional native rule must not stop honeypot review when the bot lacks
+  // Manage Server. It never needs a privileged gateway intent or message text.
+  if (!me?.permissions?.has(P.ManageGuild) || !guild.autoModerationRules?.fetch) return 'permission_required';
+  const rules = await guild.autoModerationRules.fetch({ cache: false });
+  if (!rules || typeof rules.values !== 'function') throw problem('GUARD_AUTOMOD_UNAVAILABLE');
+  for (const rule of rules.values()) if (!snowflake(rule?.id) || rule.guild?.id !== guild.id) throw problem('GUARD_AUTOMOD_UNAVAILABLE');
+  const saved = state.mentionRule;
+  if (saved.id) {
+    const rule = rules.get(saved.id);
+    if (!rule) return saved.mode === 'owned' ? 'removed_by_staff' : 'external_rule_removed';
+    // Staff may rename, disable or tune the rule after installation. Observe
+    // that change without overwriting it or silently creating a replacement.
+    if (saved.mode === 'external') return rule.enabled ? 'existing_rule_preserved' : 'existing_rule_disabled';
+    return exactMentionRule(rule, context) ? 'active' : 'changed_by_staff';
+  }
+  const mentions = [...rules.values()].filter(rule => rule.triggerType === AutoModerationRuleTriggerType.MentionSpam);
+  if (mentions.length > 1) throw problem('GUARD_AUTOMOD_CONFLICT');
+  if (!saved.attempted && mentions.length) {
+    saved.id = mentions[0].id; saved.mode = 'external'; await save(dir, state);
+    return mentions[0].enabled ? 'existing_rule_preserved' : 'existing_rule_disabled';
+  }
+  const matches = [...rules.values()].filter(rule => rule.name === MENTION_RULE_NAME && rule.creatorId === botId);
+  let rule;
+  if (saved.attempted) {
+    if (matches.length > 1 || (matches.length && !exactMentionRule(matches[0], context))) throw problem('GUARD_AUTOMOD_CONFLICT');
+    rule = matches[0];
+    if (!rule) throw problem('GUARD_AUTOMOD_CREATE_UNCERTAIN');
+  } else {
+    if ([...rules.values()].some(item => item.name === MENTION_RULE_NAME)) throw problem('GUARD_AUTOMOD_CONFLICT');
+    saved.attempted = true;
+    await save(dir, state);
+    try {
+      rule = await guild.autoModerationRules.create({ name: MENTION_RULE_NAME,
+        eventType: AutoModerationRuleEventType.MessageSend, triggerType: AutoModerationRuleTriggerType.MentionSpam,
+        triggerMetadata: { mentionTotalLimit: 8, mentionRaidProtectionEnabled: false },
+        actions: [{ type: AutoModerationActionType.BlockMessage, metadata: { customMessage: MENTION_BLOCK_MESSAGE } }],
+        enabled: true, exemptRoles: [], exemptChannels: [], reason: 'Requested Pet Crackers mention-spam protection' });
+    } catch (error) {
+      if (rejected(error)) { saved.attempted = false; await save(dir, state); }
+      throw error;
+    }
+    if (!exactMentionRule(rule, context)) throw problem('GUARD_AUTOMOD_CONFLICT');
+  }
+  saved.id = rule.id; saved.mode = 'owned'; await save(dir, state);
+  return 'active';
+}
+async function panel(dir, context, trap, options) {
+  const { state, botId, layout } = context;
+  const payload = buildGuardPanel({ generalId: layout.channelIds.general, emojiIds: options.emojiIds });
+  const hash = crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+  let message = state.panel.messageId ? await fetchOwnedMessage(trap, state.panel.messageId, botId, [IDS.about])
+    : state.panel.attempted ? await findOwnedMessage(trap, botId, [IDS.about]) : null;
+  if (!message) {
+    if (state.panel.attempted) throw problem('MESSAGE_CREATE_UNCERTAIN');
+    state.panel.attempted = true;
+    await save(dir, state);
+    try { message = await trap.send({ ...payload, nonce: state.panel.nonce, enforceNonce: true }); }
+    catch (error) {
+      if (rejected(error)) { state.panel.attempted = false; await save(dir, state); }
+      throw error;
+    }
+    if (!isOwnedMessage(message, botId, [IDS.about])) throw problem('MESSAGE_CONFLICT');
+    state.panel.messageId = message.id;
+    state.panel.hash = hash;
+    await save(dir, state);
+    return { created: true };
+  }
+  if (!state.panel.messageId) { state.panel.messageId = message.id; await save(dir, state); }
+  if (state.panel.hash !== hash) {
+    const edited = await message.edit(payload);
+    if (edited?.id !== state.panel.messageId || !isOwnedMessage(edited, botId, [IDS.about])) throw problem('MESSAGE_CONFLICT');
+    state.panel.hash = hash;
+    await save(dir, state);
+    return { updated: true };
+  }
+  return {};
+}
+async function renderCase(dir, context, record, log, options) {
+  if (record.unavailable) return;
+  const ids = caseIds(record.nonce);
+  let message;
+  try {
+    message = record.messageId ? await fetchOwnedMessage(log, record.messageId, context.botId, ids)
+      : record.messageAttempted ? await findOwnedMessage(log, context.botId, ids) : null;
+  } catch (error) {
+    if (error.code === 'MESSAGE_UNAVAILABLE' && record.messageId) { record.unavailable = true; await save(dir, context.state); }
+    throw error;
+  }
+  if (message && !record.messageId) { record.messageId = message.id; await save(dir, context.state); }
+  const payload = buildGuardCase(record, { emojiIds: options.emojiIds });
+  if (!message) {
+    if (record.messageAttempted) throw problem('MESSAGE_CREATE_UNCERTAIN');
+    record.messageAttempted = true;
+    await save(dir, context.state);
+    try { message = await log.send({ ...payload, nonce: record.nonce, enforceNonce: true }); }
+    catch (error) {
+      if (rejected(error)) { record.messageAttempted = false; await save(dir, context.state); }
+      throw error;
+    }
+    if (!isOwnedMessage(message, context.botId, ids)) throw problem('MESSAGE_CONFLICT');
+    record.messageId = message.id;
+  } else if (record.renderedRevision !== record.revision) {
+    const updated = await message.edit(payload);
+    if (updated?.id !== record.messageId || !isOwnedMessage(updated, context.botId, ids)) throw problem('MESSAGE_CONFLICT');
+  }
+  if (!record.messageId) record.messageId = message.id;
+  record.renderedRevision = record.revision;
+  await save(dir, context.state);
+}
+function admin(member, guild) { return member?.id === guild.ownerId || member?.permissions?.has(P.Administrator) === true; }
+async function memberFor(context, id, moderate = false) {
+  const me = moderate ? await context.guild.members.fetchMe({ force: true }) : null;
+  const member = await context.guild.members.fetch({ user: id, force: true, cache: false });
+  if (!member || member.id !== id || member.guild?.id !== context.guild.id || member.user?.bot !== false) throw problem('GUARD_MEMBER_UNAVAILABLE');
+  if (moderate) {
+    if (admin(member, context.guild) || member.id === context.botId || member.moderatable === false) throw problem('GUARD_ACTION_FORBIDDEN');
+    if (!me || me.id !== context.botId || !me.permissions?.has(P.ModerateMembers)) throw problem('MISSING_PERMISSIONS');
+    if (typeof me.roles?.highest?.comparePositionTo !== 'function' || !member.roles?.highest || me.roles.highest.comparePositionTo(member.roles.highest) <= 0) throw problem('GUARD_ROLE_HIERARCHY');
+  }
+  return member;
+}
+function timeoutOf(member) {
+  const value = member.communicationDisabledUntilTimestamp;
+  if (value === null || value === undefined) return null;
+  if (!timestamp(value)) throw problem('GUARD_MEMBER_UNAVAILABLE');
+  return value;
+}
+function update(record) { record.revision++; }
+async function resumeAction(dir, context, record, options) {
+  const at = now(options);
+  if (!record.action) {
+    if (record.stage === 'timed_out' && record.timeoutUntil <= at) { record.stage = 'expired'; update(record); await save(dir, context.state); }
+    return;
+  }
+  const action = record.action;
+  // A fixed absolute deadline never becomes a new ten-minute punishment on retry.
+  if (action.until <= at) {
+    record.stage = 'expired'; record.timeoutUntil = action.until; record.timeoutActorId ||= action.actorId;
+    record.action = null; record.notice = null; update(record); await save(dir, context.state); return;
+  }
+  let member = await memberFor(context, record.userId, true);
+  const current = timeoutOf(member);
+  if (action.kind === 'timeout' && action.attempted && current === action.until) {
+    record.stage = 'timed_out'; record.timeoutUntil = action.until; record.timeoutActorId = action.actorId;
+    record.action = null; record.notice = null; update(record); await save(dir, context.state); return;
+  }
+  if (action.kind === 'clear' && (!current || current <= at)) {
+    record.stage = 'cleared'; record.action = null; record.notice = null; update(record); await save(dir, context.state); return;
+  }
+  if ((action.kind === 'timeout' && current && current > at) || (action.kind === 'clear' && current !== record.timeoutUntil)) {
+    record.action = null; record.notice = 'existing_timeout'; update(record); await save(dir, context.state); throw problem('GUARD_EXISTING_TIMEOUT');
+  }
+  if (action.attempted) {
+    record.notice = 'uncertain'; update(record); await save(dir, context.state); throw problem('GUARD_TIMEOUT_UNCERTAIN');
+  }
+  action.attempted = true;
+  await save(dir, context.state);
+  try { await member.disableCommunicationUntil(action.kind === 'timeout' ? action.until : null, 'Pet Crackers safety review by ' + action.actorId); }
+  catch (error) {
+    if (rejected(error)) {
+      record.action = null; record.notice = 'rejected';
+      if (action.kind === 'timeout') record.timeoutAttempted = false;
+      update(record); await save(dir, context.state);
+    }
+    throw error;
+  }
+  // Confirm using a fresh single-member REST response, never a cached optimistic
+  // member object. If this read fails, the persisted intent recovers next poll.
+  member = await memberFor(context, record.userId, true);
+  const after = timeoutOf(member);
+  if (action.kind === 'timeout' ? after !== action.until : after && after > at) {
+    record.notice = 'uncertain'; update(record); await save(dir, context.state); throw problem('GUARD_TIMEOUT_UNCERTAIN');
+  }
+  record.stage = action.kind === 'timeout' ? 'timed_out' : 'cleared';
+  if (action.kind === 'timeout') { record.timeoutUntil = action.until; record.timeoutActorId = action.actorId; }
+  record.action = null; record.notice = null; update(record); await save(dir, context.state);
+}
+async function provisionServerGuard(client, options = {}) {
+  const dir = dataDirectory(options);
+  const result = { status: 'pending', version: VERSION, created: false, updated: false };
+  try {
+    await lock(queue(dir), async () => {
+      const context = await bound(client, dir, true, options);
+      options = { ...options, emojiIds: options.emojiIds ?? await readEmojiIds(dir, context.guild) };
+      result.guildId = context.guild.id;
+      await ensureChannels(dir, context);
+      const channels = await getChannels(context);
+      try { result.mentionProtection = await ensureMentionRule(dir, context); }
+      catch (error) { result.mentionProtection = 'pending'; result.mentionProtectionCode = safeCode(error, EXTRA_CODES); }
+      try { Object.assign(result, await panel(dir, context, channels.trap, options)); }
+      catch (error) { result.code = safeCode(error, EXTRA_CODES); }
+      const ids = Object.keys(context.state.cases).sort();
+      const ordered = [...ids.filter(id => !context.state.scanAfter || id > context.state.scanAfter), ...ids.filter(id => context.state.scanAfter && id <= context.state.scanAfter)];
+      let attempts = 0;
+      for (const id of ordered.slice(0, 100)) {
+        const record = context.state.cases[id];
+        context.state.scanAfter = id;
+        if (!record.action && record.stage !== 'timed_out' && record.messageId && record.renderedRevision === record.revision) continue;
+        attempts++;
+        try {
+          if (!record.unavailable) {
+            if (record.action && record.messageId) await fetchOwnedMessage(channels.log, record.messageId, context.botId, caseIds(id));
+            let actionError;
+            try { await resumeAction(dir, context, record, options); }
+            catch (error) { actionError = error; }
+            await renderCase(dir, context, record, channels.log, options);
+            if (actionError) throw actionError;
+          }
+        } catch (error) { result.code ||= safeCode(error, EXTRA_CODES); }
+        if (attempts >= 5) break;
+      }
+      await save(dir, context.state);
+      if (!result.code) result.status = 'complete';
+    });
+  } catch (error) { result.code ||= safeCode(error, EXTRA_CODES); }
+  await writeJson(path.join(dir, 'server-guard-status.json'), { ...result, updatedAt: new Date(now(options)).toISOString() }).catch(() => {});
+  return result;
+}
+async function handleGuardMessage(message, options = {}) {
+  if (!message || !snowflake(message.id) || !snowflake(message.guildId) || !snowflake(message.author?.id) || message.author.bot !== false ||
+      message.webhookId || message.system || message.partial || ![MessageType.Default, MessageType.Reply].includes(message.type)) return false;
+  const at = now(options);
+  if (!timestamp(message.createdTimestamp) || message.createdTimestamp < at - 120_000 || message.createdTimestamp > at + 5000) return false;
+  const dir = dataDirectory(options);
+  const result = { handled: true, logged: false };
+  try {
+    // The local check avoids queueing ordinary community traffic behind guard I/O.
+    const initial = await bound(message.client, dir);
+    if (message.guildId !== initial.guild.id || message.channelId !== initial.state.channels.trap || message.createdTimestamp < initial.state.activatedAt) return false;
+    await lock(queue(dir), async () => {
+      const context = await bound(message.client, dir);
+      options = { ...options, emojiIds: options.emojiIds ?? await readEmojiIds(dir, context.guild) };
+      const { state } = context;
+      if (message.channelId !== state.channels.trap || message.guildId !== state.guildId) return;
+      const previous = state.members[message.author.id];
+      if (previous && BigInt(message.id) <= BigInt(previous.lastMessageId)) return;
+      const member = await memberFor(context, message.author.id);
+      if (admin(member, context.guild)) return;
+      const channels = await getChannels(context);
+      let record = previous && state.cases[previous.caseId];
+      if (!record || record.createdAt + COALESCE_MS <= at || record.stage !== 'review' || record.action || record.unavailable) {
+        if (Object.keys(state.cases).length >= MAX_CASES || (!previous && Object.keys(state.members).length >= MAX_CASES)) throw problem('GUARD_CAPACITY');
+        const id = randomNonce();
+        record = { nonce: id, guildId: state.guildId, trapId: state.channels.trap, userId: message.author.id,
+          firstMessageId: message.id, lastMessageId: message.id, createdAt: at, lastAt: at, count: 1, stage: 'review',
+          messageId: null, messageAttempted: false, unavailable: false, timeoutAttempted: false, timeoutUntil: null,
+          timeoutActorId: null, lastActorId: null, lastInteractionId: null, action: null, notice: null, revision: 0, renderedRevision: null };
+        state.cases[id] = record;
+      } else {
+        record.lastMessageId = message.id; record.lastAt = at; record.count = Math.min(1_000_000, record.count + 1); update(record);
+      }
+      state.members[message.author.id] = { lastMessageId: message.id, caseId: record.nonce };
+      await save(dir, state);
+      await renderCase(dir, context, record, channels.log, options);
+      result.logged = true;
+      result.caseId = record.nonce;
+    });
+  } catch (error) { result.code = safeCode(error, EXTRA_CODES); }
+  return result;
+}
+async function answer(interaction, value) {
+  const payload = typeof value === 'string' ? buildGuardStatus(value) : value;
+  if (interaction.deferred) { payload.flags = MessageFlags.IsComponentsV2; await interaction.editReply(payload); }
+  else await interaction.reply(payload);
+}
+async function handleGuardInteraction(interaction, options = {}) {
+  const id = interaction?.customId;
+  if (!interaction?.isButton?.() || typeof id !== 'string' || !id.startsWith('pc:guard:') ||
+      ![interaction.id, interaction.guildId, interaction.channelId, interaction.user?.id].every(snowflake)) return false;
+  const dir = dataDirectory(options);
+  const acknowledgement = interaction.deferReply({ flags: MessageFlags.Ephemeral }).then(() => null, error => error);
+  try {
+    await lock(queue(dir), async () => {
+      const ackError = await acknowledgement;
+      if (ackError) throw ackError;
+      const context = await bound(interaction.client, dir);
+      options = { ...options, emojiIds: options.emojiIds ?? await readEmojiIds(dir, context.guild) };
+      const { state, guild, botId } = context;
+      if (interaction.guildId !== guild.id) throw problem('GUARD_SOURCE_INVALID');
+      if (id === IDS.about) {
+        if (interaction.channelId !== state.channels.trap || interaction.message?.id !== state.panel.messageId || !isOwnedMessage(interaction.message, botId, [IDS.about])) throw problem('GUARD_SOURCE_INVALID');
+        await answer(interaction, buildGuardHelp(options)); return;
+      }
+      if (interaction.user.id !== guild.ownerId && interaction.memberPermissions?.has(P.Administrator) !== true) throw problem('GUARD_ACTION_FORBIDDEN');
+      let action;
+      for (const [name, prefix] of [['dismiss', IDS.dismiss], ['timeout', IDS.timeout], ['clear', IDS.clear]]) if (id.startsWith(prefix) && nonce(id.slice(prefix.length))) action = { name, caseId: id.slice(prefix.length) };
+      const record = action && state.cases[action.caseId];
+      if (!record || record.unavailable || interaction.channelId !== state.channels.log || interaction.message?.id !== record.messageId ||
+          !isOwnedMessage(interaction.message, botId, caseIds(record.nonce))) throw problem('GUARD_SOURCE_INVALID');
+      const channels = await getChannels(context);
+      await fetchOwnedMessage(channels.log, record.messageId, botId, caseIds(record.nonce));
+      if (record.lastInteractionId && BigInt(interaction.id) <= BigInt(record.lastInteractionId)) { await answer(interaction, 'This review action was already handled.'); return; }
+      if (record.action) throw problem('GUARD_ACTION_PENDING');
+      const at = now(options);
+      if (action.name === 'dismiss') {
+        if (record.stage !== 'review') throw problem('GUARD_ACTION_ALREADY_USED');
+        record.stage = 'dismissed'; record.notice = null;
+      } else if (action.name === 'timeout') {
+        if (record.stage !== 'review' || record.timeoutAttempted) throw problem('GUARD_ACTION_ALREADY_USED');
+        // Verify that this would not replace another moderator's active timeout.
+        const member = await memberFor(context, record.userId, true);
+        if ((timeoutOf(member) || 0) > at) throw problem('GUARD_EXISTING_TIMEOUT');
+        record.timeoutAttempted = true;
+        // Whole-second precision keeps the ownership comparison stable across
+        // Discord's timestamp serialization, without extending the duration.
+        record.action = { kind: 'timeout', actorId: interaction.user.id, interactionId: interaction.id, at,
+          until: Math.floor((at + TIMEOUT_MS) / 1000) * 1000, attempted: false };
+      } else {
+        if (record.stage !== 'timed_out' || !record.timeoutUntil || record.timeoutUntil <= at) throw problem('GUARD_ACTION_ALREADY_USED');
+        const member = await memberFor(context, record.userId, true);
+        if (timeoutOf(member) !== record.timeoutUntil) throw problem('GUARD_EXISTING_TIMEOUT');
+        record.action = { kind: 'clear', actorId: interaction.user.id, interactionId: interaction.id, at, until: record.timeoutUntil, attempted: false };
+      }
+      record.lastActorId = interaction.user.id; record.lastInteractionId = interaction.id; update(record);
+      await save(dir, state);
+      let actionError;
+      try { await resumeAction(dir, context, record, options); }
+      catch (error) { actionError = error; }
+      await renderCase(dir, context, record, channels.log, options);
+      if (actionError) throw actionError;
+      await answer(interaction, action.name === 'dismiss' ? 'Case dismissed. No moderation action was applied.'
+        : action.name === 'timeout' ? 'The fixed ten-minute timeout has been confirmed.' : 'This case’s timeout has been cleared.');
+    });
+  } catch (error) {
+    const code = safeCode(error, EXTRA_CODES);
+    const wording = code === 'GUARD_ACTION_FORBIDDEN' ? 'Only server administrators can review safety cases. Owners and administrators cannot be timed out.'
+      : code === 'GUARD_EXISTING_TIMEOUT' ? 'A different timeout is active or this case’s timeout has changed. It has not been overwritten or cleared.'
+      : code === 'GUARD_ACTION_ALREADY_USED' ? 'This action is no longer available for this case.'
+      : ['GUARD_ACTION_PENDING', 'GUARD_TIMEOUT_UNCERTAIN'].includes(code) ? 'The saved action is being checked. Its expiry will not be extended and the timeout will not be sent again.'
+      : 'This action could not finish. The saved case is preserved for review. (' + code + ')';
+    await answer(interaction, wording).catch(() => {});
+  }
+  return true;
+}
+
+module.exports = { provisionServerGuard, handleGuardMessage, handleGuardInteraction };

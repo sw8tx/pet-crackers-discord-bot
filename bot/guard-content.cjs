@@ -1,0 +1,70 @@
+'use strict';
+
+const { ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags, SeparatorBuilder, TextDisplayBuilder } = require('discord.js');
+const { icon, emoji, brandedHeader } = require('./community-theme.cjs');
+
+const GUARD_VERSION = 'pet-crackers-guard-1';
+const GUARD_IDS = Object.freeze({ about: 'pc:guard:about', dismiss: 'pc:guard:dismiss:', timeout: 'pc:guard:timeout:', clear: 'pc:guard:clear:' });
+const text = content => new TextDisplayBuilder().setContent(content);
+const separator = () => new SeparatorBuilder().setDivider(true);
+function button(id, label, style, symbol, disabled = false) {
+  return new ButtonBuilder().setCustomId(id).setLabel(label).setStyle(style).setEmoji(symbol).setDisabled(disabled);
+}
+function message(components, ephemeral = false) {
+  return { flags: MessageFlags.IsComponentsV2 | (ephemeral ? MessageFlags.Ephemeral : 0),
+    components: components.map(component => component.toJSON()), allowedMentions: { parse: [], repliedUser: false } };
+}
+function caseIds(id) {
+  if (typeof id !== 'string' || !/^[a-f0-9]{24}$/.test(id)) throw new TypeError('Invalid guard case.');
+  return [GUARD_IDS.dismiss + id, GUARD_IDS.timeout + id, GUARD_IDS.clear + id];
+}
+function buildGuardPanel({ generalId, emojiIds = {} } = {}) {
+  const channel = /^[0-9]{16,22}$/.test(generalId || '') ? `<#${generalId}>` : '**#general**';
+  return message([
+    brandedHeader(`## ${icon(emojiIds, 'pc_shield', '🛡️')} Server Safety · Do Not Interact`,
+      '**Please do not post in this channel.**\nThis clearly marked honeypot helps the team spot unwanted automated activity.', 'pc_shield'),
+    text(`🐾 **Looking for the community?**\nHead to ${channel} to chat. You do not need to type here to join, verify or receive rewards.\n\n`
+      + '🔎 **What happens here?**\nA post creates a private staff review with the account, message link and time. Message text and attachments are not copied.'),
+    separator(),
+    new ActionRowBuilder().addComponents(button(GUARD_IDS.about, 'How Safety Works', ButtonStyle.Secondary, emoji(emojiIds, 'pc_shield', '🛡️'))),
+    text('-# A honeypot signal is not proof of wrongdoing. No automatic bans, kicks or timeouts are applied.'),
+  ]);
+}
+function buildGuardHelp({ emojiIds = {} } = {}) {
+  return message([
+    text(`## ${icon(emojiIds, 'pc_shield', '🛡️')} A Calm, Safer Community`),
+    text('This is a security test channel, not a verification step. Please use the regular community channels.\n\n'
+      + 'Posting here sends metadata to a private administrator review. Staff can dismiss an accidental post or choose a ten-minute timeout after reviewing it. '
+      + 'The bot does not automatically punish anyone for a honeypot post.\n\n'
+      + 'Never share account passwords, bot tokens or recovery codes. Use the existing support channels if you need help.'),
+  ], true);
+}
+function buildGuardCase(record, { emojiIds = {} } = {}) {
+  caseIds(record.nonce);
+  const names = { review: '🕓 Needs review', dismissed: '✅ Dismissed', timed_out: '⏳ Timed out', cleared: '🔓 Timeout cleared', expired: '🌙 Timeout expired' };
+  const url = `https://discord.com/channels/${record.guildId}/${record.trapId}/${record.firstMessageId}`;
+  const pending = !!record.action;
+  const components = [
+    text(`## ${icon(emojiIds, 'pc_shield', '🛡️')} Honeypot Review`),
+    text(`**Account:** <@${record.userId}>\n**Status:** ${pending ? '⏳ Checking a moderation action' : names[record.stage]}\n`
+      + `**Detected:** <t:${Math.floor(record.createdAt / 1000)}:f>\n**Posts in this case:** ${record.count}\n[View first post](${url})`),
+    separator(),
+    text('Review the context before taking action. A mistaken click or post is possible; this signal alone does not establish abuse.'),
+  ];
+  if (record.timeoutUntil) components.push(text(`**Recorded timeout end:** <t:${Math.floor(record.timeoutUntil / 1000)}:f>`));
+  if (record.lastActorId) components.push(text(`**Last reviewer:** <@${record.lastActorId}>`));
+  if (record.notice) components.push(text({
+    existing_timeout: 'Another timeout is active. This case will not replace or clear it.',
+    uncertain: 'The result is uncertain. The bot is checking the fixed expiry and will not repeat or extend the timeout.',
+    rejected: 'Discord rejected the action. Review the current permissions and try again if appropriate.',
+  }[record.notice]));
+  components.push(separator(), new ActionRowBuilder().addComponents(
+    button(GUARD_IDS.dismiss + record.nonce, 'Dismiss', ButtonStyle.Secondary, emoji(emojiIds, 'pc_check', '✅'), pending || record.stage !== 'review'),
+    button(GUARD_IDS.timeout + record.nonce, 'Timeout 10 min', ButtonStyle.Danger, emoji(emojiIds, 'pc_alert', '⏳'), pending || record.stage !== 'review' || record.timeoutAttempted),
+    button(GUARD_IDS.clear + record.nonce, 'Clear Timeout', ButtonStyle.Secondary, emoji(emojiIds, 'pc_key', '🔓'), pending || record.stage !== 'timed_out'),
+  ), text('-# Administrator review only · Metadata only · No automatic punishment'));
+  return message(components);
+}
+function buildGuardStatus(value) { return message([text(value)], true); }
+
+module.exports = { GUARD_VERSION, GUARD_IDS, caseIds, buildGuardPanel, buildGuardHelp, buildGuardCase, buildGuardStatus };

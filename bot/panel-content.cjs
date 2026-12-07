@@ -16,6 +16,7 @@ const HEADER_URLS = Object.freeze(Object.fromEntries(TOPICS.filter(topic => topi
 const ACCENT = 0xA97BFF;
 
 function isSnowflake(value) { return typeof value === 'string' && /^[0-9]{16,22}$/.test(value); }
+function validGameUrl(value) { return typeof value === 'string' && /^https:\/\/www\.roblox\.com\/games\/[1-9][0-9]{0,15}$/.test(value); }
 function channel(channels, key) { return isSnowflake(channels[key]) ? `<#${channels[key]}>` : `**#${key}**`; }
 function icon(emojiIds, name, fallback) {
   return isSnowflake(emojiIds[name]) ? `<:${name}:${emojiIds[name]}>` : fallback;
@@ -37,14 +38,14 @@ function message(components, ephemeral = false) {
   };
 }
 
-function buildWelcomePanel({ channels = {}, emojiIds = {}, bannerUrl = BANNER_URL } = {}) {
+function buildWelcomePanel({ channels = {}, emojiIds = {}, bannerUrl = BANNER_URL, gameUrl } = {}) {
   const heading = new SectionBuilder()
     .addTextDisplayComponents(text(`## ${icon(emojiIds, 'pc_book', '📖')} Welcome to Pet Crackers`))
     .setButtonAccessory(button('visit_game', 'Visit Game', ButtonStyle.Secondary, 'pc_paw', '🐾', emojiIds));
   const introduction = [
     'Welcome to the official **Pet Crackers** community!',
     'Meet your fellow players, follow development, and get ready for launch.',
-    `-# ${icon(emojiIds, 'pc_paw', '🐾')} Game status · Coming soon`,
+    `-# ${icon(emojiIds, 'pc_paw', '🐾')} Game status · ${validGameUrl(gameUrl) ? 'Roblox page connected' : 'Coming soon'}`,
   ].join('\n');
   const guide = [
     `${icon(emojiIds, 'pc_bell', '🔔')} **News & previews**\n${channel(channels, 'announcements')} · ${channel(channels, 'updates')}`,
@@ -89,11 +90,17 @@ function infoCard(topic, title, body, footer) {
   return message([card], true);
 }
 
-function buildInfoReply(topic, { channels = {}, emojiIds = {} } = {}) {
+function buildInfoReply(topic, { channels = {}, emojiIds = {}, gameUrl } = {}) {
   const e = (name, fallback) => icon(emojiIds, name, fallback);
   const c = key => channel(channels, key);
   switch (topic) {
     case 'visit_game':
+      if (validGameUrl(gameUrl)) return message([
+        text('## ' + e('pc_paw', '🐾') + ' Visit Pet Crackers'),
+        text('Open the connected experience on Roblox.'),
+        new ActionRowBuilder().addComponents(new ButtonBuilder().setStyle(ButtonStyle.Link)
+          .setLabel('Open Game').setURL(gameUrl).setEmoji('🐾')),
+      ], true);
       return { content: 'Game will be available soon.', flags: MessageFlags.Ephemeral, allowedMentions: { parse: [], repliedUser: false } };
     case 'rules':
       return infoCard('rules', `${e('pc_book', '📖')} Server Rules`, [
@@ -120,7 +127,7 @@ function buildInfoReply(topic, { channels = {}, emojiIds = {} } = {}) {
       return infoCard('boosters', `${e('pc_star', '⭐')} Booster Perks`, [
         '**Thank you for supporting Pet Crackers!**',
         `${e('pc_crown', '👑')} **Custom Role**\nRequest your own role name and colour, subject to staff approval.`,
-        `${e('pc_ticket', '🎟️')} **Priority Support**\nA priority place in the support queue when the ticket system opens.`,
+        `${e('pc_ticket', '🎟️')} **Priority Support Requests**\nOpen a private ticket in ${c('support')} and mention your booster status. The team reviews priority requests manually.`,
         `${e('pc_heart', '💜')} **Supporter Recognition**\nStand out with the server booster badge.`,
         `${e('pc_gift', '🎁')} **In-game Extras · Planned**\nA supporter title and cosmetic reward are planned for launch.`,
         `To request your custom role, contact the team in ${c('support')}.`,
@@ -136,21 +143,20 @@ function buildInfoReply(topic, { channels = {}, emojiIds = {} } = {}) {
       return infoCard('links', `${e('pc_mail', '🔗')} Official Links`, [
         'All of our official pages will live right here.',
         '🎵 **TikTok:** Placeholder\n▶️ **YouTube:** Placeholder\n🧩 **Roblox Group:** Placeholder',
-        `${e('pc_paw', '🐾')} **Game:** Coming soon`,
+        `${e('pc_paw', '🐾')} **Game:** ${validGameUrl(gameUrl) ? '[Open on Roblox](' + gameUrl + ')' : 'Coming soon'}`,
       ].join('\n\n'), 'Official links will be added when they are ready.');
     case 'codes':
       return infoCard('codes', `${e('pc_ticket', '🎟️')} Game Codes`, [
-        `${e('pc_gift', '🎁')} **A little bonus for your next adventure.**\nOfficial reward codes will be posted in ${c('codes')}.`,
-        `${e('pc_bell', '🔔')} **Where to find them**\nFollow the codes channel for launch rewards and future milestones.`,
-        `${e('pc_book', '📖')} **How to redeem**\nEach code post will explain the reward, how to redeem it, and its expiry date if there is one.`,
-        '**No game codes are available yet.** Game will be available soon.',
-      ].join('\n\n'), 'All official codes will be shared in the codes channel.');
+        `${e('pc_gift', '🎁')} **Team-listed rewards**\nOpen **Active Codes** in ${c('codes')} to find codes published by the team. If none are listed, check back after an announcement.`,
+        `${e('pc_bell', '🔔')} **Read the code card**\nEach card shows the reward description and a known expiry date when supplied. Expired and withdrawn codes are labelled clearly.`,
+        `${e('pc_book', '📖')} **How to redeem**\nCopy the code and follow the game's redemption instructions once the game is available. The bot lists codes; it does not redeem them or grant items.`,
+      ].join('\n\n'), 'Listed codes are supplied by administrators. In-game validity and redemption are controlled by the game.');
     case 'giveaways':
       return infoCard('giveaways', `${e('pc_gift', '🎁')} Giveaways`, [
-        `**How to join**\n${e('pc_paw', '🐾')} Open an official post in ${c('giveaways')}.\n${e('pc_book', '📖')} Read the prize, entry requirements and closing time.\n${e('pc_check', '✅')} Press the entry button and follow that post's instructions.\n${e('pc_trophy', '🏆')} Check the winner announcement for claim details.`,
-        `**Want to host one?**\n${e('pc_ticket', '🎟️')} Contact staff in ${c('support')} with your prize, number of winners and proposed duration. The team will review and publish approved community giveaways.`,
+        `**How to join**\n${e('pc_paw', '🐾')} Open **Active Giveaways** in ${c('giveaways')}.\n${e('pc_book', '📖')} Read the prize and closing time.\n${e('pc_check', '✅')} Choose **Enter Giveaway** to enter, or **Leave** before it ends.\n${e('pc_trophy', '🏆')} Winners are drawn automatically and shown on the same card.`,
+        `**Want to host one?**\n${e('pc_crown', '👑')} Administrators can use **Create Giveaway** for a duration of **10 minutes to 7 days** and **1–10 winners**. Members can propose a prize through a ticket in ${c('support')}.`,
         `${e('pc_shield', '🛡️')} Prizes are free to claim. We never need your password.`,
-      ].join('\n\n'), 'Entries open when an official giveaway is posted.');
+      ].join('\n\n'), 'One free entry per member. Staff confirm eligibility and arrange prizes; the bot does not grant game items.');
     default:
       throw new RangeError('Unknown community panel topic.');
   }

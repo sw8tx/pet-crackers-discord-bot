@@ -47,7 +47,7 @@ Keep `level-roles.json` and status outside code versions. Never discard corrupt 
 
 The user explicitly requested one public English welcome/rules panel and button replies. `bot/community-panel.cjs` may publish that panel in the existing layout's saved `rules` channel. The layout provisioner's no-message rule still applies to that separate module. Never post this panel to every guild or choose a new channel based only on its name.
 
-`bot/panel-content.cjs` contains pure Components V2 payload builders and all English information text. Keep the Visit Game response exactly `Game will be available soon.` until the user supplies a real game link. Social URLs remain placeholders; levels, launch rewards and ticket applications must not be presented as active systems before those systems are implemented. The user has specified the Bug Reports workflow and, subsequently, Tester and Content Creator applications below. General support and account appeals remain separate future workflows.
+`bot/panel-content.cjs` contains pure Components V2 payload builders and all English information text. Keep the Visit Game response exactly `Game will be available soon.` until the user supplies a real game link through chat or the explicit administrator Connect Game form. Social URLs remain placeholders; launch rewards must not be presented as active before implemented. The user has specified Bug Reports, Tester/Content Creator applications and, in the later server-wide request below, general support and appeals.
 
 Keep the top-right button accessory, banner, channel references and 3+4 button rows. Components V2 messages need `IsComponentsV2` and must not mix in legacy content or embeds. Private replies are deferred ephemerally; edit replies must not attempt to change the Ephemeral flag. Use a persistent InteractionCreate handler so buttons survive process restarts.
 
@@ -88,7 +88,7 @@ Reopening uses the same private channel and reserves the opener's active slot at
 
 ## Community extensions: applications, XP and suggestions
 
-The user's explicit request to implement the recommended Discord additions authorizes Tester applications, Content Creator applications, real XP with the seven milestone roles, and public suggestions with voting and administrator statuses. This scope does not include unrelated game work, generic support/account appeals, private messages, or automatically hosted giveaways.
+The user's explicit request to implement the recommended Discord additions authorized Tester applications, Content Creator applications, real XP with the seven milestone roles, and public suggestions with voting and administrator statuses. The subsequent broader request below additionally authorizes the member hub, general support, honeypot, administrator-created giveaways, real public game statistics and server health. Unrelated game changes and private messages remain outside these implementations.
 
 Use the existing saved `support` and `suggestions` channel IDs. `community-core.cjs` supplies bounded state reads, atomic writes, serialization, exact bot-owned message validation and public-panel recovery. The panel state files are `applications-panel.json` and `suggestions-panel.json`; feature indexes and records stay separate. Panels must remain flat English Components V2, update in place, respect manual deletion and reconcile unknown POST results. No new public-channel sprawl, no reset of corrupt state and no guessing a guild or role from incomplete evidence.
 
@@ -99,3 +99,55 @@ Use the existing saved `support` and `suggestions` channel IDs. `community-core.
 `suggestions.cjs` and `suggestion-content.cjs` own `pc:suggest:` interactions. Native forms clearly announce that submissions are public. Persist unique idea identifiers before publishing. One vote per member, allowing toggle/switch; only administrators may set Under Review, Planned, Added or Declined. Added/Declined close voting. Enforce a ten-minute submission cooldown and at most three unresolved suggestions per person. Serialize durable vote/status mutations before editing the verified idea card. Do not resurrect manually deleted cards or mutate human messages.
 
 Keep core binding/deduplication, real-SDK component and modal serialization, application privacy/review/recovery, XP/cooldown/role recovery and suggestions vote/status tests passing. All feature setup/retry work follows bot-ready and must not change the launcher, token persistence or lifecycle IPC protocol.
+
+## Expanded server work: roles, protection, live data and V2 systems
+
+The user explicitly requested one hour of work on the server, roles, honeypots, systems, V2, in-game live stats, UI and emojis. This authorizes implementation and normal automatic publication of the following systems within this same Pet Crackers project. Keep the existing launcher and saved token unchanged; publication still does not establish that the user's Windows instance received the release.
+
+`community-theme.cjs` reuses the 25 already imported icons, validating the manifest, saved hashes, exact live names, guild and unrestricted availability. Use Unicode fallback when artwork is missing. Only controlled UI strings may use custom icons; do not expand arbitrary user text or change its length limits. Small native V2 thumbnail sections use the existing immutable transparent icon assets. Preserve the user's old main rules banner and flat layout.
+
+### Member hub and role safety
+
+`member-hub.cjs` and `member-hub-content.cjs` own `pc:member:` in the saved welcome channel. Create/reuse eight decorative zero-permission roles: Community Member; Game Updates, Giveaway Ping, Playtest Ping, Event Ping; PC Player, Mobile Player and Console Player. Names must be unique, roles unmanaged and below the bot. Before automatic assignment, also inspect authoritative channel overwrites: zero base permissions do not prove a role has no additional access. Do not assign roles with nonzero allow or deny overwrites as decorative rewards/preferences. Apply the same safety principle to application and level assignments.
+
+Role selection is an explicit complete choice among the seven optional roles, with zero choices allowed. Never remove unrelated roles. Rule acknowledgement grants only the Community Member badge; it is not verification or an access gate. Persist a user's intended assignment before singular idempotent API writes, serialize per user, reject replayed/older choices and reconcile fresh membership. Saved role IDs, manual changes and removals are authoritative. Bound private picker forms to person, guild, channel, source, nonce and 15-minute expiry. Pending consented role changes must retry even if the public panel is manually deleted.
+
+### General support
+
+`support-desk.cjs` and `support-content.cjs` own `pc:support:` in the saved support channel alongside applications. Native selection opens a General Help, Player Report, Appeal or Partnership form directly. Form fields are subject, details and optional Roblox username; attachments are uploaded into the resulting private channel, not claimed as a modal feature. Use an owned private Support Tickets category and exact opener/bot/everyone overwrites. Only implicit server administrators also see tickets; never guess a team-role name.
+
+Enforce one active general support ticket per person separately from bugs and applications. Persist active reservations, creation identifiers and intent before channel/message/permission writes. Reconcile uncertain results and preserve manual deletions. Only administrators may claim; only the assigned administrator may release. The opener or administrator can close and reopen the same channel, atomically reserving the active slot before restoring write access. Keep messages and attachments, no deletion or automatic chat export. Panel loss must not disable verified private ticket actions or recovery.
+
+### Giveaways
+
+`giveaways.cjs` and `giveaway-content.cjs` own `pc:giveaway:` in the saved giveaways channel. Only administrators may create, end early or cancel with a reason. Durations are 10 minutes–7 days, winners 1–10, at most ten active giveaways and a one-minute host cooldown. Native forms are actor/source/nonce/expiry bound. Use distinct Enter and Leave actions, one entry per human, closed deadline checks and no pings/DMs.
+
+Use cryptographic random selection without replacement and persist winners once before rendering results. Retries or restarts must never redraw, extend deadlines or blindly duplicate public messages. Periodically finish bounded due giveaways independently from the hub panel. Deleted pending cards are not permission to republish. Staff handles eligibility and prize delivery; do not promise or automate unimplemented game rewards.
+
+### Honeypot and native mention protection
+
+`server-guard.cjs` and `guard-content.cjs` own `pc:guard:`. Create only the explicitly marked do-not-interact channel and private security-log under an owned Server Safety category. No deceptive rewards or verification bait. The trap uses a 60-second slowmode and prevents attachments, embeds, mass mentions and threads for normal members. Record only fresh human message metadata and links, never content or attachment URLs. Ignore bots/webhooks/system messages/owner/administrators and coalesce repeated member hits for a minute.
+
+A hit is only a private review case. No automatic punishment. Runtime-authorized administrators may dismiss or explicitly request ten minutes of timeout after fresh permissions, target hierarchy and current moderation checks. Save the original absolute expiry and attempted intent before PATCH; do not extend on retry. Only reconcile matching expiry as owned if the bot already attempted the write. Clear only a still-identical timeout owned by that case. Existing staff moderation remains intact.
+
+When Manage Guild is available, the optional native MentionSpam AutoMod rule blocks messages exceeding eight unique user/role mentions. It has no automatic timeout or content-forwarding action. Preserve preexisting rules and subsequent staff changes, disablement or deletion; reconcile uncertain creates against exact bot-owned configuration. Optional AutoMod failure must not block honeypot setup. No privileged gateway intent is added.
+
+### Team-listed game codes
+
+The user's prior explicit Game Codes request and current broad server/system expansion authorize `game-codes.cjs` and `game-code-content.cjs` in the saved codes channel, with `pc:codes:` IDs. Show an honest empty state until administrators explicitly publish real entries through Add Code. Use source/actor/nonce-bound native forms; code is ASCII letters/digits/underscore/hyphen, at most 40 characters. Preserve exact submitted case for redemption and use a separate case-insensitive key only to prevent duplicates. Reward description is at most 250 characters; optional duration is 1–365 days from creation. Permit at most 25 active and 1,000 retained entries. Do not fetch arbitrary submitted URLs.
+
+Each bot-owned public card contains the team-listed code, reward description, author and optional absolute expiry. Use Listed, Expired and Withdrawn accurately; Listed is not proof of game validity. Only administrators may publish or withdraw, with a reason for withdrawal. Persist state and exact message identity before sending/editing, reconcile unknown writes and respect manual deletion. Expiration and pending delivery retry in bounded batches independently of the hub panel. No fabricated codes, external redemption, DMs, item grants or guarantees; users redeem inside the real game according to its instructions.
+
+### Public Roblox statistics
+
+`game-stats.cjs` and `game-stats-content.cjs` own `pc:stats:` in saved updates. An administrator's Connect Game form accepts only a public Roblox games URL or positive Place ID, validates it through the allowlisted official universe resolver and games API, then stores the exact verified binding. No Roblox cookies/keys, arbitrary URL fetching, redirects or mock live numbers. Preserve the current configuration when validation fails and reject stale configuration forms. Do not choose an unrelated game to populate an empty panel.
+
+During this work the user explicitly confirmed that the Roblox link/Place ID does not exist yet. Keep the public unconfigured state as a clean Coming Soon announcement, with no error-like connection warning or invented metrics. The administrator control remains ready for the future actual game; do not ask for a presently nonexistent ID again.
+
+Fetch playing, visits, favorite count and server capacity about every 120 seconds, with shared manual/automatic cache, bounded response/time and failure backoff. Preserve last successful values, clearly mark them stale and show Unavailable when a field is absent. Other gameplay counters require real Studio integration, which is not present. Read the verified saved configuration for Visit Game in existing rules/bug panels; leave the exact original placeholder when unconfigured. A surviving panel with missing data is not a blank new configuration.
+
+### Private runtime health
+
+`server-health.cjs` and `server-health-content.cjs` own only guild-scoped `/server-status` and `pc:health:`. Use exact registration/recovery without bulk-setting commands, preserve staff edits/deletion, and enforce administrator authorization at runtime. Render only allowlisted bounded feature status projections and a launcher report matching process.pid and process.ppid. Never display PIDs, file paths, raw errors, tokens, private form data or chat logs. Missing/corrupt states and timestamps stay explicit. A bound private Refresh updates the same view for 15 minutes.
+
+All seven modules run after bot-ready and have independent recurring recovery. Store records, nonces, selections and status outside code versions. Test meaningful real-SDK UI constraints, privacy, authorization, duplicate events, uncertain responses and restart recovery before publication. Keep the three standard intents and `rest.retries: 0`.
