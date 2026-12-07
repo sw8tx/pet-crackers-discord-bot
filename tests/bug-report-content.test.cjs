@@ -8,7 +8,7 @@ const {
 } = require('../bot/node_modules/discord.js');
 const {
   buildBugReportPanel, buildBugReportModal, buildBugReportTicket,
-  buildReportingTips, buildBugReportStatus,
+  buildBugReportActionModal, buildReportingTips, buildBugReportStatus, BUG_REPORT_VERSION, TICKET_UI_VERSION,
 } = require('../bot/bug-report-content.cjs');
 
 const NONCE = 'a'.repeat(24);
@@ -79,6 +79,25 @@ test('real SDK modal resolution exposes only the selected file as an Attachment 
   assert.equal(new ModalSubmitFields([empty]).getUploadedFiles('files', false), null);
 });
 
+test('follow-up forms serialize as native, one-note modals without changing the existing storage version', () => {
+  assert.equal(BUG_REPORT_VERSION, 'pet-crackers-bug-reports-1');
+  assert.equal(TICKET_UI_VERSION, 'pet-crackers-ticket-ui-2');
+  for (const action of ['request_info', 'add_details']) {
+    const modal = buildBugReportActionModal({ nonce: NONCE, action }).toJSON();
+    assert.deepEqual(new ModalBuilder(modal).toJSON(), modal);
+    assert.equal(modal.custom_id, 'pc:bugs:action_submit:' + NONCE);
+    assert.equal(modal.components.length, 1);
+    const label = modal.components[0];
+    assert.equal(label.type, ComponentType.Label);
+    assert.equal(label.component.type, ComponentType.TextInput);
+    assert.equal(label.component.custom_id, 'note');
+    assert.equal(label.component.required, true);
+    assert.equal(label.component.min_length, 1);
+    assert.equal(label.component.max_length, 1000);
+  }
+  assert.throws(() => buildBugReportActionModal({ nonce: NONCE, action: 'arbitrary_action' }));
+});
+
 test('public report panel and private help/status messages use valid flat V2 components and the four persistent routes', () => {
   const panel = buildBugReportPanel();
   const all = validateMessage(panel);
@@ -103,6 +122,9 @@ test('maximum-length ticket text stays within Discord limits and exposes reuploa
       { id: '600000000000000002', name: 'report-2.txt', contentType: 'text/plain', size: 8 },
       { id: '600000000000000003', name: 'report-3.mp4', contentType: 'video/mp4', size: 20 },
     ],
+    workflow: { schema: 1, stage: 'waiting_on_member', assigneeId: '300000000000000003',
+      lastNote: { id: 'b'.repeat(24), kind: 'request_info', actorId: '300000000000000003', at: new Date().toISOString(), text: '_'.repeat(1000) },
+      history: [], revision: 1, renderedRevision: 0, uiVersion: TICKET_UI_VERSION },
   };
   for (const closed of [false, true]) {
     const payload = buildBugReportTicket({ report, openerId: USER_ID, closed });
@@ -112,5 +134,22 @@ test('maximum-length ticket text stays within Discord limits and exposes reuploa
     const close = all.find(component => component.custom_id === 'pc:bugs:close:' + NONCE);
     assert.ok(close);
     assert.equal(Boolean(close.disabled), closed);
+    const buttons = all.filter(component => component.type === ComponentType.Button);
+    assert.equal(buttons.length, 6);
+    assert.equal(Boolean(buttons.find(button => button.custom_id === 'pc:bugs:download:' + NONCE).disabled), false);
+    assert.equal(Boolean(buttons.find(button => button.custom_id === 'pc:bugs:reopen:' + NONCE).disabled), !closed);
+    for (const route of ['release', 'info', 'details']) {
+      assert.equal(Boolean(buttons.find(button => button.custom_id === 'pc:bugs:' + route + ':' + NONCE).disabled), closed);
+    }
+    assert.equal(buttons.find(button => button.custom_id === 'pc:bugs:release:' + NONCE).label, 'Release Claim');
+    const visible = all.filter(component => component.type === ComponentType.TextDisplay).map(component => component.content).join('\n');
+    assert.match(visible, /Assigned to/);
+    assert.match(visible, closed ? /Closed/ : /Waiting on You/);
+    assert.match(visible, /Messages typed directly.*not included/);
+  }
+  for (const status of ['closing', 'reopening']) {
+    const all = validateMessage(buildBugReportTicket({ report: { ...report, status } }));
+    const buttons = all.filter(component => component.type === ComponentType.Button);
+    assert.ok(buttons.every(button => button.custom_id === 'pc:bugs:download:' + NONCE || button.disabled));
   }
 });

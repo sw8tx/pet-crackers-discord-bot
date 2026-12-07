@@ -18,6 +18,7 @@ const SOURCE_ID = '200000000000000011';
 const BOT_ID = '300000000000000001';
 const USER_ID = '300000000000000002';
 const OTHER_USER_ID = '300000000000000003';
+const SECOND_ADMIN_ID = '300000000000000004';
 const ALL_PERMISSIONS = [P.ViewChannel, P.ReadMessageHistory, P.SendMessages, P.AttachFiles, P.EmbedLinks,
   P.ManageChannels, P.ManageRoles, P.AddReactions, P.CreatePublicThreads, P.CreatePrivateThreads, P.SendMessagesInThreads];
 const clone = value => JSON.parse(JSON.stringify(value));
@@ -80,12 +81,22 @@ function makeGuild(id = GUILD_ID) {
       },
       async edit(edit) {
         guild.ioGuard?.();
+        await guild.beforeChannelEdit?.(channel, edit);
         guild.mutations.push({ method: 'channel.edit', id: channelId, options: edit });
+        if (guild.rejectChannelEditOnce) {
+          const error = guild.rejectChannelEditOnce;
+          guild.rejectChannelEditOnce = null;
+          throw error;
+        }
         for (const key of ['name', 'topic']) if (Object.hasOwn(edit, key)) channel[key] = edit[key];
         if (Object.hasOwn(edit, 'permissionOverwrites')) channel.permissionOverwrites.cache = overwrites(edit.permissionOverwrites);
         if (Object.hasOwn(edit, 'parent')) {
           channel.parentId = edit.parent?.id ?? edit.parent;
           channel.parent = channels.get(channel.parentId);
+        }
+        if (guild.loseChannelEditResponseOnce) {
+          guild.loseChannelEditResponseOnce = false;
+          throw Object.assign(new Error('Lost successful permission edit response.'), { code: 'ECONNRESET' });
         }
         return channel;
       },
@@ -95,15 +106,18 @@ function makeGuild(id = GUILD_ID) {
     channel.permissionOverwrites.edit = async (target, changes, editOptions) => {
       assert.equal(editOptions?.type, OverwriteType.Member, 'Closing a report must identify its uncached opener as a member overwrite.');
       const targetId = target?.id ?? target;
-      const current = channel.permissionOverwrites.cache.get(targetId) || { id: targetId, type: 1, allow: new PermissionsBitField(), deny: new PermissionsBitField() };
+      const previous = channel.permissionOverwrites.cache.get(targetId);
+      const current = { id: targetId, type: previous?.type ?? 1,
+        allow: new PermissionsBitField(previous?.allow.bitfield ?? 0n), deny: new PermissionsBitField(previous?.deny.bitfield ?? 0n) };
       for (const [permission, value] of Object.entries(changes)) {
         const bit = P[permission];
         if (value === true) { current.allow.add(bit); current.deny.remove(bit); }
         else if (value === false) { current.allow.remove(bit); current.deny.add(bit); }
         else { current.allow.remove(bit); current.deny.remove(bit); }
       }
-      channel.permissionOverwrites.cache.set(targetId, current);
-      return channel.edit({ permissionOverwrites: [...channel.permissionOverwrites.cache.values()] });
+      const updated = new Collection(channel.permissionOverwrites.cache);
+      updated.set(targetId, current);
+      return channel.edit({ permissionOverwrites: [...updated.values()] });
     };
     channel.addMessage = (payload, authorId = BOT_ID) => {
       const message = {
@@ -117,14 +131,24 @@ function makeGuild(id = GUILD_ID) {
         })),
         async edit(edit) {
           guild.ioGuard?.();
+          await guild.beforeMessageEdit?.(message, edit);
           assert.equal(authorId, BOT_ID);
           validateV2(edit);
           guild.mutations.push({ method: 'message.edit', channelId, id: message.id, payload: edit });
+          if (guild.rejectMessageEditOnce) {
+            const error = guild.rejectMessageEditOnce;
+            guild.rejectMessageEditOnce = null;
+            throw error;
+          }
           message.components = clone(edit.components);
           message.flags = new MessageFlagsBitField(edit.flags);
           if (Array.isArray(edit.attachments)) {
             const retained = new Set(edit.attachments.map(item => item.id));
             message.attachments = message.attachments.filter((_, attachmentId) => retained.has(attachmentId));
+          }
+          if (guild.loseMessageEditResponseOnce) {
+            guild.loseMessageEditResponseOnce = false;
+            throw Object.assign(new Error('Lost successful message edit response.'), { code: 'ECONNRESET' });
           }
           return message;
         },
@@ -282,6 +306,44 @@ async function prepared(t) {
   const env = await environment(t);
   assert.equal((await run(env)).status, 'complete');
   return env;
+}
+
+const administrator = userId => ({ user: { id: userId }, memberPermissions: new PermissionsBitField([P.Administrator]) });
+function ticketInteraction(env, report, route, changes = {}) {
+  const channel = env.guild.channels.cache.get(report.channelId);
+  return interaction(env, 'pc:bugs:' + route + ':' + report.nonce, {
+    channelId: channel.id, channel, message: channel.messages.cache.get(report.messageId), ...changes,
+  });
+}
+async function openTicket(env, { userId = USER_ID, files = [] } = {}) {
+  const nonce = await openForm(env, userId);
+  await handle(env, submit(env, nonce, { user: { id: userId } }, files));
+  const report = await readReport(env, nonce);
+  assert.equal(report.status, 'open');
+  return report;
+}
+async function actionModal(env, report, route, changes = {}) {
+  const clicked = ticketInteraction(env, report, route, changes);
+  await handle(env, clicked);
+  const modal = clicked.calls.find(call => call.method === 'modal');
+  assert.ok(modal, 'An authorized action must open its native modal.');
+  return modal.payload;
+}
+function actionSubmission(env, report, modal, note, changes = {}) {
+  const fields = new ModalSubmitFields([{ type: ComponentType.Label, component: { type: ComponentType.TextInput, customId: 'note', value: note } }]);
+  return ticketInteraction(env, report, 'unused', {
+    customId: modal.custom_id, isButton: () => false, isModalSubmit: () => true, fields, ...changes,
+  });
+}
+function controlIds(payload) {
+  const ids = [];
+  function walk(component) {
+    if (component.custom_id) ids.push(component.custom_id);
+    for (const child of component.components || []) walk(child);
+    if (component.accessory) walk(component.accessory);
+  }
+  for (const component of payload.components || []) walk(component);
+  return ids;
 }
 
 test('provisions only the saved guild/channel and reconciles a lost panel response without another public post', async t => {
@@ -589,4 +651,329 @@ test('only the opener or an administrator can close a report, closure keeps a re
     user: { id: OTHER_USER_ID }, memberPermissions: new PermissionsBitField([P.Administrator]),
   }));
   assert.equal((await readReport(env, next)).status, 'closed');
+});
+
+test('only an administrator can claim a report, concurrent claims pick one assignee, and only that assignee can release it', async t => {
+  const env = await prepared(t);
+  const report = await openTicket(env, { files: [attachment(env)] });
+  const before = await readReport(env, report.nonce);
+  await handle(env, ticketInteraction(env, report, 'claim'));
+  assert.deepEqual((await readReport(env, report.nonce)).workflow, before.workflow);
+  const attempts = [OTHER_USER_ID, SECOND_ADMIN_ID].map(id => ticketInteraction(env, report, 'claim', administrator(id)));
+  await Promise.all(attempts.map(clicked => handle(env, clicked)));
+  let saved = await readReport(env, report.nonce);
+  assert.ok([OTHER_USER_ID, SECOND_ADMIN_ID].includes(saved.workflow.assigneeId));
+  assert.equal(saved.workflow.stage, 'in_review');
+  assert.equal(saved.workflow.history.filter(event => event.kind === 'claimed').length, 1);
+  const assignee = saved.workflow.assigneeId;
+  const otherAdmin = assignee === OTHER_USER_ID ? SECOND_ADMIN_ID : OTHER_USER_ID;
+  await Promise.all([0, 1].map(() => handle(env, ticketInteraction(env, report, 'claim', administrator(assignee)))));
+  saved = await readReport(env, report.nonce);
+  assert.equal(saved.workflow.assigneeId, assignee, 'Repeated or stale Claim actions must never release the claim.');
+  assert.equal(saved.workflow.history.filter(event => event.kind === 'claimed').length, 1);
+  assert.equal(saved.workflow.history.filter(event => event.kind === 'released').length, 0);
+  await handle(env, ticketInteraction(env, report, 'release', administrator(otherAdmin)));
+  assert.equal((await readReport(env, report.nonce)).workflow.assigneeId, assignee);
+  env.client = makeClient([env.guild]);
+  await Promise.all([0, 1].map(() => handle(env, ticketInteraction(env, report, 'release', administrator(assignee)))));
+  saved = await readReport(env, report.nonce);
+  assert.equal(saved.workflow.assigneeId, null);
+  assert.equal(saved.workflow.history.filter(event => event.kind === 'released').length, 1);
+  const summary = env.guild.channels.cache.get(report.channelId).messages.cache.get(report.messageId);
+  assert.equal(summary.attachments.size, 1, 'Workflow edits must retain the original evidence.');
+  assert.equal(ticketCreates(env).length, 1);
+  assert.equal(ticketSends(env).length, 1, 'Workflow changes update the owned summary in place.');
+});
+
+test('request-info and member updates use bound one-time modals, show their workflow state, and survive restart', async t => {
+  const env = await prepared(t);
+  const report = await openTicket(env);
+  const unauthorized = ticketInteraction(env, report, 'info');
+  await handle(env, unauthorized);
+  assert.equal(unauthorized.calls.some(call => call.method === 'modal'), false);
+  await handle(env, ticketInteraction(env, report, 'claim', administrator(OTHER_USER_ID)));
+  const modal = await actionModal(env, report, 'info', administrator(OTHER_USER_ID));
+  const before = (await readReport(env, report.nonce)).workflow.history.length;
+  for (const change of [
+    administrator(SECOND_ADMIN_ID),
+    { ...administrator(OTHER_USER_ID), guildId: OTHER_GUILD_ID },
+    { ...administrator(OTHER_USER_ID), channelId: SOURCE_ID },
+    { ...administrator(OTHER_USER_ID), message: env.guild.source.messages.cache.first() },
+  ]) await handle(env, actionSubmission(env, report, modal, 'What device were you using?', change));
+  assert.equal((await readReport(env, report.nonce)).workflow.history.length, before);
+  const question = actionSubmission(env, report, modal, 'What device were you using?', administrator(OTHER_USER_ID));
+  env.guild.ioGuard = () => assert.equal(question.deferred, true, 'A modal submission must acknowledge privately before Discord I/O.');
+  await handle(env, question);
+  env.guild.ioGuard = null;
+  let saved = await readReport(env, report.nonce);
+  assert.equal(saved.workflow.stage, 'waiting_on_member');
+  assert.equal(saved.workflow.lastNote.text, 'What device were you using?');
+  assert.equal(saved.workflow.history.filter(event => event.kind === 'request_info').length, 1);
+  await handle(env, actionSubmission(env, report, modal, 'A replay must not become a second question.', administrator(OTHER_USER_ID)));
+  assert.equal((await readReport(env, report.nonce)).workflow.history.filter(event => event.kind === 'request_info').length, 1);
+  const answerModal = await actionModal(env, report, 'details');
+  await handle(env, actionSubmission(env, report, answerModal, 'Windows 11; it occurs every time.'));
+  saved = await readReport(env, report.nonce);
+  assert.equal(saved.workflow.stage, 'in_review');
+  assert.equal(saved.workflow.lastNote.text, 'Windows 11; it occurs every time.');
+  assert.equal(saved.workflow.lastNote.actorId, USER_ID);
+  const snapshot = clone(saved.workflow.history);
+  env.client = makeClient([env.guild]);
+  await run(env);
+  assert.deepEqual((await readReport(env, report.nonce)).workflow.history, snapshot);
+  const summary = env.guild.channels.cache.get(report.channelId).messages.cache.get(report.messageId);
+  assert.match(messageText(summary), /Windows 11/);
+  assert.match(messageText(summary), new RegExp(OTHER_USER_ID));
+  assert.equal(ticketSends(env).length, 1);
+});
+
+test('expired or invalid action notes cannot change report history and a delayed workflow edit does not block a modal acknowledgement', async t => {
+  const env = await prepared(t);
+  const report = await openTicket(env);
+  const modal = await actionModal(env, report, 'details');
+  const before = (await readReport(env, report.nonce)).workflow.history.length;
+  await handle(env, actionSubmission(env, report, modal, ' '.repeat(3)));
+  await handle(env, actionSubmission(env, report, modal, 'x'.repeat(1001)));
+  env.time += 16 * 60 * 1000;
+  await handle(env, actionSubmission(env, report, modal, 'This action form has expired.'));
+  assert.equal((await readReport(env, report.nonce)).workflow.history.length, before);
+  let release;
+  let announce;
+  const blocker = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { announce = resolve; });
+  env.guild.beforeMessageEdit = async () => { announce(); await blocker; };
+  const claiming = handle(env, ticketInteraction(env, report, 'claim', administrator(OTHER_USER_ID)));
+  await started;
+  const clicked = ticketInteraction(env, report, 'details');
+  const processing = handle(env, clicked);
+  let timer;
+  try {
+    assert.equal(await Promise.race([clicked.acknowledged, new Promise(resolve => { timer = setTimeout(() => resolve(false), 1000); })]), true,
+      'A pending network edit must not consume the initial interaction deadline; a private busy reply is acceptable.');
+  } finally {
+    clearTimeout(timer);
+    release();
+    env.guild.beforeMessageEdit = null;
+    await Promise.all([claiming, processing]);
+  }
+});
+
+test('the opener can reopen a closed report in the same private channel with its files and workflow history intact', async t => {
+  const env = await prepared(t);
+  const report = await openTicket(env, { files: [attachment(env)] });
+  await handle(env, ticketInteraction(env, report, 'close'));
+  const closed = await readReport(env, report.nonce);
+  assert.equal(closed.status, 'closed');
+  await handle(env, ticketInteraction(env, closed, 'reopen', { user: { id: OTHER_USER_ID } }));
+  assert.equal((await readReport(env, report.nonce)).status, 'closed');
+  env.client = makeClient([env.guild]);
+  const clicked = ticketInteraction(env, closed, 'reopen');
+  env.guild.ioGuard = () => assert.equal(clicked.deferred, true);
+  await handle(env, clicked);
+  env.guild.ioGuard = null;
+  const reopened = await readReport(env, report.nonce);
+  assert.equal(reopened.status, 'open');
+  assert.equal((await readState(env)).active[USER_ID], report.nonce);
+  assert.equal(reopened.channelId, report.channelId);
+  assert.equal(reopened.messageId, report.messageId);
+  const channel = env.guild.channels.cache.get(report.channelId);
+  assert.equal(channel.permissionsFor({ id: USER_ID }).has(P.ViewChannel), true);
+  assert.equal(channel.permissionsFor({ id: USER_ID }).has(P.SendMessages), true);
+  assert.equal(channel.permissionsFor({ id: USER_ID }).has(P.SendMessagesInThreads), false);
+  assert.equal(channel.permissionsFor({ id: OTHER_USER_ID }).has(P.ViewChannel), false);
+  const summary = channel.messages.cache.get(report.messageId);
+  assert.equal(summary.attachments.size, 1);
+  for (const route of ['details', 'close', 'claim', 'info']) {
+    const control = summary.components.flatMap(component => component.components || []).find(component => component.custom_id === 'pc:bugs:' + route + ':' + report.nonce);
+    assert.ok(control);
+    assert.equal(Boolean(control.disabled), false, 'A successful reopen must restore actionable ' + route + ' controls.');
+  }
+  assert.doesNotMatch(messageText(summary), /Reopening Report/);
+  assert.equal(env.downloads.length, 1);
+  assert.equal(reopened.workflow.history.filter(event => event.kind === 'closed').length, 1);
+  assert.equal(reopened.workflow.history.filter(event => event.kind === 'reopened').length, 1);
+  assert.equal(ticketCreates(env).length, 1);
+  assert.equal(ticketSends(env).length, 1);
+});
+
+test('reopening cannot bypass the one-active limit even when racing a new form submission', async t => {
+  const env = await prepared(t);
+  const old = await openTicket(env);
+  await handle(env, ticketInteraction(env, old, 'close'));
+  const next = await openForm(env);
+  await Promise.all([handle(env, ticketInteraction(env, old, 'reopen')), handle(env, submit(env, next))]);
+  const state = await readState(env);
+  assert.equal(Object.keys(state.active).length, 1);
+  const records = await Promise.all((await fs.readdir(path.join(env.dataDir, 'bug-reports', 'reports')))
+    .filter(name => /^[a-f0-9]{24}\.json$/.test(name))
+    .map(name => readReport(env, name.slice(0, -5))));
+  const active = records.filter(record => ['preparing', 'opening', 'reopening', 'open', 'closing'].includes(record.status));
+  assert.equal(active.length, 1);
+  assert.equal(active[0].nonce, state.active[USER_ID]);
+  if (state.active[USER_ID] !== old.nonce) {
+    await handle(env, ticketInteraction(env, old, 'reopen', administrator(OTHER_USER_ID)));
+    assert.equal((await readReport(env, old.nonce)).status, 'closed', 'Administrator reopen also respects the opener’s active limit.');
+  }
+});
+
+test('partially applied reopen intents, permission edits and summary edits recover without duplicating workflow events', async t => {
+  for (const failure of ['persistedIntent', 'loseChannelEditResponseOnce', 'loseMessageEditResponseOnce']) {
+    const env = await prepared(t);
+    const report = await openTicket(env);
+    await handle(env, ticketInteraction(env, report, 'close'));
+    if (failure === 'persistedIntent') {
+      const state = await readState(env);
+      state.active[USER_ID] = report.nonce;
+      state.pendingReopens = { [USER_ID]: { reportNonce: report.nonce, actorId: USER_ID, eventId: 'c'.repeat(24) } };
+      await fs.writeFile(path.join(env.dataDir, 'bug-reports.json'), JSON.stringify(state));
+    } else {
+      env.guild[failure] = true;
+      await handle(env, ticketInteraction(env, report, 'reopen'));
+    }
+    assert.equal((await readState(env)).active[USER_ID], report.nonce, 'The slot remains reserved through an uncertain reopen.');
+    env.client = makeClient([env.guild]);
+    await run(env);
+    const saved = await readReport(env, report.nonce);
+    assert.equal(saved.status, 'open', failure);
+    assert.equal(saved.workflow.history.filter(event => event.kind === 'reopened').length, 1, failure);
+    const summary = env.guild.channels.cache.get(saved.channelId).messages.cache.get(saved.messageId);
+    assert.doesNotMatch(messageText(summary), /Reopening Report/, failure);
+    assert.equal(Boolean(summary.components.flatMap(component => component.components || [])
+      .find(component => component.custom_id === 'pc:bugs:details:' + saved.nonce)?.disabled), false, failure);
+    assert.equal(ticketCreates(env).length, 1);
+    assert.equal(ticketSends(env).length, 1);
+  }
+});
+
+test('closing immediately after a committed reopen clears any leftover reopen intent atomically with the active slot', async t => {
+  const env = await prepared(t);
+  const report = await openTicket(env);
+  await handle(env, ticketInteraction(env, report, 'close'));
+  await handle(env, ticketInteraction(env, report, 'reopen'));
+  const reopened = await readReport(env, report.nonce);
+  const event = reopened.workflow.history.find(item => item.kind === 'reopened');
+  assert.ok(event);
+  const state = await readState(env);
+  state.pendingReopens = { [USER_ID]: { reportNonce: report.nonce, actorId: USER_ID, eventId: event.id } };
+  await fs.writeFile(path.join(env.dataDir, 'bug-reports.json'), JSON.stringify(state));
+  await handle(env, ticketInteraction(env, report, 'close'));
+  const final = await readReport(env, report.nonce);
+  const settled = await readState(env);
+  assert.equal(final.status, 'closed');
+  assert.equal(final.workflow.history.filter(item => item.kind === 'reopened').length, 1);
+  assert.equal(settled.active[USER_ID], undefined);
+  assert.equal(settled.pendingReopens?.[USER_ID], undefined);
+  env.client = makeClient([env.guild]);
+  assert.equal((await run(env)).status, 'complete');
+});
+
+test('legacy open and closed records receive the new controls in place, preserving their original form, files and bindings', async t => {
+  const env = await prepared(t);
+  const open = await openTicket(env, { files: [attachment(env)] });
+  const closed = await openTicket(env, { userId: OTHER_USER_ID });
+  await handle(env, ticketInteraction(env, closed, 'close', { user: { id: OTHER_USER_ID } }));
+  const originals = [];
+  for (const initial of [open, closed]) {
+    const saved = await readReport(env, initial.nonce);
+    delete saved.workflow;
+    originals.push(clone(saved));
+    await fs.writeFile(path.join(env.dataDir, 'bug-reports', 'reports', saved.nonce + '.json'), JSON.stringify(saved));
+    const message = env.guild.channels.cache.get(saved.channelId).messages.cache.get(saved.messageId);
+    message.components = [
+      { type: ComponentType.TextDisplay, content: 'Legacy bug report' },
+      { type: ComponentType.ActionRow, components: [{ type: ComponentType.Button, style: 4, custom_id: 'pc:bugs:close:' + saved.nonce, label: 'Close Report', disabled: saved.status === 'closed' }] },
+    ];
+  }
+  const creates = ticketCreates(env).length;
+  const sends = ticketSends(env).length;
+  env.client = makeClient([env.guild]);
+  for (let pass = 0; pass < 3; pass++) await run(env);
+  for (const before of originals) {
+    const saved = await readReport(env, before.nonce);
+    for (const field of ['title', 'happened', 'steps', 'expected', 'files', 'guildId', 'sourceChannelId', 'channelId', 'messageId', 'createdAt', 'status']) {
+      assert.deepEqual(saved[field], before[field], field);
+    }
+    assert.equal(saved.workflow.schema, 1);
+    const summary = env.guild.channels.cache.get(saved.channelId).messages.cache.get(saved.messageId);
+    const ids = controlIds(summary);
+    assert.equal(ids.length, 6);
+    assert.ok(ids.includes('pc:bugs:download:' + saved.nonce));
+    assert.ok(ids.includes('pc:bugs:reopen:' + saved.nonce));
+  }
+  assert.equal(ticketCreates(env).length, creates);
+  assert.equal(ticketSends(env).length, sends);
+  assert.equal(env.guild.channels.cache.get(open.channelId).messages.cache.get(open.messageId).attachments.size, 1);
+});
+
+test('report export is private, source-bound, contains persisted updates, and refuses changed ticket privacy', async t => {
+  const env = await prepared(t);
+  const report = await openTicket(env);
+  const modal = await actionModal(env, report, 'details');
+  await handle(env, actionSubmission(env, report, modal, 'This recorded update must appear in the export.'));
+  for (const change of [
+    { user: { id: OTHER_USER_ID } }, { guildId: OTHER_GUILD_ID }, { channelId: SOURCE_ID },
+    { message: env.guild.source.messages.cache.first() },
+  ]) {
+    const refused = ticketInteraction(env, report, 'download', change);
+    await handle(env, refused);
+    assert.equal(refused.calls.some(call => call.payload.files?.length), false);
+  }
+  const download = ticketInteraction(env, report, 'download');
+  env.guild.ioGuard = () => assert.equal(download.deferred, true);
+  await handle(env, download);
+  env.guild.ioGuard = null;
+  const downloadPayload = download.calls.find(call => call.payload.files?.length)?.payload;
+  const file = downloadPayload?.files[0];
+  assert.ok(file && Buffer.isBuffer(file.attachment));
+  assert.match(file.name, /\.html$/);
+  if (Number(downloadPayload.flags) & MessageFlags.IsComponentsV2) {
+    assert.ok(JSON.stringify(downloadPayload.components).includes('attachment://' + file.name), 'A V2 response must expose its uploaded export through a File component.');
+  }
+  assert.match(file.attachment.toString('utf8'), /This recorded update must appear in the export/);
+  assert.match(file.attachment.toString('utf8'), /ordinary|typed directly|channel chat/i);
+  const channel = env.guild.channels.cache.get(report.channelId);
+  channel.permissionOverwrites.cache.set(SECOND_ADMIN_ID, { id: SECOND_ADMIN_ID, type: OverwriteType.Member,
+    allow: new PermissionsBitField(P.ViewChannel), deny: new PermissionsBitField() });
+  const exposed = ticketInteraction(env, report, 'download', administrator(OTHER_USER_ID));
+  await handle(env, exposed);
+  assert.equal(exposed.calls.some(call => call.payload.files?.length), false, 'Do not export a report through a channel whose saved privacy no longer matches.');
+});
+
+test('a manually deleted summary is never recreated merely to add workflow controls', async t => {
+  const env = await prepared(t);
+  const report = await openTicket(env);
+  delete report.workflow;
+  await fs.writeFile(path.join(env.dataDir, 'bug-reports', 'reports', report.nonce + '.json'), JSON.stringify(report));
+  env.guild.channels.cache.get(report.channelId).messages.cache.delete(report.messageId);
+  const sends = ticketSends(env).length;
+  env.client = makeClient([env.guild]);
+  await run(env);
+  assert.equal(ticketSends(env).length, sends);
+  assert.equal(env.guild.channels.cache.get(report.channelId).messages.cache.size, 0);
+  assert.equal((await readState(env)).active[USER_ID], report.nonce);
+});
+
+test('a report at the workflow-history boundary can still close and does not reopen into an unclosable state', async t => {
+  const env = await prepared(t);
+  const report = await openTicket(env);
+  report.workflow.history = Array.from({ length: 499 }, (_, index) => ({
+    id: index.toString(16).padStart(24, '0'), kind: 'add_details', actorId: USER_ID,
+    at: new Date(env.time).toISOString(), text: 'Recorded update ' + index,
+  }));
+  report.workflow.lastNote = report.workflow.history.at(-1);
+  report.workflow.revision = 499;
+  report.workflow.renderedRevision = null;
+  await fs.writeFile(path.join(env.dataDir, 'bug-reports', 'reports', report.nonce + '.json'), JSON.stringify(report));
+  await handle(env, ticketInteraction(env, report, 'close'));
+  let saved = await readReport(env, report.nonce);
+  assert.equal(saved.status, 'closed');
+  assert.equal(saved.workflow.history.length, 500);
+  assert.equal(saved.workflow.history.at(-1).kind, 'closed');
+  assert.equal((await readState(env)).active[USER_ID], undefined);
+  await handle(env, ticketInteraction(env, report, 'reopen'));
+  saved = await readReport(env, report.nonce);
+  assert.equal(saved.status, 'closed');
+  assert.equal(saved.workflow.history.length, 500);
+  assert.equal((await readState(env)).active[USER_ID], undefined);
+  assert.equal(env.guild.channels.cache.get(report.channelId).permissionsFor({ id: USER_ID }).has(P.SendMessages), false);
 });

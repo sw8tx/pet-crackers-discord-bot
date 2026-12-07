@@ -94,6 +94,25 @@ Der Bot braucht **Kanäle verwalten**, **Rollen verwalten** (zum Bearbeiten der 
 
 Die Daten liegen außerhalb der wechselnden Bot-Versionen in `%LOCALAPPDATA%\PetCrackersBot`: `bug-reports.json`, `bug-reports-status.json` sowie einzelne Report-Datensätze unter `bug-reports/reports/`. Dateien für noch nicht abgeschlossene Uploads liegen vorübergehend unter `bug-reports/files/`. Diese privaten Laufzeitdaten gehören nicht in GitHub oder ein öffentliches Versionspaket. Das Banner liegt unter `assets/panels/bug-reports-v1/banner.webp` ([Design- und Exportdaten](assets/panels/bug-reports-v1/README.md)).
 
+### Erweiterte Bearbeitung und Ticket-Protokoll
+
+Mit Version `2026.12.07.11` erhalten neue und bereits gespeicherte Bug Reports eine Übersicht mit Status, zuständiger Person und der letzten Rückfrage oder Ergänzung. Das öffentliche Panel behält sein transparentes Bugs-Banner. Bestehende eigene Ticket-Nachrichten werden nach dem Update aktualisiert.
+
+| Aktion | Wer darf sie verwenden? | Ergebnis |
+| --- | --- | --- |
+| **Claim Report / Release Claim** | Serveradministratoren | Eine Person übernimmt die Bearbeitung und kann ihre eigene Übernahme wieder freigeben. Ein anderer Administrator übernimmt ein bereits beanspruchtes Ticket nicht versehentlich. |
+| **Request Info** | Serveradministratoren | Ein Pop-up erfasst eine Rückfrage. Sie erscheint im Ticket; der Status wechselt zu **Waiting on You**. |
+| **Add Details** | Meldende Person und Serveradministratoren | Ein Pop-up ergänzt bis zu 1.000 Zeichen. Eine Antwort der meldenden Person nimmt das Ticket wieder in die Bearbeitung. |
+| **Download Report** | Meldende Person und Serveradministratoren | Erstellt eine private HTML-Datei mit vollständigem Formular, ursprünglicher Anhangsliste und den über die Ticket-Buttons gespeicherten Aktionen und Antworten. |
+| **Close Report** | Meldende Person und Serveradministratoren | Schließt den Report und erhält den privaten Verlauf sowie die Dateien. |
+| **Reopen Report** | Meldende Person und Serveradministratoren | Öffnet denselben Kanal wieder, sofern die meldende Person kein anderes aktives Ticket hat. |
+
+Der Status zeigt **Open**, **In Review**, **Waiting on You** oder **Closed**. Die ursprüngliche Meldung bleibt vollständig gespeichert; lange Inhalte werden in der Discord-Übersicht kompakt angezeigt und stehen vollständig im Download. Die Buttons und die Bearbeitungsdaten bleiben nach einem Neustart verfügbar. Unterbrochene Aktualisierungen werden anhand des gespeicherten Zustands fortgesetzt.
+
+Das HTML-Protokoll funktioniert ohne externe Bilder, Skripte oder Dienste und lässt sich auch auf dem Handy öffnen. Es enthält keine temporären Upload-Links. Die eigentlichen Anhänge bleiben im privaten Discord-Ticket; ein Link im Protokoll führt dorthin. **Frei in den Channel geschriebene Chat-Nachrichten sind nicht Bestandteil dieses Exports.** Rückfragen und Antworten über **Request Info** und **Add Details** werden dagegen im Protokoll erfasst. Dafür ist kein zusätzlicher privilegierter Intent und kein neuer Schalter im Developer Portal notwendig.
+
+Die Erweiterung verwendet den vorhandenen Token und denselben automatischen Updater. Sie setzt bestehende Report-Daten nicht zurück und eröffnet kein zusätzliches allgemeines Support-, Account- oder Creator-Ticketsystem.
+
 ## Einmal starten
 
 1. [Aktuelle ZIP herunterladen](https://github.com/sw8tx/pet-crackers-discord-bot/archive/refs/heads/main.zip) und vollständig entpacken.
