@@ -4,6 +4,23 @@ Status: **🐾 Playing Pet Crackers**
 
 Dieses neue Projekt verbindet den Bot mit einem automatischen Updater. Der Discord-Token wird einmal auf deinem Windows-PC hinterlegt und bleibt bei Code-Updates erhalten. Für Updates ist kein GitHub-Token erforderlich.
 
+## Automatisches Server-Layout
+
+Die Version `2026.12.07.2` richtet beim nächsten automatischen Bot-Start zwölf Kanäle in vier Kategorien ein. Eine bereits eingerichtete Installation benötigt dafür keinen erneuten Download und keine erneute Token-Eingabe.
+
+| Kategorie | Kanäle |
+| --- | --- |
+| Start Here | 👋・welcome · 📜・rules · 📢・announcements · 🛠️・updates |
+| Pet Crackers | 🎁・giveaways · 🎟️・codes · 💡・suggestions |
+| Community | 💬・general · 📸・media · 🔊・hangout (Sprache) |
+| Support | 🐛・bug-reports · 🎫・support |
+
+Neue Informationskanäle werden für normale Mitglieder schreibgeschützt angelegt. Passende vorhandene öffentliche Kanäle werden weiterverwendet; ihre Nachrichten und Berechtigungen bleiben erhalten. Es werden keine Nachrichten gepostet. `support` ist ein öffentlicher Hilfekanal; ein privates Ticketsystem ist nicht Teil dieses Layouts.
+
+Bei der ersten Einrichtung bindet sich der Bot an seinen einzigen aktuellen Server. Bei mehreren Servern oder nicht eindeutig zuordenbaren beziehungsweise privaten vorhandenen Kanälen wartet die Einrichtung, statt einen Server oder Zugriff zu erraten. Der Bot braucht die Rechte **Kanäle verwalten**, **Kanäle sehen**, **Nachrichtenverlauf lesen** und **Nachrichten senden**, damit er die vorgesehenen Berechtigungen für neue Kanäle anlegen kann. Bei fehlenden Rechten oder vorübergehenden Verbindungsfehlern versucht er die Einrichtung nach einer Minute erneut.
+
+Der Fortschritt liegt in `%LOCALAPPDATA%\PetCrackersBot\server-layout.json`, das Ergebnis in `server-layout-status.json`. Nach erfolgreicher Einrichtung wird das Layout bei weiteren Starts nicht erneut angewendet. So bleiben spätere manuelle Änderungen erhalten. Der Bot bleibt auch dann online, wenn die Kanaleinrichtung auf fehlende Berechtigungen wartet.
+
 ## Einmal starten
 
 1. [Aktuelle ZIP herunterladen](https://github.com/sw8tx/pet-crackers-discord-bot/archive/refs/heads/main.zip) und vollständig entpacken.

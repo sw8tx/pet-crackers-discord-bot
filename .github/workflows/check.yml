@@ -17,6 +17,7 @@ jobs:
         with:
           node-version: '24'
       - run: npm run check
+      - run: npm ci --prefix bot --ignore-scripts --no-audit --no-fund
       - run: npm test
       - name: Parse Windows launch scripts
         if: runner.os == 'Windows'

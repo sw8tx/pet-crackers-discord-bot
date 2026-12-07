@@ -9,6 +9,8 @@ secrets/
 versions/
 current.json
 runner-status.json
+server-layout.json
+server-layout-status.json
 updater.lock
 stop-request.json
 test-output/

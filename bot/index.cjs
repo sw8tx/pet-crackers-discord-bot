@@ -1,6 +1,6 @@
 'use strict';
 
-// Nur offizielle Discord-Bot-Tokens. Keine Nachrichten oder Befehle.
+// Official bot login; channel layout is provisioned without posting messages.
 const token = (process.env.DISCORD_BOT_TOKEN || '').trim();
 if (!token || /\s/.test(token)) {
   console.error('DISCORD_BOT_TOKEN fehlt oder ist ungueltig.');
@@ -8,6 +8,7 @@ if (!token || /\s/.test(token)) {
 }
 
 const { Client, Events, GatewayIntentBits, ActivityType } = require('discord.js');
+const { provisionServerLayout } = require('./server-layout.cjs');
 const client = new Client({
   intents: [GatewayIntentBits.Guilds],
   presence: {
@@ -21,6 +22,20 @@ const client = new Client({
 });
 let offlineSince = Date.now();
 let stopping = false;
+let layoutBusy = false;
+let layoutComplete = false;
+
+async function setupLayout() {
+  if (stopping || layoutBusy || layoutComplete || !client.isReady()) return;
+  layoutBusy = true;
+  try {
+    const result = await provisionServerLayout(client);
+    layoutComplete = result.status === 'complete';
+    log(layoutComplete ? 'Server-Kanaele eingerichtet.' : 'Server-Einrichtung wartet: ' + result.code);
+  } catch {
+    log('Server-Einrichtung wird spaeter erneut versucht.');
+  } finally { layoutBusy = false; }
+}
 
 function online() { offlineSince = null; }
 function report(type) {
@@ -39,6 +54,7 @@ function stop(code) {
   if (stopping) return;
   stopping = true;
   clearInterval(watchdog);
+  clearInterval(layoutRetry);
   const deadline = setTimeout(() => process.exit(code), 5000);
   deadline.unref();
   Promise.resolve().then(() => client.destroy()).finally(() => process.exit(code));
@@ -47,6 +63,8 @@ client.on(Events.ClientReady, readyClient => {
   online();
   report('bot-ready');
   log(`ONLINE: ${readyClient.user.tag} | Server: ${readyClient.guilds.cache.size}`);
+  // Readiness is independent of permission checks and potentially slow channel creation.
+  void setupLayout();
 });
 client.on(Events.ShardReady, online);
 client.on(Events.ShardResume, () => {
@@ -68,6 +86,7 @@ const watchdog = setInterval(() => {
     stop(1);
   }
 }, 15000);
+const layoutRetry = setInterval(() => { void setupLayout(); }, 60000);
 process.on('SIGINT', () => stop(0));
 process.on('SIGTERM', () => stop(0));
 process.on('message', message => {

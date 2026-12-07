@@ -24,3 +24,7 @@ This is the user's NEW bot/update project. Do not edit unrelated old repositorie
 Never reuse a release ID for different contents. Never publish only bot source without updating the release pointer: clients would not receive it. A release must have a valid ready acknowledgement before replacing the local current version. Publishing a release confirms availability, not that an offline/unreachable PC installed it. Report that distinction honestly.
 
 Updater/PowerShell changes require a launcher update/reinstallation; ordinary bot changes update automatically. Keep installation and credential state outside the code directory. Do not remove the user's saved token during reinstall or rollback.
+
+## Discord channel layout
+
+`bot/server-layout.cjs` provisions the requested 12-channel layout after `bot-ready`. It binds to one current guild and stores guild/category/channel IDs in the persistent data directory. Never apply the layout to every guild. Never reset unreadable state or a completed layout to force a rerun. Layout retries must not post messages, delete channels, replace existing permission overwrites, or expose private channels. A complete layout is left alone on future starts. Keep lifecycle/readiness independent from channel API operations. Before publishing changes to provisioning, run the focused fake-Discord idempotency, privacy, and recovery tests.
