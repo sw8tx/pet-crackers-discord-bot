@@ -597,7 +597,7 @@ function buildLeaderboard(members) {
   const medals = ['🥇', '🥈', '🥉'];
   return response([
     text('## 🏆 Community Leaderboard'),
-    brandedBanner('levels'),
+    brandedBanner('leaderboard'),
     text(entries.length ? entries.map(([id, member], index) => `${medals[index] || `**${index + 1}.**`} <@${id}> — **Level ${levelForXp(member.xp)}** · ${number(member.xp)} XP`).join('\n') : 'The first page is yours to write. Chat in general or share in media to start earning XP!'),
     separator(),
     text('-# Top 10 members by community XP. Use /rank to check your progress. In-game progress is separate.'),

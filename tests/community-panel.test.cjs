@@ -30,7 +30,7 @@ const CHANNELS = {
   'bug-reports': '200000000000000011', welcome: '200000000000000012',
 };
 const EXPECTED_TOPICS = ['visit_game', 'rules', 'levels', 'boosters', 'creator', 'links', 'codes', 'giveaways'];
-const EXPECTED_BANNER = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-v1/banner.webp';
+const EXPECTED_BANNER = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-1/welcome.webp';
 const clone = value => JSON.parse(JSON.stringify(value));
 
 function componentsOf(payload) {

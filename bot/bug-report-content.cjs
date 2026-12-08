@@ -11,7 +11,7 @@ const { emoji: themedEmoji } = require('./community-theme.cjs');
 const BUG_REPORT_VERSION = 'pet-crackers-bug-reports-1';
 // Rendering revisions are independent from the persistent report schema.
 const TICKET_UI_VERSION = 'pet-crackers-ticket-ui-2';
-const BUG_REPORT_BANNER_URL = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/bug-reports-v1/banner.webp';
+const BUG_REPORT_BANNER_URL = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-1/bug-reports.webp';
 const BUG_REPORT_IDS = Object.freeze({
   report: 'pc:bugs:report',
   mine: 'pc:bugs:mine',

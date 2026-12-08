@@ -6,16 +6,28 @@ const { MediaGalleryBuilder, MediaGalleryItemBuilder, SectionBuilder, TextDispla
 const manifest = require('./emoji-manifest.json');
 const specs = new Map(manifest.emojis.map(item => [item.name, item]));
 const BANNERS = Object.freeze({
-  'member-hub': ['community-v3/member-hub.webp', 'Pet Crackers Member Hub'],
-  support: ['community-v3/support.webp', 'Pet Crackers Support Desk'],
-  applications: ['community-v3/applications.webp', 'Pet Crackers Applications'],
-  suggestions: ['community-v3/suggestions.webp', 'Pet Crackers Suggestions'],
-  'game-status': ['community-v3/game-status.webp', 'Pet Crackers Game Status'],
-  'server-health': ['community-v3/server-health.webp', 'Pet Crackers Server Health'],
-  'server-safety': ['community-v3/server-safety.webp', 'Pet Crackers Server Safety'],
-  codes: ['community-v2/codes.webp', 'Pet Crackers Game Codes'],
-  giveaways: ['community-v2/giveaways.webp', 'Pet Crackers Giveaways'],
-  levels: ['community-v2/levels.webp', 'Pet Crackers Community Levels'],
+  'member-hub': ['member-hub.webp', 'Pet Crackers Member Hub'],
+  'support': ['support.webp', 'Pet Crackers Support Desk'],
+  'applications': ['applications.webp', 'Pet Crackers Applications'],
+  'suggestions': ['suggestions.webp', 'Pet Crackers Suggestions'],
+  'game-status': ['game-status.webp', 'Pet Crackers Game Status'],
+  'server-health': ['server-health.webp', 'Pet Crackers Server Health'],
+  'server-safety': ['server-safety.webp', 'Pet Crackers Server Safety'],
+  'codes': ['codes.webp', 'Pet Crackers Codes'],
+  'giveaways': ['giveaways.webp', 'Pet Crackers Giveaways'],
+  'levels': ['levels.webp', 'Pet Crackers Level Perks'],
+  'boosters': ['boosters.webp', 'Pet Crackers Booster Perks'],
+  'rules': ['rules.webp', 'Pet Crackers Server Rules'],
+  'welcome': ['welcome.webp', 'Pet Crackers Welcome'],
+  'warning': ['warning.webp', 'Pet Crackers Warning'],
+  'links': ['links.webp', 'Pet Crackers Official Links'],
+  'creator': ['creator.webp', 'Pet Crackers Content Creator'],
+  'bug-reports': ['bug-reports.webp', 'Pet Crackers Bug Reports'],
+  'announcements': ['announcements.webp', 'Pet Crackers Announcements'],
+  'profile': ['profile.webp', 'Pet Crackers Profile'],
+  'leaderboard': ['leaderboard.webp', 'Pet Crackers Leaderboard'],
+  'playtest': ['playtest.webp', 'Pet Crackers Playtester'],
+  'icon-pack': ['icon-pack.webp', 'Pet Crackers Icon Pack'],
 });
 
 // Decorative banners use fixed, versioned project assets. All headings,
@@ -24,7 +36,7 @@ function brandedBanner(name) {
   if (typeof name !== 'string' || !Object.hasOwn(BANNERS, name)) throw new TypeError('Unknown Pet Crackers banner.');
   const [filename, description] = BANNERS[name];
   return new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder()
-    .setURL('https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/' + filename)
+    .setURL('https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-1/' + filename)
     .setDescription(description));
 }
 function brandedPanelHeader(title, description, bannerName) {

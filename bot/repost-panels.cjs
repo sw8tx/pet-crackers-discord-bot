@@ -104,7 +104,7 @@ async function content(row, context, dir, emojiIds) {
       flags: MessageFlags.IsComponentsV2,
       components: [
         new TextDisplayBuilder().setContent('## 🐾 Pet Crackers · Coming Soon').toJSON(),
-        brandedBanner('game-status').toJSON(),
+        brandedBanner('announcements').toJSON(),
         new TextDisplayBuilder().setContent(
           'An adventure full of cute pets is on its way. Follow this channel for official launch news, updates and events. ' +
           'The Roblox game is not published yet; a real game link will be shared here when it is ready.').toJSON(),

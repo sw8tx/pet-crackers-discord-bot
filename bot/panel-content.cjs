@@ -9,11 +9,11 @@ const {
 const PANEL_VERSION = 'pet-crackers-panel-3';
 const CUSTOM_ID_PREFIX = 'pc:panel:';
 const TOPICS = Object.freeze(['visit_game', 'rules', 'levels', 'boosters', 'creator', 'links', 'codes', 'giveaways']);
-const ASSET_ROOT = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-v2/';
-const BANNER_URL = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-v1/banner.webp';
+const ASSET_ROOT = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-1/';
+const BANNER_URL = ASSET_ROOT + 'welcome.webp';
 const HEADER_URLS = Object.freeze(Object.fromEntries(TOPICS.filter(topic => topic !== 'visit_game')
   .map(topic => [topic, ASSET_ROOT + topic + '.webp'])));
-const ACCENT = 0xA97BFF;
+const ACCENT = 0xD21D27;
 
 function isSnowflake(value) { return typeof value === 'string' && /^[0-9]{16,22}$/.test(value); }
 function validGameUrl(value) { return typeof value === 'string' && /^https:\/\/www\.roblox\.com\/games\/[1-9][0-9]{0,15}$/.test(value); }
@@ -68,7 +68,7 @@ function buildWelcomePanel({ channels = {}, emojiIds = {}, bannerUrl = BANNER_UR
   // would add the filled card and accent stripe the user asked to remove.
   return message([
     heading,
-    gallery(bannerUrl, 'Pet Crackers rules banner with a purple book and paw'),
+    gallery(bannerUrl, 'Red and white Pet Crackers welcome banner with a paw icon'),
     text(introduction),
     separator(),
     text(guide),

@@ -170,6 +170,7 @@ function buildIconGuide(emojiIds = {}) {
   ];
   return message([
     text('## ' + icon(emojiIds, 'pc_heart', '💜') + ' A Little More Pet Crackers'),
+    brandedBanner('icon-pack'),
     text(groups.map(group => group.map(([key, fallback, name]) => icon(emojiIds, key, fallback) + ' **' + name + '**').join(' · ')).join('\n\n')),
     sep(), text('-# Find the matching pc_ icons in the server emoji picker. Unicode symbols are shown whenever a custom icon is not currently available.'),
   ], true);

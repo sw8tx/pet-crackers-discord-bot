@@ -1,7 +1,7 @@
 'use strict';
 
 const { ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags, SeparatorBuilder, TextDisplayBuilder } = require('discord.js');
-const { icon, emoji, brandedPanelHeader } = require('./community-theme.cjs');
+const { icon, emoji, brandedBanner, brandedPanelHeader } = require('./community-theme.cjs');
 
 const GUARD_VERSION = 'pet-crackers-guard-1';
 const GUARD_IDS = Object.freeze({ about: 'pc:guard:about', dismiss: 'pc:guard:dismiss:', timeout: 'pc:guard:timeout:', clear: 'pc:guard:clear:' });
@@ -33,6 +33,7 @@ function buildGuardPanel({ generalId, emojiIds = {} } = {}) {
 function buildGuardHelp({ emojiIds = {} } = {}) {
   return message([
     text(`## ${icon(emojiIds, 'pc_shield', '🛡️')} A Calm, Safer Community`),
+    brandedBanner('warning'),
     text('This is a security test channel, not a verification step. Please use the regular community channels.\n\n'
       + 'Posting here sends metadata to a private administrator review. Staff can dismiss an accidental post or choose a ten-minute timeout after reviewing it. '
       + 'The bot does not automatically punish anyone for a honeypot post.\n\n'

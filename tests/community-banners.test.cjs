@@ -104,11 +104,14 @@ test('native health navigation retains its exact view controls and safe status t
 });
 
 test('native private profile and guide retain their readable content while brief notices stay compact', () => {
-  for (const payload of [buildMemberProfile({ userId: '300000000000000002' }), buildServerGuide()]) {
+  for (const [payload, banner] of [
+    [buildMemberProfile({ userId: '300000000000000002' }), 'profile'],
+    [buildServerGuide(), 'member-hub'],
+  ]) {
     const result = inspect(payload);
     assert.ok(Number(payload.flags) & MessageFlags.Ephemeral);
     assert.equal(result.galleries.length, 1);
-    assert.equal(result.galleries[0].items[0].media.url, ROOT + 'assets/panels/community-v3/member-hub.webp');
+    assert.equal(result.galleries[0].items[0].media.url, ROOT + 'assets/panels/community-red-1/' + banner + '.webp');
     assert.match(result.content, /Community/);
   }
   assert.match(inspect(buildMemberProfile({ userId: '300000000000000002' })).content, /saved progress is unavailable/);
