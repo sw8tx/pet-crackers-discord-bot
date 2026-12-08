@@ -1,7 +1,7 @@
 'use strict';
 
 const { ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags, SeparatorBuilder, TextDisplayBuilder } = require('discord.js');
-const { icon, emoji, brandedHeader } = require('./community-theme.cjs');
+const { icon, emoji, brandedPanelHeader } = require('./community-theme.cjs');
 
 const GUARD_VERSION = 'pet-crackers-guard-1';
 const GUARD_IDS = Object.freeze({ about: 'pc:guard:about', dismiss: 'pc:guard:dismiss:', timeout: 'pc:guard:timeout:', clear: 'pc:guard:clear:' });
@@ -21,8 +21,8 @@ function caseIds(id) {
 function buildGuardPanel({ generalId, emojiIds = {} } = {}) {
   const channel = /^[0-9]{16,22}$/.test(generalId || '') ? `<#${generalId}>` : '**#general**';
   return message([
-    brandedHeader(`## ${icon(emojiIds, 'pc_shield', '🛡️')} Server Safety · Do Not Interact`,
-      '**Please do not post in this channel.**\nThis clearly marked honeypot helps the team spot unwanted automated activity.', 'pc_shield'),
+    ...brandedPanelHeader(`## ${icon(emojiIds, 'pc_shield', '🛡️')} Server Safety · Do Not Interact`,
+      '**Please do not post in this channel.**\nThis clearly marked honeypot helps the team spot unwanted automated activity.', 'server-safety'),
     text(`🐾 **Looking for the community?**\nHead to ${channel} to chat. You do not need to type here to join, verify or receive rewards.\n\n`
       + '🔎 **What happens here?**\nA post creates a private staff review with the account, message link and time. Message text and attachments are not copied.'),
     separator(),

@@ -4,7 +4,7 @@ const {
   ActionRowBuilder, ButtonBuilder, ButtonStyle, LabelBuilder, MessageFlags,
   ModalBuilder, SectionBuilder, SeparatorBuilder, TextDisplayBuilder, TextInputBuilder, TextInputStyle,
 } = require('discord.js');
-const { icon, emoji } = require('./community-theme.cjs');
+const { icon, emoji, brandedBanner } = require('./community-theme.cjs');
 
 const GAME_STATS_VERSION = 'pet-crackers-game-stats-1';
 const GAME_STATS_IDS = Object.freeze({ refresh: 'pc:stats:refresh', about: 'pc:stats:about',
@@ -60,6 +60,7 @@ function buildGameStatsPanel({ state, timestamp = Date.now(), emojiIds = {} } = 
   return message([
     new SectionBuilder().addTextDisplayComponents(text('## ' + icon(emojiIds, 'pc_paw', '🐾') + ' Pet Crackers · ' + (state?.config ? 'Live Stats' : 'Coming Soon')))
       .setButtonAccessory(button(GAME_STATS_IDS.visit, 'Visit Game', ButtonStyle.Secondary, 'pc_paw', '🐾', emojiIds)),
+    brandedBanner('game-status'),
     ...details(state, timestamp, emojiIds),
     new SeparatorBuilder().setDivider(true),
     new ActionRowBuilder().addComponents(

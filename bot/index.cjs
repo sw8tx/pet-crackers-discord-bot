@@ -20,6 +20,25 @@ const migrationPending = migrationMode === 'pending';
 const { Client, Events, GatewayIntentBits, ActivityType } = require('discord.js');
 const { performance } = require('node:perf_hooks');
 const { isGatewayReady } = require('./gateway-state.cjs');
+// An operator may authorize one missing-XP initialization after a cloud move.
+// This short-lived request never weakens normal state validation. The feature
+// owns the durable create-only receipt and refuses any later missing index.
+function readXpRecoveryRequest(raw) {
+  if (typeof raw !== 'string' || raw.length > 512) return null;
+  try {
+    const request = JSON.parse(raw);
+    if (!request || Array.isArray(request) || typeof request !== 'object' ||
+        Object.keys(request).sort().join(',') !== 'expiresAt,id' ||
+        typeof request.id !== 'string' || !/^[a-f0-9]{24}$/.test(request.id) ||
+        typeof request.expiresAt !== 'string') return null;
+    const expiresAt = Date.parse(request.expiresAt);
+    const remaining = expiresAt - Date.now();
+    if (!Number.isFinite(expiresAt) || new Date(expiresAt).toISOString() !== request.expiresAt ||
+        remaining <= 0 || remaining > 15 * 60_000) return null;
+    return Object.freeze({ id: request.id, expiresAt, monotonicDeadline: performance.now() + remaining });
+  } catch { return null; }
+}
+const xpRecoveryRequest = migrationPending ? null : readXpRecoveryRequest(process.env.PET_CRACKERS_XP_RECOVERY_REQUEST);
 // Do not even initialize a feature module while its saved state is missing.
 const loadFeature = name => migrationPending ? {} : require(name);
 const { provisionServerLayout } = loadFeature('./server-layout.cjs');
@@ -29,7 +48,7 @@ const { provisionCommunityPanel, handlePanelInteraction } = loadFeature('./commu
 const { provisionBugReports, handleBugReportInteraction } = loadFeature('./bug-reports.cjs');
 const { provisionApplications, handleApplicationInteraction } = loadFeature('./applications.cjs');
 const { provisionSuggestions, handleSuggestionInteraction } = loadFeature('./suggestions.cjs');
-const { provisionLeveling, handleXpMessage, handleLevelInteraction } = loadFeature('./leveling.cjs');
+const { provisionLeveling, handleXpMessage, handleLevelInteraction, initializeFreshXpAfterCloudMove } = loadFeature('./leveling.cjs');
 const { provisionMemberHub, handleMemberHubInteraction } = loadFeature('./member-hub.cjs');
 const { provisionGameStats, handleGameStatsInteraction } = loadFeature('./game-stats.cjs');
 const { provisionGiveaways, handleGiveawayInteraction } = loadFeature('./giveaways.cjs');
@@ -82,6 +101,40 @@ let bugsStatus = null;
 const communityJobs = new Map();
 let lastXpErrorAt = -Infinity;
 let lastGuardErrorAt = -Infinity;
+let xpRecoveryFinished = false;
+let xpRecoveryWaitingReported = false;
+
+function assertXpRecoveryCurrent() {
+  if (!xpRecoveryRequest || stopping || !isGatewayReady(client) ||
+      Date.now() >= xpRecoveryRequest.expiresAt || performance.now() >= xpRecoveryRequest.monotonicDeadline) {
+    throw new Error('XP_RECOVERY_NOT_ACTIVE');
+  }
+}
+async function provisionLevelingWithRecovery() {
+  if (xpRecoveryRequest && !xpRecoveryFinished) {
+    try {
+      assertXpRecoveryCurrent();
+      const result = await initializeFreshXpAfterCloudMove(client, {
+        recoveryId: xpRecoveryRequest.id, assertCanCommit: assertXpRecoveryCurrent,
+      });
+      if (!['initialized', 'already-initialized', 'existing-state-preserved', 'not-required'].includes(result?.status)) {
+        throw new Error('XP_RECOVERY_RESULT_INVALID');
+      }
+      xpRecoveryFinished = true;
+      log('Einmalige XP-Startpruefung abgeschlossen; vorhandene Daten bleiben erhalten.');
+    } catch {
+      if (Date.now() >= xpRecoveryRequest.expiresAt || performance.now() >= xpRecoveryRequest.monotonicDeadline) {
+        xpRecoveryFinished = true;
+        log('Einmalige XP-Startanfrage abgelaufen; normale Datenpruefung bleibt aktiv.');
+      } else if (!xpRecoveryWaitingReported) {
+        xpRecoveryWaitingReported = true;
+        log('Einmalige XP-Startpruefung wartet auf eine sichere Wiederherstellung.');
+      }
+    }
+  }
+  if (stopping) return { status: 'pending', code: 'LEVELING_RETRY_PENDING' };
+  return provisionLeveling(client);
+}
 
 async function setupCommunityFeature(key, label, provision) {
   if (migrationPending || stopping || communityJobs.get(key)?.busy || !client.isReady()) return;
@@ -102,7 +155,7 @@ async function setupCommunityFeature(key, label, provision) {
 }
 const setupApplications = () => setupCommunityFeature('applications', 'Tester- und Creator-Bewerbungen', provisionApplications);
 const setupSuggestions = () => setupCommunityFeature('suggestions', 'Vorschlaege und Abstimmungen', provisionSuggestions);
-const setupLeveling = () => setupCommunityFeature('leveling', 'XP und Level-Rollen', provisionLeveling);
+const setupLeveling = () => setupCommunityFeature('leveling', 'XP und Level-Rollen', provisionLevelingWithRecovery);
 const setupMemberHub = () => setupCommunityFeature('member-hub', 'Willkommen und Rollenwahl', provisionMemberHub);
 const setupGameStats = () => setupCommunityFeature('game-stats', 'Roblox-Spielstatistiken', provisionGameStats);
 const setupGiveaways = () => setupCommunityFeature('giveaways', 'Giveaway-System', provisionGiveaways);

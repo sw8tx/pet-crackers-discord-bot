@@ -6,7 +6,7 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { Client, Collection, ComponentType, createComponentBuilder } = require('../bot/node_modules/discord.js');
-const { readEmojiIds, icon, emoji, brandedHeader } = require('../bot/community-theme.cjs');
+const { readEmojiIds, icon, emoji, brandedHeader, brandedBanner, brandedPanelHeader } = require('../bot/community-theme.cjs');
 const manifest = require('../bot/emoji-manifest.json');
 const GUILD_ID = '100000000000000001';
 const EMOJI_ID = '600000000000000001';
@@ -99,4 +99,22 @@ test('branded headers serialize with the immutable transparent icon and reject a
     'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/emotes/pet-crackers-icons-1/pc_ticket.webp');
   assert.deepEqual(createComponentBuilder(header).toJSON(), header);
   assert.throws(() => brandedHeader('## Support', 'Choose an area.', '../other'), /Unknown/);
+});
+
+test('full-width banners accept only fixed project artwork and leave native instructions outside the image', () => {
+  const [heading, banner, description] = brandedPanelHeader('## Support', 'Choose a support area.', 'support').map(item => item.toJSON());
+  assert.equal(heading.type, ComponentType.TextDisplay);
+  assert.equal(heading.content, '## Support');
+  assert.equal(description.type, ComponentType.TextDisplay);
+  assert.equal(description.content, 'Choose a support area.');
+  assert.equal(banner.type, ComponentType.MediaGallery);
+  assert.equal(banner.items.length, 1);
+  assert.deepEqual(banner.items[0].media, { url: 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-v3/support.webp' });
+  assert.equal(banner.items[0].description, 'Pet Crackers Support Desk');
+  assert.deepEqual(createComponentBuilder(banner).toJSON(), banner);
+  assert.equal(brandedBanner('levels').toJSON().items[0].media.url,
+    'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-v2/levels.webp');
+  for (const invalid of ['../support', 'https://example.com/image.webp', '__proto__', 'constructor', null, { toString: () => 'support' }]) {
+    assert.throws(() => brandedBanner(invalid), /Unknown Pet Crackers banner/);
+  }
 });

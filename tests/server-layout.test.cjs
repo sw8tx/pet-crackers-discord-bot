@@ -331,7 +331,7 @@ test('invalid completed maps, duplicate bindings and unknown version markers are
 });
 
 test('missing layout with persistent feature evidence never guesses a guild or reads private payloads', async t => {
-  for (const name of ['emoji-import.json', 'applications-panel.json', 'server-guard.json', 'giveaways.json', 'support-desk', 'server-health', 'community-history']) {
+  for (const name of ['emoji-import.json', 'applications-panel.json', 'leveling-recovery.json', 'server-guard.json', 'giveaways.json', 'support-desk', 'server-health', 'community-history']) {
     const env = await environment(t, { id: '100000000000000002' });
     const evidence = path.join(env.dataDir, name);
     if (!name.endsWith('.json')) await fs.mkdir(evidence);

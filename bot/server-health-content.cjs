@@ -1,7 +1,7 @@
 'use strict';
 
 const { ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags, SeparatorBuilder, TextDisplayBuilder } = require('discord.js');
-const { icon, emoji } = require('./community-theme.cjs');
+const { icon, emoji, brandedBanner } = require('./community-theme.cjs');
 const { SETUP_ISSUE_TEXT } = require('./setup-diagnostics.cjs');
 
 const HEALTH_VERSION = 'pet-crackers-server-health-1';
@@ -48,7 +48,7 @@ function controls(nonce, page, emojiIds) {
 }
 function buildPermissionDashboard({ snapshot, nonce, emojiIds }) {
   const checks = snapshot.permissions;
-  const sections = [text(`## ${icon(emojiIds, 'pc_key', '🔑')} Permission Checks`)];
+  const sections = [text(`## ${icon(emojiIds, 'pc_key', '🔑')} Permission Checks`), brandedBanner('server-health')];
   if (!checks || checks.state === 'not_needed') {
     sections.push(text('No permission failures are currently reported. Return to Overview for each system’s last check.'));
   } else {
@@ -95,6 +95,7 @@ function buildSetupDashboard({ snapshot, nonce, emojiIds }) {
   const checks = snapshot.setup;
   return message([
     text(`## ${icon(emojiIds, 'pc_check', '✅')} Setup Checks`),
+    brandedBanner('server-health'),
     text('Review the saved channel layout, seven level roles and 25 Pet Crackers icons against Discord’s current response.'),
     setupSection('Channels & categories', checks?.layout, 16),
     setupSection('Level roles', checks?.roles, 7),
@@ -133,7 +134,7 @@ function buildHealthDashboard({ snapshot, nonce, emojiIds = {}, page = 'overview
       ? 'Future report times cannot confirm readiness. Check the bot computer’s clock; wait for the next automatic check.' : '',
   ].filter(Boolean).join('\n');
   return message([
-    text(`## ${icon(emojiIds, 'pc_shield', '🛡️')} Server Health`), text(runtime),
+    text(`## ${icon(emojiIds, 'pc_shield', '🛡️')} Server Health`), brandedBanner('server-health'), text(runtime),
     new SeparatorBuilder().setDivider(true), text('### Community setup\n' + first),
     new SeparatorBuilder().setDivider(true), text('### Live systems\n' + second),
     ...(freshness ? [text(freshness)] : []),

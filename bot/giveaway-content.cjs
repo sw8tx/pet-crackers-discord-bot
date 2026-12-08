@@ -4,7 +4,7 @@ const {
   ActionRowBuilder, ButtonBuilder, ButtonStyle, LabelBuilder, MessageFlags,
   ModalBuilder, SeparatorBuilder, TextDisplayBuilder, TextInputBuilder, TextInputStyle,
 } = require('discord.js');
-const { icon, emoji, brandedHeader } = require('./community-theme.cjs');
+const { icon, emoji, brandedPanelHeader } = require('./community-theme.cjs');
 
 const GIVEAWAY_VERSION = 'pet-crackers-giveaways-1';
 const GIVEAWAY_IDS = Object.freeze({
@@ -43,8 +43,8 @@ function message(components, ephemeral = false) {
 }
 function buildGiveawayPanel({ emojiIds = {} } = {}) {
   return message([
-    brandedHeader(`## ${icon(emojiIds, 'pc_gift', '🎁')} A Little Something to Celebrate`,
-      'Join community giveaways right here. Open an active giveaway and choose **Enter Giveaway** — one entry per person.', 'pc_gift'),
+    ...brandedPanelHeader(`## ${icon(emojiIds, 'pc_gift', '🎁')} A Little Something to Celebrate`,
+      'Join community giveaways right here. Open an active giveaway and choose **Enter Giveaway** — one entry per person.', 'giveaways'),
     text(`${icon(emojiIds, 'pc_trophy', '🏆')} **A fair draw**\nWinners are selected randomly from saved entries when the timer ends.\n\n`
       + `${icon(emojiIds, 'pc_bell', '🔔')} **Follow the result**\nThe original giveaway card updates with its winners. Staff confirm eligibility and arrange delivery in the server.`),
     separator(),

@@ -1,5 +1,6 @@
 'use strict';
 
+const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const {
@@ -8,8 +9,9 @@ const {
 } = require('discord.js');
 const { LEVEL_ROLES, validateLevelRoleState } = require('./level-roles.cjs');
 const { assertRoleChannelSafety, assertRoleMutationSafety } = require('./role-safety.cjs');
+const { brandedBanner } = require('./community-theme.cjs');
 const {
-  dataDirectory, readJson, writeJson, lock, problem, snowflake, object, now, loadLayout,
+  dataDirectory, readJson, writeJson, lock, problem, snowflake, nonce, object, now, loadLayout,
 } = require('./community-core.cjs');
 
 const LEVELING_VERSION = 'pet-crackers-leveling-1';
@@ -76,6 +78,7 @@ function progressForXp(xp) {
   };
 }
 function filename(dir) { return path.join(dir, 'leveling.json'); }
+function recoveryFilename(dir) { return path.join(dir, 'leveling-recovery.json'); }
 function blankMember() {
   return { xp: 0, lastMessageId: null, lastAwardAt: 0, ownedRoleIds: [], roleAttempt: null, roleWork: false, nextRoleRetryAt: 0, roleFailures: 0 };
 }
@@ -91,6 +94,7 @@ function validateState(state, context) {
       !object(state.commands) || !object(state.members) || Object.keys(state.members).length > MAX_MEMBERS) throw problem('STATE_INVALID');
   if (state.guildId !== context.guild.id) throw problem('GUILD_BINDING_CONFLICT');
   if (state.botId !== context.botId) throw problem('BOT_BINDING_CONFLICT');
+  if (state.recoveryId !== undefined && !nonce(state.recoveryId)) throw problem('STATE_INVALID');
   const commandIds = new Set();
   for (const [name, command] of Object.entries(state.commands)) {
     if (!COMMAND_NAMES.has(name) || !object(command) || !snowflake(command.id) ||
@@ -118,10 +122,121 @@ async function getState(dir, context, timestamp, create = false) {
   const saved = await readJson(filename(dir), STATE_LIMIT);
   if (saved !== null) return validateState(saved, context);
   if (!create) throw problem('LAYOUT_PENDING');
+  // An accepted one-time cloud recovery remains evidence of prior XP state,
+  // even if its commands or index are removed later. Never repeat the reset.
+  let priorRecovery;
+  try { priorRecovery = await fs.lstat(recoveryFilename(dir)); }
+  catch (error) { if (error.code !== 'ENOENT') throw problem('STATE_INVALID'); }
+  if (priorRecovery) throw problem('STATE_INVALID');
   await assertFreshInstall(context);
   const state = newState(context, timestamp);
   await saveState(dir, state);
   return state;
+}
+
+async function readRecoveryJson(file, max) {
+  let stat;
+  try { stat = await fs.lstat(file); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw problem('STATE_INVALID'); }
+  if (!stat.isFile() || stat.size > max) throw problem('STATE_INVALID');
+  const value = await readJson(file, max);
+  if (value === null) throw problem('STATE_INVALID');
+  return value;
+}
+function recoveryBinding(client, context, options) {
+  if (client.user?.id !== context.botId || client.application?.id !== context.botId ||
+      (options.expectedBotId !== undefined && options.expectedBotId !== context.botId)) throw problem('BOT_BINDING_CONFLICT');
+  if (options.expectedGuildId !== undefined && options.expectedGuildId !== context.guild.id) throw problem('GUILD_BINDING_CONFLICT');
+}
+function validateRecovery(receipt, context, recoveryId) {
+  if (!object(receipt) || receipt.schema !== 1 || receipt.kind !== 'cloud-xp-fresh-start' ||
+      !nonce(receipt.recoveryId) || receipt.recoveryId !== recoveryId || !integer(receipt.activatedAt) ||
+      typeof receipt.initialStateSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(receipt.initialStateSha256) ||
+      receipt.guildId !== context.guild.id || receipt.botId !== context.botId) throw problem('STATE_INVALID');
+  return receipt;
+}
+function recoveryCommitCheck(options) {
+  const result = options.assertCanCommit();
+  if (result && typeof result.then === 'function') {
+    void Promise.resolve(result).catch(() => {});
+    throw problem('STATE_INVALID');
+  }
+  if (result !== undefined && result !== true) throw problem('STATE_INVALID');
+}
+async function writeExclusive(file, bytes) {
+  const handle = await fs.open(file, 'wx', 0o600);
+  try { await handle.writeFile(bytes); await handle.sync(); }
+  finally { await handle.close(); }
+}
+function stateDigest(state) { return crypto.createHash('sha256').update(JSON.stringify(state, null, 2) + '\n').digest('hex'); }
+
+// Explicit operational recovery only: normal provisioning never calls this.
+// A caller must supply one reviewed request nonce and a bounded commit guard.
+// This restores new XP operation, not the unavailable Windows member history.
+async function initializeFreshXpAfterCloudMove(client, options = {}) {
+  if (!nonce(options.recoveryId) || typeof options.assertCanCommit !== 'function') {
+    throw problem('STATE_INVALID');
+  }
+  const dir = dataDirectory(options);
+  return lock(filename(dir), async () => {
+    const context = await loadLayout(client, dir);
+    recoveryBinding(client, context, options);
+    const directory = await fs.lstat(dir);
+    if (!directory.isDirectory()) throw problem('STATE_INVALID');
+    const receipt = await readRecoveryJson(recoveryFilename(dir), 4096);
+    if (receipt) validateRecovery(receipt, context, options.recoveryId);
+    const existing = await readRecoveryJson(filename(dir), STATE_LIMIT);
+    if (existing) {
+      validateState(existing, context);
+      if (receipt && (existing.recoveryId !== receipt.recoveryId || existing.activatedAt !== receipt.activatedAt)) throw problem('STATE_INVALID');
+      return { status: receipt ? 'already-initialized' : 'existing-state-preserved' };
+    }
+    // Even an interrupted first write consumes this operation. Only a present,
+    // exact result can reconcile a lost write response; absence proves nothing.
+    if (receipt) throw problem('XP_RECOVERY_ALREADY_ATTEMPTED');
+    const guild = await context.guild.fetch();
+    if (!guild || guild.id !== context.guild.id || guild.available === false) throw problem('GUILD_BINDING_CONFLICT');
+    const commands = await guild.commands.fetch();
+    if (!commands || typeof commands.entries !== 'function' || typeof commands.values !== 'function') throw problem('COMMAND_STATE_UNCERTAIN');
+    const listed = [...commands.entries()];
+    if (listed.length > 1000 || listed.some(([id, command]) => !snowflake(id) || command?.id !== id ||
+        !commandBelongs(command, context) || typeof command.name !== 'string' || !command.name.length)) throw problem('COMMAND_STATE_UNCERTAIN');
+    const state = newState(context, now(options));
+    state.recoveryId = options.recoveryId;
+    for (const spec of COMMANDS) {
+      const matches = listed.map(([, command]) => command).filter(command => command.name === spec.name);
+      if (matches.length > 1 || (matches.length && commandSignature(matches[0]) !== commandSignature(spec))) throw problem('COMMAND_NAME_CONFLICT');
+      if (matches.length) state.commands[spec.name] = { id: matches[0].id, signature: commandSignature(spec) };
+    }
+    if (!Object.keys(state.commands).length) return { status: 'not-required' };
+    const current = await loadLayout(client, dir);
+    recoveryBinding(client, current, options);
+    if (current.guild.id !== context.guild.id || current.botId !== context.botId ||
+        JSON.stringify(current.layout) !== JSON.stringify(context.layout)) throw problem('GUILD_BINDING_CONFLICT');
+    const appeared = await readRecoveryJson(filename(dir), STATE_LIMIT);
+    if (appeared) { validateState(appeared, current); return { status: 'existing-state-preserved' }; }
+    const accepted = { schema: 1, kind: 'cloud-xp-fresh-start', recoveryId: options.recoveryId,
+      guildId: context.guild.id, botId: context.botId, activatedAt: state.activatedAt, initialStateSha256: stateDigest(state) };
+    recoveryCommitCheck(options);
+    try { await writeExclusive(recoveryFilename(dir), JSON.stringify(accepted, null, 2) + '\n'); }
+    catch (error) { throw problem(error.code === 'EEXIST' ? 'XP_RECOVERY_ALREADY_ATTEMPTED' : 'STATE_WRITE_FAILED'); }
+    const temporary = filename(dir) + '.recovery-' + crypto.randomBytes(12).toString('hex') + '.tmp';
+    try {
+      await writeExclusive(temporary, JSON.stringify(state, null, 2) + '\n');
+      recoveryCommitCheck(options);
+      // link creates the final name only if absent. rename would overwrite an
+      // index that appeared concurrently after the last local check.
+      await fs.link(temporary, filename(dir));
+    } catch {
+      const written = await readRecoveryJson(filename(dir), STATE_LIMIT);
+      if (written && stateDigest(written) === accepted.initialStateSha256) {
+        validateState(written, context);
+        return { status: 'initialized', recoveredWrite: true };
+      }
+      throw problem('XP_RECOVERY_WRITE_UNCERTAIN');
+    } finally { await fs.unlink(temporary).catch(() => {}); }
+    return { status: 'initialized' };
+  });
 }
 async function readMemberProgress(client, options = {}) {
   const userId = options.userId;
@@ -469,6 +584,7 @@ function buildRank(userId, xp, channels = {}) {
   const bar = '▰'.repeat(filled) + '▱'.repeat(10 - filled);
   return response([
     text('## 🌟 Community Rank'),
+    brandedBanner('levels'),
     text(`<@${userId}>\n**Level ${level}** · **${number(xp)} XP**\n${bar}\n${level === MAX_LEVEL ? 'Maximum level reached — amazing dedication!' : `${number(progress.xpToNextLevel)} XP until Level ${progress.nextLevel}.`}`),
     separator(),
     text(`🏅 **Earned milestone:** ${milestone === null ? 'Your first milestone is Level 1.' : `Level ${milestone}`}\n${nextMilestone ? `🎯 **Next milestone:** Level ${nextMilestone} · ${number(progress.xpToNextMilestone)} XP to go.` : '💎 You have reached every level milestone.'}`),
@@ -481,6 +597,7 @@ function buildLeaderboard(members) {
   const medals = ['🥇', '🥈', '🥉'];
   return response([
     text('## 🏆 Community Leaderboard'),
+    brandedBanner('levels'),
     text(entries.length ? entries.map(([id, member], index) => `${medals[index] || `**${index + 1}.**`} <@${id}> — **Level ${levelForXp(member.xp)}** · ${number(member.xp)} XP`).join('\n') : 'The first page is yours to write. Chat in general or share in media to start earning XP!'),
     separator(),
     text('-# Top 10 members by community XP. Use /rank to check your progress. In-game progress is separate.'),
@@ -516,5 +633,5 @@ async function handleLevelInteraction(interaction, options = {}) {
 module.exports = {
   LEVELING_VERSION, XP_PER_MESSAGE, XP_COOLDOWN_MS, COMMANDS,
   levelForXp, xpForLevel, milestoneForLevel, buildRank, buildLeaderboard,
-  provisionLeveling, handleXpMessage, handleLevelInteraction, readMemberProgress,
+  provisionLeveling, handleXpMessage, handleLevelInteraction, readMemberProgress, initializeFreshXpAfterCloudMove,
 };

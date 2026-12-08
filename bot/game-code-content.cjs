@@ -2,7 +2,7 @@
 
 const { ActionRowBuilder, ButtonBuilder, ButtonStyle, LabelBuilder, MessageFlags, ModalBuilder,
   SeparatorBuilder, TextDisplayBuilder, TextInputBuilder, TextInputStyle } = require('discord.js');
-const { icon, emoji, brandedHeader } = require('./community-theme.cjs');
+const { icon, emoji, brandedPanelHeader } = require('./community-theme.cjs');
 
 const CODE_VERSION = 'pet-crackers-game-codes-1';
 const CODE_IDS = Object.freeze({ add: 'pc:codes:add', active: 'pc:codes:active', help: 'pc:codes:help',
@@ -39,8 +39,8 @@ function button(id, label, style, name, fallback, ids, disabled = false) {
 function buildGameCodePanel({ emojiIds = {}, activeCount = 0, hasRecords = false } = {}) {
   if (!Number.isInteger(activeCount) || activeCount < 0 || activeCount > 25) throw new TypeError('Invalid code count.');
   return message([
-    brandedHeader(`## ${icon(emojiIds, 'pc_key', '🔑')} Little Codes, Lovely Rewards`,
-      'Official game codes listed by the Pet Crackers team. Copy a listed code and redeem it inside the game.', 'pc_key'),
+    ...brandedPanelHeader(`## ${icon(emojiIds, 'pc_key', '🔑')} Little Codes, Lovely Rewards`,
+      'Official game codes listed by the Pet Crackers team. Copy a listed code and redeem it inside the game.', 'codes'),
     text(activeCount ? `**${activeCount} active code${activeCount === 1 ? '' : 's'} listed.** Open **Active Codes** to see them together.`
       : hasRecords ? '**No active codes right now.** Check back for the next team announcement.' : '**No codes published yet.** The team will share official codes here when they are ready.'),
     text('🎁 **Check the reward** · Each card explains the team-listed reward.\n⏳ **Watch the expiry** · Expired or withdrawn codes stay marked on their original cards.'),

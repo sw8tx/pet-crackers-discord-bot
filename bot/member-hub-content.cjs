@@ -4,7 +4,7 @@ const {
   ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags, StringSelectMenuBuilder,
   StringSelectMenuOptionBuilder, SeparatorBuilder, TextDisplayBuilder,
 } = require('discord.js');
-const { icon, emoji, brandedHeader } = require('./community-theme.cjs');
+const { icon, emoji, brandedBanner, brandedPanelHeader } = require('./community-theme.cjs');
 
 const HUB_VERSION = 'pet-crackers-member-hub-1';
 const HUB_IDS = Object.freeze({ roles: 'pc:member:roles', profile: 'pc:member:profile', guide: 'pc:member:guide',
@@ -33,8 +33,8 @@ function button(key, label, style, glyph, fallback, ids) {
 function buildMemberHub({ channels = {}, emojiIds = {} } = {}) {
   const i = (name, fallback) => icon(emojiIds, name, fallback);
   return message([
-    brandedHeader(`## ${i('pc_paw', '🐾')} Your Pet Crackers Home`,
-      'A little place for big adventures. Set up your community profile and make yourself at home.', 'pc_paw'),
+    ...brandedPanelHeader(`## ${i('pc_paw', '🐾')} Your Pet Crackers Home`,
+      'A little place for big adventures. Set up your community profile and make yourself at home.', 'member-hub'),
     text(`${i('pc_book', '📖')} **Start with the rules**\nRead ${channel(channels, 'rules')}, then mark them as read below. You will receive the **Community Member** badge.\n\n`
       + `${i('pc_bell', '🔔')} **Choose what you hear about**\nPick your news, giveaway, playtest and event roles. You can also show which platforms you play on.\n\n`
       + `${i('pc_chat', '💬')} **Meet the community**\nSay hello in ${channel(channels, 'general')}, share a moment in ${channel(channels, 'media')}, or bring an idea to ${channel(channels, 'suggestions')}.`),
@@ -87,7 +87,7 @@ function buildMemberProfile({ userId, progress = null, roles = null, rulesReadAt
   }
   const i = (name, fallback) => icon(emojiIds, name, fallback);
   const number = value => value.toLocaleString('en-US');
-  const parts = [text('## ' + i('pc_paw', '🐾') + ' Your Community Profile'), text(`<@${userId}>`)];
+  const parts = [text('## ' + i('pc_paw', '🐾') + ' Your Community Profile'), brandedBanner('member-hub'), text(`<@${userId}>`)];
   if (progress === null) parts.push(text(`${i('pc_star', '⭐')} **Community XP**\nYour saved progress is unavailable right now. Try My Profile or **/rank** again shortly.`));
   else {
     const filled = Math.floor(progress.levelProgressPercent / 10);
@@ -140,6 +140,7 @@ function buildServerGuide({ channels = {}, emojiIds = {} } = {}) {
   const i = (name, fallback) => icon(emojiIds, name, fallback);
   return message([
     text('## ' + i('pc_scroll', '📜') + ' Find Your Way'),
+    brandedBanner('member-hub'),
     text(`${i('pc_paw', '🐾')} **Start Here**\n`
       + `1. Read **Server Rules** in ${channel(channels, 'rules')}. The same panel contains useful links, perks and community information.\n`
       + `2. In ${channel(channels, 'welcome')}, press **I've Read the Rules** for your **Community Member** badge.\n`

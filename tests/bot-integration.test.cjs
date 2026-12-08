@@ -20,7 +20,7 @@ const MODULES = {
   './bug-reports.cjs': ['provisionBugReports', 'handleBugReportInteraction'],
   './applications.cjs': ['provisionApplications', 'handleApplicationInteraction'],
   './suggestions.cjs': ['provisionSuggestions', 'handleSuggestionInteraction'],
-  './leveling.cjs': ['provisionLeveling', 'handleXpMessage', 'handleLevelInteraction'],
+  './leveling.cjs': ['provisionLeveling', 'handleXpMessage', 'handleLevelInteraction', 'initializeFreshXpAfterCloudMove'],
   './member-hub.cjs': ['provisionMemberHub', 'handleMemberHubInteraction'],
   './game-stats.cjs': ['provisionGameStats', 'handleGameStatsInteraction'],
   './giveaways.cjs': ['provisionGiveaways', 'handleGiveawayInteraction'],
@@ -508,4 +508,95 @@ test('pending migration preserves monotonic watchdog recovery and its disconnect
   env.firePeriod(15000); await flush();
   assert.deepEqual(env.trace.filter(item => item.event === 'exit').map(item => item.code), [1]);
   assert.equal(env.calls.length, 0);
+});
+
+const recoveryId = 'c0ffee1234567890abcdef12';
+const recoveryEnvironment = expiresAt => ({ PET_CRACKERS_XP_RECOVERY_REQUEST: JSON.stringify({
+  id: recoveryId, expiresAt: expiresAt || '2026-12-07T22:10:00.000Z',
+}) });
+
+test('one authorized XP recovery is tracked after readiness and does not delay other systems', async () => {
+  const pending = latch(); let options;
+  const env = harness({ environment: recoveryEnvironment(), initializeFreshXpAfterCloudMove: async (client, value) => {
+    options = value; value.assertCanCommit(); return pending.promise;
+  } });
+  env.ready(); await flush();
+  assert.equal(env.count('initializeFreshXpAfterCloudMove'), 1);
+  assert.equal(env.count('provisionLeveling'), 0);
+  assert.ok(NEW_FEATURES.every(name => env.count(name) === 1));
+  const readyAt = env.trace.findIndex(item => item.type === 'bot-ready');
+  assert.ok(readyAt < env.trace.findIndex(item => item.name === 'initializeFreshXpAfterCloudMove'));
+  assert.equal(options.recoveryId, recoveryId);
+  env.firePeriod(60000); await flush();
+  assert.equal(env.count('initializeFreshXpAfterCloudMove'), 1, 'The same XP job cannot overlap.');
+  pending.release({ status: 'initialized' }); await flush();
+  assert.equal(env.count('provisionLeveling'), 1);
+  env.firePeriod(60000); await flush();
+  assert.equal(env.count('initializeFreshXpAfterCloudMove'), 1, 'An accepted attempt is not requested twice in one process.');
+  assert.equal(env.count('provisionLeveling'), 2);
+});
+
+test('absent, invalid, expired or unbounded recovery configuration never initializes XP', async () => {
+  const invalid = [undefined, '', '{', '[]', '{}',
+    JSON.stringify({ id: recoveryId, expiresAt: '2026-12-07T22:10:00.000Z', extra: true }),
+    JSON.stringify({ id: 'foreign-value', expiresAt: '2026-12-07T22:10:00.000Z' }),
+    JSON.stringify({ id: recoveryId, expiresAt: '2026-12-07T22:00:00.000Z' }),
+    JSON.stringify({ id: recoveryId, expiresAt: '2026-12-07T22:15:00.001Z' }),
+    JSON.stringify({ id: recoveryId, expiresAt: '2026-12-07T22:10:00+00:00' }), ' '.repeat(513)];
+  for (const raw of invalid) {
+    const env = harness({ environment: { PET_CRACKERS_XP_RECOVERY_REQUEST: raw } });
+    env.ready(); await flush();
+    assert.equal(env.count('initializeFreshXpAfterCloudMove'), 0);
+    assert.equal(env.count('provisionLeveling'), 1, 'Ordinary validation stays active.');
+  }
+  const pending = pendingHarness({ environment: { ...recoveryEnvironment(), PET_CRACKERS_MIGRATION_MODE: 'pending' } });
+  pending.ready(); await flush();
+  assert.equal(pending.calls.length, 0, 'Migration mode must not import or attempt recovery.');
+});
+
+test('XP recovery rechecks wall and monotonic expiry after slow work without changing normal provisioning', async () => {
+  for (const elapsed of ['wall', 'monotonic']) {
+    const pending = latch(); let options;
+    const env = harness({ environment: recoveryEnvironment(), initializeFreshXpAfterCloudMove: async (client, value) => {
+      options = value; await pending.promise; value.assertCanCommit(); return { status: 'initialized' };
+    } });
+    env.ready(); await flush();
+    if (elapsed === 'wall') env.clock.wall += 600001;
+    else { env.clock.wall -= 86400000; env.clock.monotonic += 600001; }
+    assert.throws(() => options.assertCanCommit(), /XP_RECOVERY_NOT_ACTIVE/);
+    pending.release(); await flush();
+    assert.equal(env.count('provisionLeveling'), 1);
+    env.firePeriod(60000); await flush();
+    assert.equal(env.count('initializeFreshXpAfterCloudMove'), 1, 'Expired requests cannot be revived by later ticks.');
+    assert.ok(env.logs.some(value => value.includes('Startanfrage abgelaufen')));
+  }
+});
+
+test('a failed XP recovery keeps normal state checks and sanitizes its error on bounded retry', async () => {
+  const env = harness({ environment: recoveryEnvironment(), initializeFreshXpAfterCloudMove: async () => {
+    throw new Error('private-state-and-credential-example');
+  } });
+  env.ready(); await flush();
+  assert.equal(env.count('initializeFreshXpAfterCloudMove'), 1);
+  assert.equal(env.count('provisionLeveling'), 1);
+  env.firePeriod(60000); await flush();
+  assert.equal(env.count('initializeFreshXpAfterCloudMove'), 2);
+  assert.equal(env.count('provisionLeveling'), 2);
+  assert.ok(env.logs.every(value => !value.includes('private-state-and-credential-example')));
+  assert.equal(env.logs.filter(value => value.includes('Startpruefung wartet')).length, 1);
+});
+
+test('shutdown invalidates pending XP initialization and drains it before destroying Discord', async () => {
+  const pending = latch(); let options;
+  const env = harness({ environment: recoveryEnvironment(), initializeFreshXpAfterCloudMove: async (client, value) => {
+    options = value; await pending.promise; value.assertCanCommit(); return { status: 'initialized' };
+  } });
+  env.ready(); await flush();
+  env.process.emit('SIGTERM'); await flush();
+  assert.throws(() => options.assertCanCommit(), /XP_RECOVERY_NOT_ACTIVE/);
+  assert.equal(env.trace.some(value => value.event === 'destroy'), false);
+  pending.release(); await flush();
+  assert.equal(env.count('provisionLeveling'), 0);
+  assert.equal(env.trace.filter(value => value.event === 'destroy').length, 1);
+  assert.deepEqual(env.trace.filter(value => value.event === 'exit').map(value => value.code), [0]);
 });

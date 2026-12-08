@@ -2,9 +2,35 @@
 
 const path = require('node:path');
 const { readJson, object, snowflake } = require('./community-core.cjs');
-const { SectionBuilder, TextDisplayBuilder, ThumbnailBuilder } = require('discord.js');
+const { MediaGalleryBuilder, MediaGalleryItemBuilder, SectionBuilder, TextDisplayBuilder, ThumbnailBuilder } = require('discord.js');
 const manifest = require('./emoji-manifest.json');
 const specs = new Map(manifest.emojis.map(item => [item.name, item]));
+const BANNERS = Object.freeze({
+  'member-hub': ['community-v3/member-hub.webp', 'Pet Crackers Member Hub'],
+  support: ['community-v3/support.webp', 'Pet Crackers Support Desk'],
+  applications: ['community-v3/applications.webp', 'Pet Crackers Applications'],
+  suggestions: ['community-v3/suggestions.webp', 'Pet Crackers Suggestions'],
+  'game-status': ['community-v3/game-status.webp', 'Pet Crackers Game Status'],
+  'server-health': ['community-v3/server-health.webp', 'Pet Crackers Server Health'],
+  'server-safety': ['community-v3/server-safety.webp', 'Pet Crackers Server Safety'],
+  codes: ['community-v2/codes.webp', 'Pet Crackers Game Codes'],
+  giveaways: ['community-v2/giveaways.webp', 'Pet Crackers Giveaways'],
+  levels: ['community-v2/levels.webp', 'Pet Crackers Community Levels'],
+});
+
+// Decorative banners use fixed, versioned project assets. All headings,
+// instructions and controls remain native components when an image cannot load.
+function brandedBanner(name) {
+  if (typeof name !== 'string' || !Object.hasOwn(BANNERS, name)) throw new TypeError('Unknown Pet Crackers banner.');
+  const [filename, description] = BANNERS[name];
+  return new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder()
+    .setURL('https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/' + filename)
+    .setDescription(description));
+}
+function brandedPanelHeader(title, description, bannerName) {
+  return [new TextDisplayBuilder().setContent(title), brandedBanner(bannerName),
+    new TextDisplayBuilder().setContent(description)];
+}
 
 // Optional custom artwork must never block a usable interaction. Only the
 // imported, exact-name, unrestricted current guild emoji is used; all other
@@ -45,4 +71,4 @@ function brandedHeader(title, description, assetName) {
       .setDescription('Pet Crackers ' + assetName.slice(3).replaceAll('_', ' ') + ' icon'));
 }
 
-module.exports = { readEmojiIds, icon, emoji, brandedHeader };
+module.exports = { readEmojiIds, icon, emoji, brandedHeader, brandedBanner, brandedPanelHeader };

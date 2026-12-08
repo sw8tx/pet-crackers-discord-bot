@@ -5,7 +5,7 @@ const {
   ModalBuilder, SeparatorBuilder, SeparatorSpacingSize, StringSelectMenuBuilder,
   StringSelectMenuOptionBuilder, TextDisplayBuilder, TextInputBuilder, TextInputStyle,
 } = require('discord.js');
-const { icon, emoji, brandedHeader } = require('./community-theme.cjs');
+const { icon, emoji, brandedPanelHeader } = require('./community-theme.cjs');
 
 const SUGGESTIONS_VERSION = 'pet-crackers-suggestions-2';
 const SUGGESTION_IDS = Object.freeze({
@@ -65,8 +65,8 @@ function message(components, ephemeral = false) {
 }
 function buildSuggestionPanel({ emojiIds = {} } = {}) {
   return message([
-    brandedHeader('## ' + icon(emojiIds, 'pc_sparkles', '💡') + ' Share a Little Spark',
-      'Have an idea for **Pet Crackers**? Help shape the next pets, features and quality-of-life improvements.', 'pc_sparkles'),
+    ...brandedPanelHeader('## ' + icon(emojiIds, 'pc_sparkles', '💡') + ' Share a Little Spark',
+      'Have an idea for **Pet Crackers**? Help shape the next pets, features and quality-of-life improvements.', 'suggestions'),
     text('📝 **One idea, clearly explained**\nTell us what you would change and why players would enjoy it.\n\n'
       + '🐾 **Make your voice count**\nVote on ideas below. Select the same vote again to remove it.\n\n'
       + '🗓️ **Follow its progress**\nThe team can mark ideas Under Review, Planned, Added or Declined with a public explanation. Open Review History on an idea to read saved decisions.'),

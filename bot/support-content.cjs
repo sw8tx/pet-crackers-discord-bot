@@ -2,7 +2,7 @@
 
 const { ActionRowBuilder, ButtonBuilder, ButtonStyle, LabelBuilder, MessageFlags, ModalBuilder,
   SeparatorBuilder, StringSelectMenuBuilder, StringSelectMenuOptionBuilder, TextDisplayBuilder, TextInputBuilder, TextInputStyle } = require('discord.js');
-const { icon, emoji, brandedHeader } = require('./community-theme.cjs');
+const { icon, emoji, brandedPanelHeader } = require('./community-theme.cjs');
 const { SUPPORT_HISTORY_LIMIT, SUPPORT_NOTE_LIMIT, validateSupportWorkflow, lastSupportNote } = require('./support-workflow.cjs');
 
 const SUPPORT_VERSION = 'pet-crackers-support-1';
@@ -60,8 +60,8 @@ function buildSupportPanel({ emojiIds = {} } = {}) {
     .addOptions(Object.entries(SUPPORT_AREAS).map(([key, area]) => new StringSelectMenuOptionBuilder()
       .setLabel(area.label).setDescription(area.description).setValue(key).setEmoji(emoji(emojiIds, area.icon, area.emoji))));
   return message([
-    brandedHeader(`## ${icon(emojiIds, 'pc_ticket', '🎟️')} Pet Crackers Support Desk`,
-      'Need a hand? Choose an area below and tell us what you need. Your form opens a **private support channel** with the team.', 'pc_ticket'),
+    ...brandedPanelHeader(`## ${icon(emojiIds, 'pc_ticket', '🎟️')} Pet Crackers Support Desk`,
+      'Need a hand? Choose an area below and tell us what you need. Your form opens a **private support channel** with the team.', 'support'),
     text('💬 **General Help** · Questions and guidance\n🛡️ **Player Report** · A private report about a player\n📜 **Appeal** · Request a review\n🤝 **Partnership** · Collaborations and community projects'),
     separator(), new ActionRowBuilder().addComponents(menu),
     new ActionRowBuilder().addComponents(

@@ -14,7 +14,7 @@ const CHANNEL_SPECS = new Map(LAYOUT.flatMap(category => category.channels.map(s
 const FEATURE_EVIDENCE = Object.freeze([
   'emoji-import.json', 'level-roles.json', 'community-panel.json', 'bug-reports.json',
   'applications.json', 'applications-panel.json', 'suggestions.json', 'suggestions-panel.json',
-  'leveling.json', 'member-hub.json', 'member-hub-panel.json', 'support-desk.json', 'support-desk-panel.json',
+  'leveling.json', 'leveling-recovery.json', 'member-hub.json', 'member-hub-panel.json', 'support-desk.json', 'support-desk-panel.json',
   'giveaways.json', 'giveaways-panel.json', 'game-codes.json', 'game-codes-panel.json',
   'game-stats.json', 'game-stats-panel.json', 'server-guard.json', 'server-health.json',
   'bug-reports', 'applications', 'suggestions', 'member-hub', 'support-desk', 'giveaways', 'game-codes', 'game-stats',

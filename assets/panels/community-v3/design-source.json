@@ -1,0 +1,126 @@
+{
+  "version": 3,
+  "created": "2026-12-08",
+  "generator": "Built-in image_gen.imagegen",
+  "reference": "assets/panels/community-v2/creator.webp",
+  "format": "WebP",
+  "width": 1200,
+  "height": 400,
+  "quality": 92,
+  "method": 6,
+  "transparent_background": false,
+  "design": {
+    "palette": [
+      "midnight violet",
+      "lavender",
+      "warm ivory",
+      "pale mint",
+      "soft gold"
+    ],
+    "illustration": "Original lavender cube cat mascot, mint rabbit in Member Hub, one distinct scene per system.",
+    "typography": "Rounded high-contrast display lettering is part of each raster artwork."
+  },
+  "production": "One image-generation call per asset, each using community-v2/creator.webp as a visual reference. Source PNGs were resized proportionally with Pillow LANCZOS and encoded as WebP. No artwork was painted or composed by code.",
+  "assets": [
+    {
+      "file": "member-hub.webp",
+      "name": "member-hub",
+      "title": "Member Hub",
+      "width": 1200,
+      "height": 400,
+      "bytes": 37246,
+      "sha256": "4b6a9f919b5587504fdf48c35f71e1301bf03d5fb880261a0d31d5ac92cde7d0",
+      "source_width": 2172,
+      "source_height": 724,
+      "generation_id": "exec-9e885ea8-9254-43b8-b9e3-fa31279b5c72",
+      "prompt": "Use case: ads-marketing / stylized-concept.\nAsset type: finished Discord community information banner for the existing Pet Crackers bot.\nInput image: the provided Content Creator banner is the exact visual identity reference, not a screenshot or a UI target.\nCreate ONE separate wide 3:1 banner (ideally 2172 x 724 or any exact 3:1 canvas), in the same polished vector-like illustration with subtle painterly shading. Match the reference's midnight violet background (#151124), warm ivory rounded display lettering, small spaced lavender brand line, restrained violet sweeping ribbon, lower-right lilac hill, original cat face and proportions.\nReplace the title with the exact text \"Member Hub\". Above the title put the small exact spaced uppercase text \"PET CRACKERS\". Those are the only words. The title occupies the left two thirds, crisp and large, on one line with generous clear space and safe margins. Below it use the same thin lavender underline with a single four-point star.\nRight third illustration: the same adorable lavender cube-shaped cat warmly welcoming a small mint rabbit beside a tiny ivory paw badge. Keep the mascot and props coherent, beautifully drawn, calm and charming, with readable silhouettes at phone size. One small pale-gold star may sit behind the pets. Keep the art subordinate to the title. Fresh intentional composition, distinct from the original camera scene.\nNo Discord UI, controls, cards, fake buttons, timestamps, live numbers, launch date, photographs, extra text, watermarks, borders, sticker outline, plastic 3D shine, neon glow, glitter or excessive floating objects. Edge-to-edge opaque midnight-violet background; do not make a screenshot or contact sheet. Maintain the exact 3:1 banner shape."
+    },
+    {
+      "file": "support.webp",
+      "name": "support",
+      "title": "Support Desk",
+      "width": 1200,
+      "height": 400,
+      "bytes": 40182,
+      "sha256": "c53a430e168ae89cc6dd0c0bffbc0a2a295282d8db97956cb25956a4effaec12",
+      "source_width": 2172,
+      "source_height": 724,
+      "generation_id": "exec-5af10f30-97f4-4220-9df0-5f4ee41a0b90",
+      "prompt": "Use case: ads-marketing / stylized-concept.\nAsset type: finished Discord community information banner for the existing Pet Crackers bot.\nInput image: the provided Content Creator banner is the exact visual identity reference, not a screenshot or a UI target.\nCreate ONE separate wide 3:1 banner (ideally 2172 x 724 or any exact 3:1 canvas), in the same polished vector-like illustration with subtle painterly shading. Match the reference's midnight violet background (#151124), warm ivory rounded display lettering, small spaced lavender brand line, restrained violet sweeping ribbon, lower-right lilac hill, original cat face and proportions.\nReplace the title with the exact text \"Support Desk\". Above the title put the small exact spaced uppercase text \"PET CRACKERS\". Those are the only words. The title occupies the left two thirds, crisp and large, on one line with generous clear space and safe margins. Below it use the same thin lavender underline with a single four-point star.\nRight third illustration: the same adorable lavender cube-shaped cat wearing a small friendly mint-and-lavender headset, beside one simple pale mint chat bubble with a tiny ivory heart inside. Keep the mascot and props coherent, beautifully drawn, calm and charming, with readable silhouettes at phone size. One small pale-gold star may sit behind the pets. Keep the art subordinate to the title. Fresh intentional composition, distinct from the original camera scene.\nNo Discord UI, controls, cards, fake buttons, timestamps, live numbers, launch date, photographs, extra text, watermarks, borders, sticker outline, plastic 3D shine, neon glow, glitter or excessive floating objects. Edge-to-edge opaque midnight-violet background; do not make a screenshot or contact sheet. Maintain the exact 3:1 banner shape."
+    },
+    {
+      "file": "applications.webp",
+      "name": "applications",
+      "title": "Join the Team",
+      "width": 1200,
+      "height": 400,
+      "bytes": 38032,
+      "sha256": "42799c216db2ee4490c9acba8e8975dc625ed7e38a871c7b9ffbb31206479a7d",
+      "source_width": 2172,
+      "source_height": 724,
+      "generation_id": "exec-9df2a6b4-10f4-4128-a4a4-490d44a69b66",
+      "prompt": "Use case: ads-marketing / stylized-concept.\nAsset type: finished Discord community information banner for the existing Pet Crackers bot.\nInput image: the provided Content Creator banner is the exact visual identity reference, not a screenshot or a UI target.\nCreate ONE separate wide 3:1 banner (ideally 2172 x 724 or any exact 3:1 canvas), in the same polished vector-like illustration with subtle painterly shading. Match the reference's midnight violet background (#151124), warm ivory rounded display lettering, small spaced lavender brand line, restrained violet sweeping ribbon, lower-right lilac hill, original cat face and proportions.\nReplace the title with the exact text \"Join the Team\". Above the title put the small exact spaced uppercase text \"PET CRACKERS\". Those are the only words. The title occupies the left two thirds, crisp and large, on one line with generous clear space and safe margins. Below it use the same thin lavender underline with a single four-point star.\nRight third illustration: the same adorable lavender cube-shaped cat holding a small lavender clipboard with three clean ivory checkmarks, with one modest pale golden star beside it. Keep the mascot and props coherent, beautifully drawn, calm and charming, with readable silhouettes at phone size. One small pale-gold star may sit behind the pets. Keep the art subordinate to the title. Fresh intentional composition, distinct from the original camera scene.\nNo Discord UI, controls, cards, fake buttons, timestamps, live numbers, launch date, photographs, extra text, watermarks, borders, sticker outline, plastic 3D shine, neon glow, glitter or excessive floating objects. Edge-to-edge opaque midnight-violet background; do not make a screenshot or contact sheet. Maintain the exact 3:1 banner shape."
+    },
+    {
+      "file": "suggestions.webp",
+      "name": "suggestions",
+      "title": "Your Ideas",
+      "width": 1200,
+      "height": 400,
+      "bytes": 38828,
+      "sha256": "8a5577b0de815731f83758c591ac3861e8479da22e4b8c18140afb687fae80ef",
+      "source_width": 2172,
+      "source_height": 724,
+      "generation_id": "exec-2efcc2c6-d92d-42fb-a211-7f1156c6bbf3",
+      "prompt": "Use case: ads-marketing / stylized-concept.\nAsset type: finished Discord community information banner for the existing Pet Crackers bot.\nInput image: the provided Content Creator banner is the exact visual identity reference, not a screenshot or a UI target.\nCreate ONE separate wide 3:1 banner (ideally 2172 x 724 or any exact 3:1 canvas), in the same polished vector-like illustration with subtle painterly shading. Match the reference's midnight violet background (#151124), warm ivory rounded display lettering, small spaced lavender brand line, restrained violet sweeping ribbon, lower-right lilac hill, original cat face and proportions.\nReplace the title with the exact text \"Your Ideas\". Above the title put the small exact spaced uppercase text \"PET CRACKERS\". Those are the only words. The title occupies the left two thirds, crisp and large, on one line with generous clear space and safe margins. Below it use the same thin lavender underline with a single four-point star.\nRight third illustration: the same adorable lavender cube-shaped cat beside a warm pale-golden light bulb and a little mint sketchpad showing only a simple four-point-star doodle. Keep the mascot and props coherent, beautifully drawn, calm and charming, with readable silhouettes at phone size. One small pale-gold star may sit behind the pets. Keep the art subordinate to the title. Fresh intentional composition, distinct from the original camera scene.\nNo Discord UI, controls, cards, fake buttons, timestamps, live numbers, launch date, photographs, extra text, watermarks, borders, sticker outline, plastic 3D shine, neon glow, glitter or excessive floating objects. Edge-to-edge opaque midnight-violet background; do not make a screenshot or contact sheet. Maintain the exact 3:1 banner shape."
+    },
+    {
+      "file": "game-status.webp",
+      "name": "game-status",
+      "title": "Game Status",
+      "width": 1200,
+      "height": 400,
+      "bytes": 36808,
+      "sha256": "013faac8bdf9d436062919fb5cf72a483956b17cde576d814a9220378b925987",
+      "source_width": 2172,
+      "source_height": 724,
+      "generation_id": "exec-9ceead79-017a-4c58-af67-87a15b59c990",
+      "prompt": "Use case: ads-marketing / stylized-concept.\nAsset type: finished Discord community information banner for the existing Pet Crackers bot.\nInput image: the provided Content Creator banner is the exact visual identity reference, not a screenshot or a UI target.\nCreate ONE separate wide 3:1 banner (ideally 2172 x 724 or any exact 3:1 canvas), in the same polished vector-like illustration with subtle painterly shading. Match the reference's midnight violet background (#151124), warm ivory rounded display lettering, small spaced lavender brand line, restrained violet sweeping ribbon, lower-right lilac hill, original cat face and proportions.\nReplace the title with the exact text \"Game Status\". Above the title put the small exact spaced uppercase text \"PET CRACKERS\". Those are the only words. The title occupies the left two thirds, crisp and large, on one line with generous clear space and safe margins. Below it use the same thin lavender underline with a single four-point star.\nRight third illustration: the same adorable lavender cube-shaped cat holding a small pastel mint game controller, with a tiny simple floating lilac grassy island behind it; use no status indicator, clock, numbers or release date. Keep the mascot and props coherent, beautifully drawn, calm and charming, with readable silhouettes at phone size. One small pale-gold star may sit behind the pets. Keep the art subordinate to the title. Fresh intentional composition, distinct from the original camera scene.\nNo Discord UI, controls, cards, fake buttons, timestamps, live numbers, launch date, photographs, extra text, watermarks, borders, sticker outline, plastic 3D shine, neon glow, glitter or excessive floating objects. Edge-to-edge opaque midnight-violet background; do not make a screenshot or contact sheet. Maintain the exact 3:1 banner shape."
+    },
+    {
+      "file": "server-health.webp",
+      "name": "server-health",
+      "title": "Server Health",
+      "width": 1200,
+      "height": 400,
+      "bytes": 35720,
+      "sha256": "e1ad5d5ce34e081358973fda2313b8b9c52c0fe8699ed2680b0aa353e3ce42c9",
+      "source_width": 2172,
+      "source_height": 724,
+      "generation_id": "exec-21b3936f-88eb-4905-b674-8f828ec552cf",
+      "prompt": "Use case: ads-marketing / stylized-concept.\nAsset type: finished Discord community information banner for the existing Pet Crackers bot.\nInput image: the provided Content Creator banner is the exact visual identity reference, not a screenshot or a UI target.\nCreate ONE separate wide 3:1 banner (ideally 2172 x 724 or any exact 3:1 canvas), in the same polished vector-like illustration with subtle painterly shading. Match the reference's midnight violet background (#151124), warm ivory rounded display lettering, small spaced lavender brand line, restrained violet sweeping ribbon, lower-right lilac hill, original cat face and proportions.\nReplace the title with the exact text \"Server Health\". Above the title put the small exact spaced uppercase text \"PET CRACKERS\". Those are the only words. The title occupies the left two thirds, crisp and large, on one line with generous clear space and safe margins. Below it use the same thin lavender underline with a single four-point star.\nRight third illustration: the same adorable lavender cube-shaped cat beside a mint shield bearing one crisp ivory checkmark; this is static decorative artwork, so include no dynamic metrics or server-state claims. Keep the mascot and props coherent, beautifully drawn, calm and charming, with readable silhouettes at phone size. One small pale-gold star may sit behind the pets. Keep the art subordinate to the title. Fresh intentional composition, distinct from the original camera scene.\nNo Discord UI, controls, cards, fake buttons, timestamps, live numbers, launch date, photographs, extra text, watermarks, borders, sticker outline, plastic 3D shine, neon glow, glitter or excessive floating objects. Edge-to-edge opaque midnight-violet background; do not make a screenshot or contact sheet. Maintain the exact 3:1 banner shape."
+    },
+    {
+      "file": "server-safety.webp",
+      "name": "server-safety",
+      "title": "Server Safety",
+      "width": 1200,
+      "height": 400,
+      "bytes": 38238,
+      "sha256": "6673bc9a34cdf2772be114f48a709d1b2e61ab068f6a04c8981510be2cc8cb2b",
+      "source_width": 2172,
+      "source_height": 724,
+      "generation_id": "exec-6ac87de0-d6af-4133-939c-3f9ede1bc0af",
+      "prompt": "Use case: ads-marketing / stylized-concept.\nAsset type: finished Discord community information banner for the existing Pet Crackers bot.\nInput image: the provided Content Creator banner is the exact visual identity reference, not a screenshot or a UI target.\nCreate ONE separate wide 3:1 banner (ideally 2172 x 724 or any exact 3:1 canvas), in the same polished vector-like illustration with subtle painterly shading. Match the reference's midnight violet background (#151124), warm ivory rounded display lettering, small spaced lavender brand line, restrained violet sweeping ribbon, lower-right lilac hill, original cat face and proportions.\nReplace the title with the exact text \"Server Safety\". Above the title put the small exact spaced uppercase text \"PET CRACKERS\". Those are the only words. The title occupies the left two thirds, crisp and large, on one line with generous clear space and safe margins. Below it use the same thin lavender underline with a single four-point star.\nRight third illustration: the same adorable lavender cube-shaped cat protectively resting one paw on a small lavender shield with a pale-gold closed padlock emblem; friendly reassuring appearance, no threatening weapons. Keep the mascot and props coherent, beautifully drawn, calm and charming, with readable silhouettes at phone size. One small pale-gold star may sit behind the pets. Keep the art subordinate to the title. Fresh intentional composition, distinct from the original camera scene.\nNo Discord UI, controls, cards, fake buttons, timestamps, live numbers, launch date, photographs, extra text, watermarks, borders, sticker outline, plastic 3D shine, neon glow, glitter or excessive floating objects. Edge-to-edge opaque midnight-violet background; do not make a screenshot or contact sheet. Maintain the exact 3:1 banner shape."
+    }
+  ],
+  "reference_sha256": "c354b7e8c63b64b88e67cc1257c27dbbbd6fd118036519caeaf14e4b2c9b5fa7",
+  "review": {
+    "final_images_visually_inspected": true,
+    "exact_titles_checked": true,
+    "safe_margins_checked": true,
+    "all_webp_files_decoded": true,
+    "source_aspect_ratio_preserved": true,
+    "original_artwork_preserved": true
+  }
+}

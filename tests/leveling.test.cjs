@@ -13,6 +13,7 @@ const { LEVEL_ROLES_VERSION, LEVEL_ROLES } = require('../bot/level-roles.cjs');
 const {
   LEVELING_VERSION, COMMANDS, levelForXp, xpForLevel, milestoneForLevel,
   buildRank, buildLeaderboard, provisionLeveling, handleXpMessage, handleLevelInteraction, readMemberProgress,
+  initializeFreshXpAfterCloudMove,
 } = require('../bot/leveling.cjs');
 
 const GUILD_ID = '100000000000000001';
@@ -199,7 +200,15 @@ test('cumulative curve, all seven milestones, cap and clean SDK Components V2 ra
   assert.deepEqual(rank.allowedMentions, { parse: [], repliedUser: false });
   assert.equal(rank.content, undefined);
   assert.equal(rank.embeds, undefined);
-  assert.ok(rank.components.every(component => [10, 14].includes(component.type)), 'Use flat text/separators without a filled card.');
+  assert.ok(rank.components.every(component => [10, 12, 14].includes(component.type)), 'Use flat native text, gallery and separators without a filled card.');
+  for (const payload of [rank, buildLeaderboard({})]) {
+    assert.equal(payload.components[0].type, 10, 'Keep the heading readable independently of the artwork.');
+    const galleries = payload.components.filter(component => component.type === 12);
+    assert.equal(galleries.length, 1);
+    assert.equal(galleries[0].items[0].media.url,
+      'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-v2/levels.webp');
+    assert.equal(galleries[0].items[0].description, 'Pet Crackers Community Levels');
+  }
   assert.match(allText(rank), /Level 1.*105 XP/);
   assert.match(allText(rank), /295 XP until Level 2/);
   assert.match(allText(rank), /Level 5 · 2,395 XP/);
@@ -320,6 +329,250 @@ test('uncertain first-install command lookup leaves the missing XP index untouch
   await assert.rejects(fs.stat(statePath(env)), { code: 'ENOENT' });
   env.guild.commands.fetch = fetchCommands;
   assert.equal((await run(env)).status, 'complete');
+});
+
+const RECOVERY_ID = '0123456789abcdef01234567';
+const receiptPath = env => path.join(env.dataDir, 'leveling-recovery.json');
+const recoveryOptions = (env, more = {}) => ({ ...options(env), recoveryId: RECOVERY_ID, assertCanCommit() {}, ...more });
+const recover = (env, more = {}) => initializeFreshXpAfterCloudMove(env.client, recoveryOptions(env, more));
+async function recoveryEnvironment(t) {
+  const env = await environment(t, { provision: false });
+  env.guild.fetch = async () => env.guild;
+  for (const spec of COMMANDS) env.addCommand(spec);
+  return env;
+}
+async function assertRecoveryAbsent(env) {
+  await assert.rejects(fs.lstat(statePath(env)), { code: 'ENOENT' });
+  await assert.rejects(fs.lstat(receiptPath(env)), { code: 'ENOENT' });
+  assert.equal(env.commandMutations.length, 0);
+  assert.equal(env.mutations.length, 0);
+}
+
+test('authorized cloud XP recovery binds existing SDK commands once and preserves every current role', async t => {
+  const env = await recoveryEnvironment(t);
+  env.members.get(USER_ID).add(env.roleIds[50]);
+  env.members.get(USER_ID).add(env.manualRole.id);
+  const memberships = [...env.members.get(USER_ID)];
+  const commandIds = [...env.commands.keys()];
+  assert.equal((await run(env)).code, 'STATE_INVALID', 'The live missing-index failure is reproduced before recovery.');
+  let guards = 0;
+  assert.deepEqual(await recover(env, { assertCanCommit() { guards++; } }), { status: 'initialized' });
+  assert.equal(guards, 2);
+  const saved = await readState(env);
+  assert.equal(saved.recoveryId, RECOVERY_ID);
+  assert.equal(saved.activatedAt, TIME);
+  assert.deepEqual(saved.members, {});
+  assert.deepEqual(Object.values(saved.commands).map(command => command.id), commandIds);
+  assert.deepEqual([...env.members.get(USER_ID)], memberships);
+  assert.equal(env.roleFetches, 0); assert.equal(env.memberFetches, 0);
+  assert.equal(env.mutations.length, 0); assert.equal(env.commandMutations.length, 0);
+  assert.equal((await run(env)).status, 'complete');
+  await xp(env, message(env));
+  assert.equal((await readState(env)).members[USER_ID].xp, 15);
+  assert.deepEqual([...env.members.get(USER_ID)], memberships, 'New XP never removes unknown ownership of old roles.');
+});
+
+test('authorized cloud XP recovery preserves valid state and refuses corrupt or foreign state unchanged', async t => {
+  const env = await environment(t);
+  await seedXp(env, 1234);
+  const bytes = await fs.readFile(statePath(env), 'utf8');
+  assert.deepEqual(await recover(env), { status: 'existing-state-preserved' });
+  assert.equal(await fs.readFile(statePath(env), 'utf8'), bytes);
+  await assert.rejects(fs.lstat(receiptPath(env)), { code: 'ENOENT' });
+  for (const invalid of ['{', '{}', JSON.stringify({ ...JSON.parse(bytes), guildId: OTHER_GUILD_ID }),
+    JSON.stringify({ ...JSON.parse(bytes), botId: USER_ID }), JSON.stringify({ ...JSON.parse(bytes), recoveryId: 'bad' })]) {
+    await fs.writeFile(statePath(env), invalid);
+    await assert.rejects(recover(env));
+    assert.equal(await fs.readFile(statePath(env), 'utf8'), invalid);
+    await assert.rejects(fs.lstat(receiptPath(env)), { code: 'ENOENT' });
+  }
+  assert.equal(env.commandMutations.length, 2); assert.equal(env.mutations.length, 0);
+});
+
+test('authorized cloud XP recovery requires exact fresh guild, bot and authoritative command evidence', async t => {
+  for (const kind of ['wrong-guild', 'wrong-application', 'expected-guild', 'expected-bot', 'unavailable',
+    'malformed', 'foreign-command', 'wrong-command-guild', 'changed-command', 'duplicate-command', 'bad-command-key']) {
+    await t.test(kind, async t => {
+      const env = await recoveryEnvironment(t);
+      let extra = {};
+      if (kind === 'wrong-guild') env.guild.fetch = async () => ({ ...env.guild, id: OTHER_GUILD_ID });
+      if (kind === 'wrong-application') env.client.application.id = USER_ID;
+      if (kind === 'expected-guild') extra.expectedGuildId = OTHER_GUILD_ID;
+      if (kind === 'expected-bot') extra.expectedBotId = USER_ID;
+      if (kind === 'unavailable') env.commandFetchError = Object.assign(new Error('Unavailable'), { code: 'ECONNRESET' });
+      if (kind === 'malformed') env.guild.commands.fetch = async () => new Collection([['600000000000000001', null]]);
+      const rank = [...env.commands.values()].find(command => command.name === 'rank');
+      if (kind === 'foreign-command') rank.applicationId = USER_ID;
+      if (kind === 'wrong-command-guild') rank.guildId = OTHER_GUILD_ID;
+      if (kind === 'changed-command') rank.description = 'A deliberate staff edit.';
+      if (kind === 'duplicate-command') env.addCommand(COMMANDS[0]);
+      if (kind === 'bad-command-key') { env.commands.delete(rank.id); env.commands.set('600000000000000099', rank); }
+      await assert.rejects(recover(env, extra));
+      await assertRecoveryAbsent(env);
+    });
+  }
+});
+
+test('authorized cloud XP recovery rejects a changed saved binding after its remote reads', async t => {
+  const env = await recoveryEnvironment(t);
+  const fetchCommands = env.guild.commands.fetch;
+  env.guild.commands.fetch = async () => {
+    const result = await fetchCommands();
+    const file = path.join(env.dataDir, 'server-layout.json');
+    const layout = JSON.parse(await fs.readFile(file, 'utf8'));
+    layout.channelIds.general = '200000000000000099';
+    await fs.writeFile(file, JSON.stringify(layout));
+    return result;
+  };
+  await assert.rejects(recover(env), { code: 'GUILD_BINDING_CONFLICT' });
+  await assertRecoveryAbsent(env);
+});
+
+test('authorized cloud XP recovery leaves ordinary first installation to normal provisioning', async t => {
+  const env = await recoveryEnvironment(t);
+  env.commands.clear();
+  assert.deepEqual(await recover(env), { status: 'not-required' });
+  await assertRecoveryAbsent(env);
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal((await readState(env)).recoveryId, undefined);
+});
+
+test('authorized cloud XP recovery requires a request nonce and a synchronous commit guard', async t => {
+  for (const extra of [{ recoveryId: '' }, { recoveryId: 'not-an-accepted-request' }, { assertCanCommit: undefined },
+    { assertCanCommit: true }, { assertCanCommit: () => false }, { assertCanCommit: async () => true },
+    { assertCanCommit: async () => { throw new Error('Rejected asynchronous guard'); } }]) {
+    const env = await recoveryEnvironment(t);
+    await assert.rejects(recover(env, extra), { code: 'STATE_INVALID' });
+    await assertRecoveryAbsent(env);
+  }
+});
+
+test('authorized cloud XP recovery accepts either one surviving exact rank command without deleting it', async t => {
+  for (const retained of ['rank', 'leaderboard']) {
+    const env = await recoveryEnvironment(t);
+    for (const [id, command] of env.commands) if (command.name !== retained) env.commands.delete(id);
+    const retainedId = [...env.commands.keys()][0];
+    assert.deepEqual(await recover(env), { status: 'initialized' });
+    assert.equal((await readState(env)).commands[retained].id, retainedId);
+    assert.equal(env.commandMutations.length, 0);
+    assert.equal((await run(env)).status, 'complete');
+    assert.equal(env.commandMutations.length, 1, 'Only the other absent command is registered normally.');
+    assert.equal(env.commands.get(retainedId).name, retained);
+  }
+});
+
+test('authorized cloud XP recovery is serialized and a restarted helper preserves newer XP', async t => {
+  const env = await recoveryEnvironment(t);
+  const results = await Promise.all([recover(env), recover(env)]);
+  assert.deepEqual(results.map(result => result.status), ['initialized', 'already-initialized']);
+  await seedXp(env, 999);
+  const before = await fs.readFile(statePath(env), 'utf8');
+  const modulePath = require.resolve('../bot/leveling.cjs');
+  const cached = require.cache[modulePath];
+  delete require.cache[modulePath];
+  const restarted = require(modulePath);
+  require.cache[modulePath] = cached;
+  assert.deepEqual(await restarted.initializeFreshXpAfterCloudMove(env.client, recoveryOptions(env)), { status: 'already-initialized' });
+  assert.equal(await fs.readFile(statePath(env), 'utf8'), before);
+  assert.equal(env.commandMutations.length, 0); assert.equal(env.mutations.length, 0);
+});
+
+test('authorized cloud XP recovery receipt prevents later missing-index resets even after all commands disappear', async t => {
+  const env = await recoveryEnvironment(t);
+  await recover(env);
+  const receipt = await fs.readFile(receiptPath(env), 'utf8');
+  await fs.unlink(statePath(env));
+  env.commands.clear();
+  await assert.rejects(recover(env), { code: 'XP_RECOVERY_ALREADY_ATTEMPTED' });
+  await assert.rejects(recover(env, { recoveryId: 'fedcba9876543210fedcba98' }), { code: 'STATE_INVALID' });
+  assert.equal((await run(env)).code, 'STATE_INVALID');
+  await assert.rejects(fs.lstat(statePath(env)), { code: 'ENOENT' });
+  assert.equal(await fs.readFile(receiptPath(env), 'utf8'), receipt);
+  assert.equal(env.commandMutations.length, 0); assert.equal(env.mutations.length, 0);
+});
+
+test('authorized cloud XP recovery reconciles an exact successful publication whose response was lost', async t => {
+  const env = await recoveryEnvironment(t);
+  const link = fs.link;
+  let attempts = 0;
+  t.mock.method(fs, 'link', async (source, destination) => {
+    attempts++;
+    await link(source, destination);
+    throw Object.assign(new Error('Lost local result'), { code: 'EIO' });
+  });
+  assert.deepEqual(await recover(env), { status: 'initialized', recoveredWrite: true });
+  assert.deepEqual(await recover(env), { status: 'already-initialized' });
+  assert.equal(attempts, 1);
+  assert.equal((await run(env)).status, 'complete');
+});
+
+test('authorized cloud XP recovery never repeats an uncertain absent publication', async t => {
+  const env = await recoveryEnvironment(t);
+  let attempts = 0;
+  t.mock.method(fs, 'link', async () => { attempts++; throw Object.assign(new Error('Uncertain write'), { code: 'EIO' }); });
+  await assert.rejects(recover(env), { code: 'XP_RECOVERY_WRITE_UNCERTAIN' });
+  await assert.rejects(recover(env), { code: 'XP_RECOVERY_ALREADY_ATTEMPTED' });
+  assert.equal(attempts, 1);
+  await assert.rejects(fs.lstat(statePath(env)), { code: 'ENOENT' });
+  assert.equal((await run(env)).code, 'STATE_INVALID');
+});
+
+test('authorized cloud XP recovery preserves an index that appears at the final publish boundary', async t => {
+  const env = await recoveryEnvironment(t);
+  const link = fs.link;
+  let appeared;
+  t.mock.method(fs, 'link', async (source, destination) => {
+    const state = JSON.parse(await fs.readFile(source, 'utf8'));
+    delete state.recoveryId;
+    state.activatedAt--;
+    appeared = JSON.stringify(state);
+    await fs.writeFile(destination, appeared);
+    return link(source, destination);
+  });
+  await assert.rejects(recover(env), { code: 'XP_RECOVERY_WRITE_UNCERTAIN' });
+  assert.equal(await fs.readFile(statePath(env), 'utf8'), appeared);
+  assert.equal(env.commandMutations.length, 0); assert.equal(env.mutations.length, 0);
+});
+
+test('authorized cloud XP recovery checks its synchronous stop/deadline guard at both commit boundaries', async t => {
+  for (const failureAt of [1, 2]) await t.test('guard ' + failureAt, async t => {
+    const env = await recoveryEnvironment(t);
+    let checks = 0;
+    await assert.rejects(recover(env, { assertCanCommit() {
+      if (++checks === failureAt) throw Object.assign(new Error('Request expired or stopping'), { code: 'OPERATION_ABORTED' });
+    } }), { code: failureAt === 1 ? 'OPERATION_ABORTED' : 'XP_RECOVERY_WRITE_UNCERTAIN' });
+    assert.equal(checks, failureAt);
+    await assert.rejects(fs.lstat(statePath(env)), { code: 'ENOENT' });
+    if (failureAt === 1) await assert.rejects(fs.lstat(receiptPath(env)), { code: 'ENOENT' });
+    else await assert.rejects(recover(env), { code: 'XP_RECOVERY_ALREADY_ATTEMPTED' });
+    assert.equal(env.commandMutations.length, 0); assert.equal(env.mutations.length, 0);
+  });
+});
+
+test('authorized cloud XP recovery preserves a partial receipt and rejects damaged or foreign receipts', async t => {
+  const env = await recoveryEnvironment(t);
+  const open = fs.open;
+  const mocked = t.mock.method(fs, 'open', async (file, ...args) => {
+    const handle = await open(file, ...args);
+    if (file !== receiptPath(env)) return handle;
+    return {
+      async writeFile() { await handle.writeFile('{'); throw Object.assign(new Error('Lost receipt write'), { code: 'EIO' }); },
+      sync: () => handle.sync(), close: () => handle.close(),
+    };
+  });
+  await assert.rejects(recover(env), { code: 'STATE_WRITE_FAILED' });
+  mocked.mock.restore();
+  assert.equal(await fs.readFile(receiptPath(env), 'utf8'), '{');
+  await assert.rejects(recover(env), { code: 'STATE_INVALID' });
+  await assert.rejects(fs.lstat(statePath(env)), { code: 'ENOENT' });
+  for (const receipt of [{}, { schema: 1, kind: 'cloud-xp-fresh-start', recoveryId: RECOVERY_ID,
+    guildId: OTHER_GUILD_ID, botId: BOT_ID, activatedAt: TIME, initialStateSha256: 'a'.repeat(64) }]) {
+    const bytes = JSON.stringify(receipt);
+    await fs.writeFile(receiptPath(env), bytes);
+    await assert.rejects(recover(env), { code: 'STATE_INVALID' });
+    assert.equal(await fs.readFile(receiptPath(env), 'utf8'), bytes);
+    await assert.rejects(fs.lstat(statePath(env)), { code: 'ENOENT' });
+  }
 });
 
 test('real SDK commands normalize API null localizations and omitted optional defaults without accepting changed options', async t => {

@@ -4,7 +4,7 @@ const {
   ActionRowBuilder, ButtonBuilder, ButtonStyle, LabelBuilder, MessageFlags,
   ModalBuilder, SeparatorBuilder, TextDisplayBuilder, TextInputBuilder, TextInputStyle,
 } = require('discord.js');
-const { icon, emoji, brandedHeader } = require('./community-theme.cjs');
+const { icon, emoji, brandedPanelHeader } = require('./community-theme.cjs');
 const { APPLICATION_HISTORY_LIMIT, APPLICATION_NOTE_LIMIT, validateApplicationWorkflow, lastApplicationNote } = require('./application-workflow.cjs');
 
 const APPLICATION_VERSION = 'pet-crackers-applications-1';
@@ -53,8 +53,8 @@ function requireNonce(value) {
 }
 function buildApplicationPanel({ emojiIds = {} } = {}) {
   return message([
-    brandedHeader('## ' + icon(emojiIds, 'pc_crown', '🌟') + ' Join the Pet Crackers Team',
-      'Help shape **Pet Crackers** before launch and beyond. Choose the role that suits you.', 'pc_crown'),
+    ...brandedPanelHeader('## ' + icon(emojiIds, 'pc_crown', '🌟') + ' Join the Pet Crackers Team',
+      'Help shape **Pet Crackers** before launch and beyond. Choose the role that suits you.', 'applications'),
     text('🧪 **Tester**\nTry upcoming features, report clear bugs and share thoughtful feedback. Tell us your Roblox username, devices and availability.\n\n'
       + '🎬 **Content Creator**\nMake original Pet Crackers videos, streams or posts. Share your public profiles, example content and your plans.'),
     new SeparatorBuilder().setDivider(true),
