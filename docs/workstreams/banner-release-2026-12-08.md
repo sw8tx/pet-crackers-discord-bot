@@ -17,4 +17,10 @@ This release also adds a narrowly scoped recovery path for an XP setup blocked b
 - All seven final images decoded successfully and were visually inspected by the asset owner and integrating reviewer.
 - Exact source/package/bootstrap/pointer verification passed: **44 source files**, **887195-byte** package, SHA-256 `caa4c1212450aef26249fa88a7729797f73aedec8a2e235a2dc26db6e4752d73`.
 
-Publication and hosted Windows/Linux results are recorded below after they are observed. Source availability alone does not establish adoption by a running bot.
+## Published result
+
+- Published at **11:35:30 UTC / 12:35:30 CET** in commit [49d8a67bb6ee2dd69e9ab3c3939aeadf83bbbf29](https://github.com/sw8tx/pet-crackers-discord-bot/commit/49d8a67bb6ee2dd69e9ab3c3939aeadf83bbbf29). Source, artwork, immutable package, bootstrap and update pointer were published together.
+- The fetched remote tree, all 35 changed paths, actual update-pointer endpoint, package endpoint and raw package download match the tested bytes. Bootstrap is identical to the release package. The public asset listing matches all seven images and both provenance files.
+- [Hosted CI 48051246474](https://github.com/sw8tx/pet-crackers-discord-bot/actions/runs/48051246474) passed **956/956 tests on both Ubuntu and Windows**, exact release verification, the real Docker/tokenless-start checks and the Windows script/token migration-and-reuse checks.
+- The running launcher reported **2026.12.08.9 connected at 11:37:50 UTC / 12:37:50 CET** through the existing automatic update path. No new launcher installation was needed.
+- The explicit one-time XP activation was subsequently applied. A fresh **2026.12.08.9 gateway-ready connection at 11:39:45 UTC / 12:39:45 CET** confirms the new process started successfully. Actual XP readiness remains a separate verification step; the launcher does not expose child feature-status logs. A fresh in-Discord status result was requested. Unavailable historical XP has not been imported.
