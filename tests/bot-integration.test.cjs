@@ -214,6 +214,26 @@ test('shutdown finishes admitted interaction persistence before disconnecting an
   assert.deepEqual(env.trace.filter(item => item.event === 'exit').map(item => item.code), [0]);
 });
 
+test('loss of the launcher IPC connection drains admitted work and stops the orphaned bot', async () => {
+  const persistence = latch(); let persisted = false;
+  const env = harness({ handleSupportInteraction: async () => { await persistence.promise; persisted = true; },
+    destroy: () => { assert.equal(persisted, true); } });
+  env.ready(); await flush();
+  env.client.emit(Events.InteractionCreate, { customId: 'pc:support:area' });
+  env.process.connected = false;
+  env.process.emit('disconnect'); await flush();
+
+  assert.equal(env.intervals.size, 0, 'An orphan must not continue periodic Discord work.');
+  env.client.emit(Events.InteractionCreate, { customId: 'pc:support:area' });
+  env.client.emit(Events.MessageCreate, { id: '400000000000000001' });
+  assert.equal(env.count('handleSupportInteraction'), 1);
+  assert.equal(env.count('handleXpMessage'), 0);
+  assert.equal(env.trace.some(item => item.event === 'destroy' || item.event === 'exit'), false);
+  persistence.release(); await flush();
+  assert.equal(env.trace.filter(item => item.event === 'destroy').length, 1);
+  assert.deepEqual(env.trace.filter(item => item.event === 'exit').map(item => item.code), [0]);
+});
+
 test('shutdown drains independent provisioning and message work, including a rejected task', async () => {
   const provisioning = latch(); const messageWork = latch();
   const env = harness({ provisionGameStats: () => provisioning.promise,

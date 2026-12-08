@@ -197,7 +197,8 @@ async function ensureCategory(dir, client) {
 }
 const marker = record => 'Pet Crackers application ' + record.nonce + ' | ' + record.kind + ' | applicant ' + record.userId;
 function applicationChannel(channel, record, state, guild, botId, closed = false, readOnly = false) {
-  if (!channel || channel.parentId !== state.categoryId || channel.topic !== marker(record)) throw problem('PRIVATE_CHANNEL_CONFLICT');
+  if (!channel || (record.channelId && channel.id !== record.channelId) ||
+      channel.parentId !== state.categoryId || channel.topic !== marker(record)) throw problem('PRIVATE_CHANNEL_CONFLICT');
   return privateChannel(channel, guild, botId, record.userId, closed, readOnly);
 }
 async function ensureChannel(dir, client, record) {
@@ -241,6 +242,13 @@ async function createSummary(dir, client, record, channel) {
     if (record.messageAttempted) throw problem('MESSAGE_CREATE_UNCERTAIN');
     record.messageAttempted = true;
     await saveRecord(dir, record);
+    try { channel = (await loadPrivateChannel(dir, client, record)).channel; }
+    catch (error) {
+      // The final destination check failed before any POST. A failed marker
+      // retirement remains uncertain on disk and cannot cause a second send.
+      record.messageAttempted = false; await saveRecord(dir, record);
+      throw error;
+    }
     try {
       message = await channel.send({ ...buildApplicationSummary({ ...record, status: 'pending' }), nonce: record.nonce, enforceNonce: true });
     } catch (error) {
@@ -313,7 +321,7 @@ async function applicationRole(dir, client, kind, privateChannelId) {
 async function grantRole(dir, client, record, options) {
   if (record.roleGrantedAt !== null) return;
   const role = await applicationRole(dir, client, record.kind, record.channelId);
-  const { guild } = await bound(dir, client);
+  const { state, guild } = await bound(dir, client);
   const fetchMember = async () => {
     const member = await guild.members.fetch({ user: record.userId, force: true, cache: false });
     if (!member || member.id !== record.userId || !member.roles?.cache || (member.guild?.id && member.guild.id !== guild.id)) throw problem('MEMBER_UNAVAILABLE');
@@ -323,8 +331,17 @@ async function grantRole(dir, client, record, options) {
   if (!member.roles.cache.has(role.id)) {
     // Recheck after the member lookup, including roles recovered from an
     // uncertain creation. Existing member/manual role collections stay intact.
-    await assertRoleMutationSafety(guild, { botId: client.user.id,
+    const { channels } = await assertRoleMutationSafety(guild, { botId: client.user.id,
       roles: [{ id: role.id, name: ROLE_NAMES[record.kind] }], sourceIds: [record.channelId] });
+    // The target-member lookup and role checks can outlive the earlier ticket
+    // snapshot. Reuse the guard's last authoritative channel response, with no
+    // further network wait between role/private-source checks and the PUT.
+    privateChannel(channels.get(state.categoryId), guild, client.user.id);
+    try { applicationChannel(channels.get(record.channelId), record, state, guild, client.user.id); }
+    catch (error) {
+      if (error.code !== 'PRIVATE_CHANNEL_CONFLICT') throw error;
+      applicationChannel(channels.get(record.channelId), record, state, guild, client.user.id, true);
+    }
     let failure;
     // A single role ID uses Discord's idempotent PUT endpoint. Never replace the
     // member's whole role collection or infer approval from a cached response.
@@ -338,9 +355,11 @@ async function grantRole(dir, client, record, options) {
 }
 async function archiveDecision(dir, client, record) {
   const targetStatus = record.status === 'approving' ? 'approved' : 'declined';
-  const { channel, closed } = await loadPrivateChannel(dir, client, record, true);
-  const message = await summaryMessage(channel, record, client.user.id);
+  let context = await loadPrivateChannel(dir, client, record, true);
+  const message = await summaryMessage(context.channel, record, client.user.id);
   if (!message) throw problem('MESSAGE_UNAVAILABLE');
+  context = await loadPrivateChannel(dir, client, record, true);
+  const { channel, closed } = context;
   if (!closed) await channel.permissionOverwrites.edit(record.userId, {
     SendMessages: false, AttachFiles: false, CreatePublicThreads: false, CreatePrivateThreads: false, SendMessagesInThreads: false,
   }, { type: OverwriteType.Member, reason: 'Archive a reviewed Pet Crackers application' });
@@ -368,6 +387,7 @@ async function resumeRecord(dir, client, id, options = {}) {
       // Check privacy and the original summary before making any member change.
       const { channel } = await loadPrivateChannel(dir, client, record, true);
       await summaryMessage(channel, record, client.user.id);
+      await loadPrivateChannel(dir, client, record, true);
       await grantRole(dir, client, record, options);
       await archiveDecision(dir, client, record);
     } else if (record.status === 'declining') await archiveDecision(dir, client, record);
@@ -527,6 +547,9 @@ async function authorizeNewDecision(dir, interaction, record, guild, botId) {
   // surface again before saving a new decision based on its content.
   const { channel } = await loadPrivateChannel(dir, interaction.client, record);
   await summaryMessage(channel, record, botId);
+  // A final summary read can itself outlive a privacy or destination change.
+  // Do not save a new approval/decline against that earlier channel snapshot.
+  await loadPrivateChannel(dir, interaction.client, record);
 }
 async function declineApplication(dir, interaction, id, options) {
   const initial = await bound(dir, interaction.client);

@@ -342,6 +342,10 @@ const communityRetry = setInterval(() => {
 }, 60000);
 process.on('SIGINT', () => stop(0));
 process.on('SIGTERM', () => stop(0));
+// An abruptly terminated launcher closes its IPC channel without sending
+// bot-stop. Do not leave an orphan connected while a restarted launcher
+// prepares the next child; retain the same bounded durable-work drain.
+process.on('disconnect', () => stop(0));
 process.on('message', message => {
   if (message && message.type === 'bot-stop') stop(0);
 });

@@ -6,6 +6,7 @@ const os = require('node:os');
 const crypto = require('node:crypto');
 const { readEmojiIds } = require('./community-theme.cjs');
 const { assertCurrentAdministrator } = require('./admin-authority.cjs');
+const { validateLayoutState } = require('./layout-state.cjs');
 const { getConfiguredGame } = require('./game-stats.cjs');
 const { buildGameLink } = require('./game-stats-content.cjs');
 const { ChannelType, PermissionFlagsBits: P, OverwriteType, MessageFlags, FileBuilder } = require('discord.js');
@@ -83,12 +84,14 @@ function canUseTicket(interaction, report, guild) {
   return interaction.user.id === report.openerId || staff(interaction, guild);
 }
 async function authorizeTicket(dir, interaction, report, guild, administratorOnly = false) {
-  if (!administratorOnly && interaction.user.id === report.openerId) return;
-  await assertCurrentAdministrator(guild, interaction.user.id);
-  // A fresh member read may outlive an earlier privacy snapshot. Recheck the
-  // saved private surface before a staff mutation or release of export data.
-  const channel = await ticketChannel(dir, interaction.client, report, report.status === 'closed');
-  await existingMessage(channel, report.messageId, interaction.client.user.id, report.nonce);
+  if (administratorOnly || interaction.user.id !== report.openerId) {
+    await assertCurrentAdministrator(guild, interaction.user.id);
+    const channel = await ticketChannel(dir, interaction.client, report, report.status === 'closed');
+    await existingMessage(channel, report.messageId, interaction.client.user.id, report.nonce);
+  }
+  // Both member and staff actions must use privacy evidence newer than the
+  // final summary read, including the read following a staff-authority check.
+  await ticketChannel(dir, interaction.client, report, report.status === 'closed');
 }
 function freshWorkflow() {
   return { schema: 1, stage: 'open', assigneeId: null, lastNote: null, history: [],
@@ -171,13 +174,9 @@ async function saveJson(filename, value) {
   try { await atomic(filename, JSON.stringify(value, null, 2) + '\n'); }
   catch { throw problem('STATE_WRITE_FAILED'); }
 }
-function validIdMap(value) {
-  return object(value) && Object.entries(value).every(([key, id]) => /^[a-z][a-z-]{0,40}$/.test(key) && snowflake(id));
-}
 function validateLayout(value) {
   if (!value) throw problem('LAYOUT_PENDING');
-  if (value.schema !== 1 || !snowflake(value.guildId) || !validIdMap(value.categoryIds) ||
-      !validIdMap(value.channelIds) || (value.completedVersion !== null && typeof value.completedVersion !== 'string')) throw problem('STATE_INVALID');
+  validateLayoutState(value);
   if (!snowflake(value.channelIds['bug-reports'])) throw problem('LAYOUT_PENDING');
   return value;
 }
@@ -615,7 +614,8 @@ async function prepareFiles(dir, report, options) {
 }
 function topic(report) { return 'Pet Crackers bug report ' + report.nonce + ' | opener ' + report.openerId; }
 function validateTicketChannel(channel, report, state, guild, botId, closed = false, readOnly = false) {
-  if (!channel || channel.parentId !== state.categoryId || channel.topic !== topic(report)) throw problem('PRIVATE_CHANNEL_CONFLICT');
+  if (!channel || (report.channelId && channel.id !== report.channelId) ||
+      channel.parentId !== state.categoryId || channel.topic !== topic(report)) throw problem('PRIVATE_CHANNEL_CONFLICT');
   return privateChannel(channel, guild, botId, report.openerId, closed, readOnly);
 }
 async function ensureTicket(dir, client, report) {
@@ -672,6 +672,7 @@ async function ticketChannel(dir, client, report, closed) {
   const { state, guild } = await bound(dir, client);
   await permissions(guild);
   const category = await guild.channels.fetch(state.categoryId, { force: true });
+  if (!category || category.id !== state.categoryId) throw problem('PRIVATE_CHANNEL_CONFLICT');
   privateChannel(category, guild, client.user.id);
   const channel = await guild.channels.fetch(report.channelId, { force: true });
   return validateTicketChannel(channel, report, state, guild, client.user.id, closed);
@@ -694,6 +695,9 @@ async function renderSummary(dir, client, report, channel, closed) {
   if (attachments?.length && attachments.every(file => snowflake(file.id))) {
     payload.attachments = attachments.map(file => ({ id: file.id, filename: file.name }));
   }
+  // Fetching the saved summary can outlive a channel permission change. Never
+  // render a newly saved private note through the earlier channel snapshot.
+  await ticketChannel(dir, client, report, closed);
   const edited = await message.edit(payload);
   if (!owned(edited, client.user.id, report.nonce) || edited.id !== report.messageId) throw problem('MESSAGE_CONFLICT');
   value.renderedRevision = value.revision;
@@ -838,6 +842,14 @@ async function resumeReportLocked(dir, client, id, options) {
     if (report.messageAttempted) throw problem('MESSAGE_CREATE_UNCERTAIN');
     report.messageAttempted = true;
     await saveReport(dir, report);
+    try { await ticketChannel(dir, client, report, false); }
+    catch (error) {
+      // No POST has started. Retire only this definitely unsent marker; if the
+      // retirement cannot be saved, normal recovery remains conservative.
+      report.messageAttempted = false;
+      await saveReport(dir, report);
+      throw error;
+    }
     try {
       message = await channel.send({
         ...buildBugReportTicket({ report, openerId: report.openerId }),

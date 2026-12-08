@@ -400,6 +400,98 @@ test('real SDK application components are flat, bounded, English and use genuine
   }
 });
 
+test('new application decisions recheck privacy after the final administrator summary read', async t => {
+  for (const action of ['approve', 'decline']) {
+    const env = await prepared(t); const record = await application(env);
+    const event = await decisionEvent(env, record, action);
+    const channel = env.guild.channels.cache.get(record.channelId);
+    const fetch = channel.messages.fetch.bind(channel.messages); let reads = 0;
+    channel.messages.fetch = async query => {
+      const message = await fetch(query);
+      if (query?.message === record.messageId && ++reads === 2) channel.permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel);
+      return message;
+    };
+    await handle(env, event);
+    const after = await readRecord(env, record.nonce);
+    assert.equal(after.status, 'pending', action);
+    assert.equal(after.decision, null, action);
+    assert.equal(roleGrants(env).length, 0, action);
+  }
+});
+
+test('the first application summary is not posted if its history read exposes the private destination', async t => {
+  const env = await prepared(t); const id = await openForm(env);
+  const create = env.guild.channels.create.bind(env.guild.channels); let affected;
+  env.guild.channels.create = async value => {
+    const channel = await create(value);
+    if (value.type === ChannelType.GuildText) {
+      affected = channel; const fetch = channel.messages.fetch.bind(channel.messages);
+      channel.messages.fetch = async query => {
+        const result = await fetch(query); channel.permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel); return result;
+      };
+    }
+    return channel;
+  };
+  await handle(env, submit(env, id));
+  assert.ok(affected);
+  assert.equal(affected.messages.cache.size, 0, 'No private application form may be posted to the exposed destination.');
+  const saved = await readRecord(env, id);
+  assert.equal(saved.status, 'preparing');
+  assert.equal(saved.messageAttempted, false, 'A definitely unsent preflight must not leave an uncertain-send marker.');
+  assert.equal((await readState(env)).active[USER_ID + ':tester'], id);
+});
+
+test('an accepted application approval does not grant a role when its recovery summary read exposes the channel', async t => {
+  const env = await prepared(t); const record = await application(env);
+  env.guild.rejectRoleGrantOnce = Object.assign(new Error('Retry the authorized role later'), { code: 'ECONNRESET' });
+  await handle(env, await decisionEvent(env, record, 'approve'));
+  assert.equal((await readRecord(env, record.nonce)).status, 'approving');
+  const grants = roleGrants(env).length;
+  const channel = env.guild.channels.cache.get(record.channelId); const fetch = channel.messages.fetch.bind(channel.messages);
+  channel.messages.fetch = async query => {
+    const result = await fetch(query); channel.permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel); return result;
+  };
+  await run(env);
+  assert.equal(roleGrants(env).length, grants);
+  assert.equal((await readRecord(env, record.nonce)).status, 'approving');
+  channel.messages.fetch = fetch; channel.permissionOverwrites.cache.get(GUILD_ID).deny.add(P.ViewChannel);
+  env.client = makeClient([env.guild]); assert.equal((await run(env)).status, 'complete');
+  assert.equal((await readRecord(env, record.nonce)).status, 'approved');
+  assert.equal(roleGrants(env).length, grants + 1);
+});
+
+test('application grants check the private source from the final role guard after member and channel waits', async t => {
+  for (const stage of ['target-member', 'final-channels']) {
+    const env = await prepared(t); const record = await application(env);
+    const channel = env.guild.channels.cache.get(record.channelId);
+    const memberFetch = env.guild.members.fetch.bind(env.guild.members);
+    const channelFetch = env.guild.channels.fetch.bind(env.guild.channels);
+    let fetchedTarget = false; let exposed = false;
+    const expose = () => { channel.permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel); exposed = true; };
+    env.guild.members.fetch = async query => {
+      const member = await memberFetch(query);
+      if (query.user === USER_ID) { fetchedTarget = true; if (stage === 'target-member') expose(); }
+      return member;
+    };
+    env.guild.channels.fetch = async query => {
+      const channels = await channelFetch(query);
+      if (stage === 'final-channels' && fetchedTarget && !query) expose();
+      return channels;
+    };
+    await handle(env, await decisionEvent(env, record, 'approve'));
+    assert.equal(exposed, true, stage);
+    assert.equal(roleGrants(env).length, 0, stage);
+    const saved = await readRecord(env, record.nonce);
+    assert.equal(saved.status, 'approving'); assert.equal(saved.roleGrantedAt, null);
+    assert.equal((await readState(env)).active[USER_ID + ':tester'], record.nonce);
+    env.guild.members.fetch = memberFetch; env.guild.channels.fetch = channelFetch;
+    channel.permissionOverwrites.cache.get(GUILD_ID).deny.add(P.ViewChannel);
+    env.client = makeClient([env.guild]); assert.equal((await run(env)).status, 'complete');
+    assert.equal((await readRecord(env, record.nonce)).status, 'approved');
+    assert.equal(roleGrants(env).length, 1);
+  }
+});
+
 test('public application panel binds to saved support channel, remains idempotent and respects manual deletion', async t => {
   const env = await prepared(t);
   const state = await readState(env);

@@ -136,14 +136,14 @@ function ownedTicket(message, botId, id) {
   return isOwnedMessage(message, botId, ticketIds(id)) || isOwnedMessage(message, botId, ticketIds(id, { legacy: true }));
 }
 async function authorizeTicket(interaction, context, record, administratorOnly = false) {
-  if (!administratorOnly && interaction.user.id === record.userId) return;
-  await assertCurrentAdministrator(context.guild, interaction.user.id);
-  // The authority lookup is a fresh network round trip. Recheck the exact
-  // private surface afterwards instead of reusing its earlier overwrites.
-  const all = await freshChannels(context, false);
-  privateChannel(all.get(context.state.categoryId), context);
-  const channel = ticketChannel(all.get(record.channelId), record, context, record.status === 'closed');
-  await summary(channel, record, context.botId);
+  if (administratorOnly || interaction.user.id !== record.userId) {
+    await assertCurrentAdministrator(context.guild, interaction.user.id);
+    const channel = await refreshTicketSurface(context, record, record.status === 'closed');
+    await summary(channel, record, context.botId);
+  }
+  // The original summary (and any fresh staff lookup) may await Discord while
+  // the channel changes. Check the final private destination for every actor.
+  await refreshTicketSurface(context, record, record.status === 'closed');
 }
 async function permissions(guild) {
   const me = guild.members.me || await guild.members.fetchMe();
@@ -205,8 +205,24 @@ async function ensureCategory(client, dir) {
 }
 const marker = record => 'Pet Crackers support ticket ' + record.nonce + ' | opener ' + record.userId;
 function ticketChannel(channel, record, context, closed = false, readOnly = false) {
-  if (!channel || channel.parentId !== context.state.categoryId || channel.topic !== marker(record)) throw problem('SUPPORT_CHANNEL_CONFLICT');
+  if (!channel || (record.channelId && channel.id !== record.channelId) ||
+      channel.parentId !== context.state.categoryId || channel.topic !== marker(record)) throw problem('SUPPORT_CHANNEL_CONFLICT');
   return privateChannel(channel, context, record.userId, closed, readOnly);
+}
+async function refreshTicketSurface(context, record, closed) {
+  const [category, channel] = await Promise.all([
+    context.guild.channels.fetch(context.state.categoryId, { force: true }),
+    context.guild.channels.fetch(record.channelId, { force: true }),
+  ]);
+  if (!category || !channel) throw problem('SAVED_CHANNEL_UNAVAILABLE');
+  if (category.id !== context.state.categoryId || channel.id !== record.channelId) throw problem('SUPPORT_CHANNEL_CONFLICT');
+  privateChannel(category, context);
+  return ticketChannel(channel, record, context, closed);
+}
+async function renderSurface(client, dir, record, status) {
+  const context = await bound(client, dir);
+  await permissions(context.guild);
+  return refreshTicketSurface(context, record, status === 'closed');
 }
 async function loadTicket(client, dir, record, allowClosed = false) {
   const context = await bound(client, dir);
@@ -293,6 +309,11 @@ async function render(client, dir, record, channel, options, status = record.sta
   if (!message) {
     if (record.messageAttempted || record.messageId) throw problem('MESSAGE_CREATE_UNCERTAIN');
     record.messageAttempted = true; await saveRecord(dir, record);
+    try { channel = await renderSurface(client, dir, record, status); }
+    catch (error) {
+      record.messageAttempted = false; await saveRecord(dir, record);
+      throw error;
+    }
     try { message = await channel.send({ ...payload, nonce: record.nonce, enforceNonce: true }); }
     catch (error) {
       if (rejected(error)) { record.messageAttempted = false; await saveRecord(dir, record); }
@@ -301,6 +322,7 @@ async function render(client, dir, record, channel, options, status = record.sta
     if (!isOwnedMessage(message, client.user.id, ticketIds(record.nonce))) throw problem('MESSAGE_CONFLICT');
     record.messageId = message.id;
   } else {
+    await renderSurface(client, dir, record, status);
     if (!record.messageId) { record.messageId = message.id; await saveRecord(dir, record); }
     if (record.renderedRevision !== record.revision || status !== record.status || workflow.uiVersion !== SUPPORT_TICKET_UI_VERSION) {
       const edited = await message.edit(payload);
@@ -314,8 +336,9 @@ async function finishClose(client, dir, record, options) {
   // Recovery uses the already saved actor/action. Confirm that its final event
   // fits before any permission write, without inventing a new close decision.
   assertSupportCloseBudget(record, now(options));
-  const context = await loadTicket(client, dir, record, true);
+  let context = await loadTicket(client, dir, record, true);
   await summary(context.channel, record, context.botId);
+  context = await loadTicket(client, dir, record, true);
   if (!context.closed) await context.channel.permissionOverwrites.edit(record.userId, {
     SendMessages: false, AttachFiles: false, CreatePublicThreads: false, CreatePrivateThreads: false, SendMessagesInThreads: false,
   }, { type: OverwriteType.Member, reason: 'Support ticket closed by its opener or a server administrator' });
@@ -332,10 +355,11 @@ async function finishClose(client, dir, record, options) {
   });
 }
 async function finishReopen(client, dir, record, options) {
-  const context = await loadTicket(client, dir, record, true);
+  let context = await loadTicket(client, dir, record, true);
   const intent = context.state.pendingReopens[record.userId];
   if (!intent || intent.nonce !== record.nonce || context.state.active[record.userId] !== record.nonce) throw problem('STATE_INVALID');
   await summary(context.channel, record, context.botId);
+  context = await loadTicket(client, dir, record, true);
   if (context.closed) await context.channel.permissionOverwrites.edit(record.userId, {
     SendMessages: true, AttachFiles: true, CreatePublicThreads: false, CreatePrivateThreads: false, SendMessagesInThreads: false,
   }, { type: OverwriteType.Member, reason: 'Support ticket reopened by its opener or a server administrator' });

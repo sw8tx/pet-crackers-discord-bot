@@ -706,6 +706,71 @@ test('support follow-up questions and member answers remain private, update wait
   assert.equal(sends(env).filter(item => item.channelId === record.channelId).length, 1);
 });
 
+test('support history rechecks privacy after the last summary read for both opener and administrator', async t => {
+  for (const asStaff of [false, true]) {
+    const env = await prepared(t); const record = await ticket(env);
+    const channel = env.guild.channels.cache.get(record.channelId);
+    const fetch = channel.messages.fetch.bind(channel.messages); let reads = 0;
+    channel.messages.fetch = async query => {
+      const message = await fetch(query);
+      if (query?.message === record.messageId && ++reads === (asStaff ? 2 : 1)) {
+        channel.permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel);
+      }
+      return message;
+    };
+    const event = privateInteraction(env, record, 'history', asStaff ? administrator : {});
+    await handle(env, event);
+    assert.equal(allText(event).includes(record.details), false,
+      'No private form/history may be released after its final source read exposed the channel.');
+    assert.equal((await readState(env)).historyViews?.[asStaff ? SECOND_ADMIN_ID : USER_ID], undefined);
+  }
+});
+
+test('a saved support note is not rendered after a summary read exposes its channel and resumes without duplication', async t => {
+  const env = await prepared(t); const record = await ticket(env);
+  const modal = await followupModal(env, record, 'details'); const note = 'Private support follow-up awaiting a safe surface.';
+  const channel = env.guild.channels.cache.get(record.channelId); const fetch = channel.messages.fetch.bind(channel.messages);
+  channel.messages.fetch = async query => {
+    const message = await fetch(query);
+    if ((await readRecord(env, record.nonce)).workflow.history.some(entry => entry.text === note)) {
+      channel.permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel);
+    }
+    return message;
+  };
+  const before = env.guild.mutations.length;
+  await handle(env, noteSubmission(env, record, modal, note));
+  assert.equal(env.guild.mutations.slice(before).some(item => item.method === 'message.edit'), false);
+  assert.equal((await readRecord(env, record.nonce)).workflow.history.filter(entry => entry.text === note).length, 1);
+  channel.messages.fetch = fetch; channel.permissionOverwrites.cache.get(GUILD_ID).deny.add(P.ViewChannel);
+  env.client = makeClient([env.guild]); assert.equal((await run(env)).status, 'complete');
+  assert.match(messageText(channel.messages.cache.get(record.messageId)), /Private support follow/);
+  assert.equal((await readRecord(env, record.nonce)).workflow.history.filter(entry => entry.text === note).length, 1);
+});
+
+test('support checks its private destination after the first summary intent is durable and resumes once after repair', async t => {
+  const env = await prepared(t); const id = await openForm(env);
+  const filename = path.join(env.dataDir, 'support-desk', 'tickets', id + '.json');
+  const originalRename = fs.rename; let exposed = false; let channel;
+  t.mock.method(fs, 'rename', async (from, to) => {
+    const result = await originalRename(from, to);
+    if (!exposed && to === filename) {
+      const saved = await readRecord(env, id);
+      if (saved.messageAttempted && !saved.messageId) {
+        channel = env.guild.channels.cache.get(saved.channelId);
+        channel.permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel); exposed = true;
+      }
+    }
+    return result;
+  });
+  await handle(env, submit(env, id));
+  assert.equal(exposed, true); assert.equal(channel.messages.cache.size, 0);
+  assert.equal((await readRecord(env, id)).messageAttempted, false);
+  assert.equal((await readState(env)).active[USER_ID], id);
+  channel.permissionOverwrites.cache.get(GUILD_ID).deny.add(P.ViewChannel);
+  env.client = makeClient([env.guild]); assert.equal((await run(env)).status, 'complete');
+  assert.equal(channel.messages.cache.size, 1); assert.equal(creates(env).length, 1);
+});
+
 test('support follow-up forms bind actor, source, nonce, expiry and note limits and cannot be replayed', async t => {
   const env = await prepared(t); const record = await ticket(env); const modal = await followupModal(env, record, 'details');
   const before = env.guild.mutations.length;

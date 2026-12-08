@@ -5,6 +5,7 @@ const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
 const { PermissionFlagsBits: P } = require('discord.js');
+const { validateLayoutState } = require('./layout-state.cjs');
 
 const LEVEL_ROLES_VERSION = 'pet-crackers-level-roles-1';
 const LEVEL_ROLES = Object.freeze([
@@ -30,10 +31,6 @@ function isSnowflake(value) { return typeof value === 'string' && /^[0-9]{16,22}
 function defaultDataDir() {
   return process.env.PET_CRACKERS_DATA_DIR || path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), '.local', 'share'), 'PetCrackersBot');
 }
-function validIdMap(value) {
-  return isObject(value) && Object.entries(value).every(([key, id]) => /^[a-z][a-z-]{0,40}$/.test(key) && isSnowflake(id));
-}
-
 async function readJson(filename) {
   try {
     const stat = await fs.stat(filename);
@@ -66,10 +63,7 @@ async function writeJson(filename, value) {
 
 function validateLayout(layout) {
   if (!layout) throw problem('LAYOUT_PENDING');
-  if (layout.schema !== 1 || !isSnowflake(layout.guildId) || !validIdMap(layout.categoryIds) ||
-      !validIdMap(layout.channelIds) ||
-      (layout.completedVersion !== null && typeof layout.completedVersion !== 'string')) throw problem('STATE_INVALID');
-  return layout;
+  return validateLayoutState(layout);
 }
 
 function validateState(state) {

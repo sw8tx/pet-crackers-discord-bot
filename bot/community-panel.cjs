@@ -1,5 +1,7 @@
 'use strict';
 
+const { validateLayoutState } = require('./layout-state.cjs');
+
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
@@ -31,9 +33,6 @@ function isObject(value) { return value !== null && typeof value === 'object' &&
 function isSnowflake(value) { return typeof value === 'string' && /^[0-9]{16,22}$/.test(value); }
 function defaultDataDir() {
   return process.env.PET_CRACKERS_DATA_DIR || path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), '.local', 'share'), 'PetCrackersBot');
-}
-function validIdMap(value) {
-  return isObject(value) && Object.entries(value).every(([key, id]) => /^[a-z][a-z-]{0,40}$/.test(key) && isSnowflake(id));
 }
 
 async function readJson(filename) {
@@ -68,9 +67,7 @@ async function writeJson(filename, value) {
 
 function validateLayout(layout) {
   if (!layout) throw problem('LAYOUT_PENDING');
-  if (layout.schema !== 1 || !isSnowflake(layout.guildId) || !validIdMap(layout.channelIds) ||
-      !validIdMap(layout.categoryIds) ||
-      (layout.completedVersion !== null && typeof layout.completedVersion !== 'string')) throw problem('STATE_INVALID');
+  validateLayoutState(layout);
   // An unrelated channel collision must not prevent delivery to the already
   // saved rules channel. Its current type, visibility and permissions are checked
   // independently below; an absent binding is never guessed from a channel name.

@@ -10,6 +10,8 @@ This is the user's NEW bot/update project. Do not edit unrelated old repositorie
 - Bot code is in `bot/`. The installed updater is independent of the versioned bot code.
 - There is no remote terminal/control server and no inbound listening port.
 - On bot-stop/SIGTERM, admit no new work and drain already tracked provisioning, interaction and message tasks before destroying the Discord client. Keep a hard five-second deadline below the installed launcher's seven-second grace period; preserve durable recovery for interrupted work. Contain shutdown errors without logging raw objects.
+- Treat loss of the launcher's IPC connection as the same bounded shutdown. A launcher kill must not leave an orphaned bot accepting new work.
+- The updater must observe a child's actual close before any replacement fork, rollback or lock release. A kill request, timeout or failed signal is not proof of termination. Preserve an unconfirmed child's PID and safe stop warning until its close; do not block an update bundle that never ran. Launcher changes are separate from automatic bot-package adoption.
 - Use monotonic elapsed time for the connection watchdog and in-process log throttles. Wall-clock corrections must not cause premature or indefinitely delayed restarts; persisted deadlines and display timestamps still use wall time.
 - `gateway-state.cjs` combines the SDK's initialized state with its public per-shard statuses. The pinned SDK can remain initialized while reconnecting; partial ShardReady/ShardResume must not clear the offline deadline or report full readiness. Health uses the same projection. Preserve one recovery IPC notification when the watchdog observes a missed recovery event.
 - Polling of `latest.json` discovers published updates. A downloaded ZIP alone does not mean the user's installation is active.
@@ -32,6 +34,10 @@ Updater/PowerShell changes require a launcher update/reinstallation; ordinary bo
 ## Discord channel layout
 
 `bot/server-layout.cjs` provisions the requested 12-channel layout after `bot-ready`. It binds to one current guild and stores guild/category/channel IDs in the persistent data directory. Never apply the layout to every guild. Never reset unreadable state or a completed layout to force a rerun. Layout retries must not post messages, delete channels, replace existing permission overwrites, or expose private channels. A complete layout is left alone on future starts. Keep lifecycle/readiness independent from channel API operations. Before publishing changes to provisioning, run the focused fake-Discord idempotency, privacy, and recovery tests.
+
+`bot/layout-state.cjs` owns the pure root-layout contract and unchanged specifications. Every direct reader must use it: known keys, globally unique category/channel IDs, coherent completed/pending markers and valid partial setup. Missing state is handled by the caller; malformed state is never downgraded into missing setup or silently replaced.
+
+Final private-output checks must follow the last message/history read or durable first-send marker. Accepted records remain durable if privacy changes; do not reset an uncertain POST merely because a later privacy check fails. Role mutation guards return their fresh channel/bot snapshot so private callers can synchronously verify the source immediately before the role PUT without inserting another network gap.
 
 ## Automatic emoji import
 

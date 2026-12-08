@@ -171,7 +171,7 @@ async function environment(t) {
 }
 async function writeLayout(env, changes = {}) {
   await fs.writeFile(path.join(env.dataDir, 'server-layout.json'), JSON.stringify({
-    schema: 1, guildId: GUILD_ID, categoryIds: {}, channelIds: CHANNELS, completedVersion: LAYOUT_VERSION, ...changes,
+    schema: 1, guildId: GUILD_ID, categoryIds: {}, channelIds: CHANNELS, completedVersion: null, ...changes,
   }));
 }
 const run = env => provisionCommunityPanel(env.client, { dataDir: env.dataDir });

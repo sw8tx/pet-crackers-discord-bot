@@ -30,6 +30,7 @@ async function assertRoleChannelSafety(guild, roleIds, sourceIds) {
       if (overwrite.allow.bitfield !== 0n || overwrite.deny.bitfield !== 0n) throw problem('ROLE_ACCESS_CONFLICT');
     }
   }
+  return channels;
 }
 
 // Every singular role PUT/DELETE gets a new check, including the later
@@ -42,23 +43,40 @@ async function assertRoleMutationSafety(guild, { botId, roles: bindings, sourceI
       new Set(bindings.map(binding => binding.id)).size !== bindings.length ||
       new Set(bindings.map(binding => binding.name)).size !== bindings.length ||
       typeof guild.roles?.fetch !== 'function' || typeof guild.members?.fetchMe !== 'function') throw problem('ROLE_STATE_UNCERTAIN');
-  const [roles, me] = await Promise.all([guild.roles.fetch(), guild.members.fetchMe({ force: true })]);
+  // SDK member permissions and hierarchy read the guild's role cache. Refresh
+  // role definitions first, then the bot's current role membership.
+  const roles = await guild.roles.fetch();
   if (!roles || typeof roles.entries !== 'function' || typeof roles.has !== 'function' || !roles.has(guild.id)) throw problem('ROLE_STATE_UNCERTAIN');
   for (const [id, role] of roles.entries()) {
     if (!snowflake(id) || role?.id !== id || typeof role.name !== 'string' ||
         (role.guild?.id !== undefined && role.guild.id !== guild.id)) throw problem('ROLE_STATE_UNCERTAIN');
   }
+  const me = await guild.members.fetchMe({ force: true });
+  const channels = await assertRoleChannelSafety(guild, bindings.map(binding => binding.id), sourceIds);
+  // No awaited work follows these checks. A role update, new conflicting name,
+  // membership change or removal observed during the channel read must affect
+  // the decision immediately before the caller's singular PUT/DELETE.
   if (me?.id !== botId || !me.permissions?.has(P.ManageRoles)) throw problem('MISSING_PERMISSIONS');
   if (typeof me.roles?.highest?.comparePositionTo !== 'function') throw problem('ROLE_HIERARCHY');
+  const cached = guild.roles.cache;
+  if (!cached || typeof cached.get !== 'function' || typeof cached.values !== 'function') throw problem('ROLE_STATE_UNCERTAIN');
   for (const binding of bindings) {
     const role = roles.get(binding.id);
-    if (!role) throw problem('SAVED_ROLE_UNAVAILABLE');
+    const current = cached.get(binding.id);
+    if (!role || !current) throw problem('SAVED_ROLE_UNAVAILABLE');
     const names = [...roles.values()].filter(candidate => candidate.name === binding.name);
+    const currentNames = [...cached.values()].filter(candidate => candidate?.name === binding.name);
     if (names.length !== 1 || names[0].id !== binding.id || role.name !== binding.name ||
-        role.managed !== false || role.permissions?.bitfield !== 0n) throw problem('ROLE_NAME_CONFLICT');
-    if (me.roles.highest.comparePositionTo(role) <= 0) throw problem('ROLE_HIERARCHY');
+        role.managed !== false || role.permissions?.bitfield !== 0n || current.id !== binding.id ||
+        currentNames.length !== 1 || currentNames[0].id !== binding.id || current.name !== binding.name ||
+        current.managed !== false || current.permissions?.bitfield !== 0n ||
+        (current.guild?.id !== undefined && current.guild.id !== guild.id)) throw problem('ROLE_NAME_CONFLICT');
+    if (me.roles.highest.comparePositionTo(current) <= 0) throw problem('ROLE_HIERARCHY');
   }
-  await assertRoleChannelSafety(guild, bindings.map(binding => binding.id), sourceIds);
+  // A caller with a private source can validate that exact category/channel
+  // from these same fresh reads synchronously, without a new network window
+  // between the final permission checks and its singular role write.
+  return { channels, me };
 }
 
 module.exports = { assertRoleChannelSafety, assertRoleMutationSafety };

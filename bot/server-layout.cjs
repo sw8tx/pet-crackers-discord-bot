@@ -7,30 +7,8 @@ const crypto = require('node:crypto');
 const { ChannelType, PermissionFlagsBits: P, OverwriteType } = require('discord.js');
 const { lock } = require('./community-core.cjs');
 
-const LAYOUT_VERSION = 'pet-crackers-layout-1';
+const { LAYOUT_VERSION, LAYOUT, validateLayoutState } = require('./layout-state.cjs');
 const REASON = 'Requested Pet Crackers community channel layout';
-const LAYOUT = [
-  { key: 'start', name: 'Start Here', channels: [
-    { key: 'welcome', name: '👋・welcome', type: ChannelType.GuildText, readOnly: true, topic: 'Welcome to Pet Crackers. Your starting point for the game and its community.' },
-    { key: 'rules', name: '📜・rules', type: ChannelType.GuildText, readOnly: true, topic: 'Community rules and guidelines for the Pet Crackers server.' },
-    { key: 'announcements', name: '📢・announcements', type: ChannelType.GuildText, readOnly: true, topic: 'Official Pet Crackers news and important announcements.' },
-    { key: 'updates', name: '🛠️・updates', type: ChannelType.GuildText, readOnly: true, topic: 'Game updates, patch notes, fixes, and previews of what is next.' },
-  ] },
-  { key: 'game', name: 'Pet Crackers', channels: [
-    { key: 'giveaways', name: '🎁・giveaways', type: ChannelType.GuildText, readOnly: true, topic: 'Official community giveaways, prizes, and entry details.' },
-    { key: 'codes', name: '🎟️・codes', type: ChannelType.GuildText, readOnly: true, topic: 'Official Pet Crackers reward codes and redemption information.' },
-    { key: 'suggestions', name: '💡・suggestions', type: ChannelType.GuildText, topic: 'Share ideas for pets, worlds, features, and improvements.' },
-  ] },
-  { key: 'community', name: 'Community', channels: [
-    { key: 'general', name: '💬・general', type: ChannelType.GuildText, topic: 'Chat with the Pet Crackers community and share your progress.' },
-    { key: 'media', name: '📸・media', type: ChannelType.GuildText, topic: 'Pet Crackers screenshots, clips, fan art, and your best moments.' },
-    { key: 'hangout', name: '🔊・hangout', type: ChannelType.GuildVoice },
-  ] },
-  { key: 'support', name: 'Support', channels: [
-    { key: 'bug-reports', name: '🐛・bug-reports', type: ChannelType.GuildText, topic: 'Report bugs with steps to reproduce the issue and a screenshot when possible.' },
-    { key: 'support', name: '🎫・support', type: ChannelType.GuildText, topic: 'Ask the Pet Crackers team for help. This is a public support channel.' },
-  ] },
-];
 const CATEGORY_SPECS = new Map(LAYOUT.map(category => [category.key, category]));
 const CHANNEL_SPECS = new Map(LAYOUT.flatMap(category => category.channels.map(spec => [spec.key, { ...spec, categoryKey: category.key }])));
 const FEATURE_EVIDENCE = Object.freeze([
@@ -69,10 +47,6 @@ async function writeJson(filename, value) {
   } finally { await fs.unlink(temporary).catch(() => {}); }
 }
 function isSnowflake(value) { return typeof value === 'string' && /^[0-9]{16,22}$/.test(value); }
-function validIdMap(value) {
-  return value && typeof value === 'object' && !Array.isArray(value) &&
-    Object.entries(value).every(([key, id]) => /^[a-z][a-z-]{0,40}$/.test(key) && isSnowflake(id));
-}
 async function readState(filename) {
   let bytes;
   try {
@@ -85,23 +59,8 @@ async function readState(filename) {
   }
   let state;
   try { state = JSON.parse(bytes); } catch { throw problem('STATE_INVALID'); }
-  if (Buffer.byteLength(bytes) > 32768 || !state || state.schema !== 1 || !isSnowflake(state.guildId) ||
-      !validIdMap(state.categoryIds) || !validIdMap(state.channelIds) ||
-      (state.completedVersion !== null && state.completedVersion !== LAYOUT_VERSION) ||
-      Object.keys(state.categoryIds).some(key => !CATEGORY_SPECS.has(key)) ||
-      Object.keys(state.channelIds).some(key => !CHANNEL_SPECS.has(key))) throw problem('STATE_INVALID');
-  const ids = [...Object.values(state.categoryIds), ...Object.values(state.channelIds)];
-  if (new Set(ids).size !== ids.length || (state.completedVersion &&
-      (Object.keys(state.categoryIds).length !== CATEGORY_SPECS.size || Object.keys(state.channelIds).length !== CHANNEL_SPECS.size))) throw problem('STATE_INVALID');
-  const pending = state.pendingCreate;
-  if (pending !== undefined && pending !== null) {
-    if (!pending || typeof pending !== 'object' || Array.isArray(pending) || state.completedVersion ||
-        !['category', 'channel'].includes(pending.kind) || typeof pending.key !== 'string') throw problem('STATE_INVALID');
-    if (pending.kind === 'category' ? !CATEGORY_SPECS.has(pending.key) || pending.parentId !== null || state.categoryIds[pending.key]
-      : !CHANNEL_SPECS.has(pending.key) || !isSnowflake(pending.parentId) || state.channelIds[pending.key] ||
-        state.categoryIds[CHANNEL_SPECS.get(pending.key).categoryKey] !== pending.parentId) throw problem('STATE_INVALID');
-  }
-  return state;
+  if (Buffer.byteLength(bytes) > 32768) throw problem('STATE_INVALID');
+  return validateLayoutState(state);
 }
 async function assertFreshInstallation(dataDir) {
   // Existing feature files/directories prove an earlier layout binding. Never

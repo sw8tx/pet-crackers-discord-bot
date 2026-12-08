@@ -6,7 +6,8 @@ const os = require('node:os');
 const crypto = require('node:crypto');
 const { PermissionFlagsBits: P } = require('discord.js');
 const { lock } = require('./community-core.cjs');
-const { LAYOUT, LAYOUT_VERSION, fetchSetupBotMember } = require('./server-layout.cjs');
+const { fetchSetupBotMember } = require('./server-layout.cjs');
+const { validateLayoutState } = require('./layout-state.cjs');
 
 const PACK_VERSION = 'pet-crackers-icons-1';
 const ASSET_ROOT = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/emotes/pet-crackers-icons-1/';
@@ -74,29 +75,7 @@ function validateState(state, manifest) {
 }
 function validateLayout(layout) {
   if (!layout) throw problem('LAYOUT_PENDING');
-  const categories = new Set(LAYOUT.map(category => category.key));
-  const channels = new Set(LAYOUT.flatMap(category => category.channels.map(channel => channel.key)));
-  if (!isObject(layout) || layout.schema !== 1 || !isSnowflake(layout.guildId) ||
-      !isObject(layout.categoryIds) || !isObject(layout.channelIds) ||
-      (layout.completedVersion !== null && layout.completedVersion !== LAYOUT_VERSION) ||
-      Object.entries(layout.categoryIds).some(([key, id]) => !categories.has(key) || !isSnowflake(id)) ||
-      Object.entries(layout.channelIds).some(([key, id]) => !channels.has(key) || !isSnowflake(id))) throw problem('STATE_INVALID');
-  const ids = [...Object.values(layout.categoryIds), ...Object.values(layout.channelIds)];
-  if (new Set(ids).size !== ids.length || (layout.completedVersion &&
-      (Object.keys(layout.categoryIds).length !== categories.size || Object.keys(layout.channelIds).length !== channels.size))) throw problem('STATE_INVALID');
-  const pending = layout.pendingCreate;
-  if (pending !== undefined && pending !== null) {
-    if (!isObject(pending) || layout.completedVersion || !['category', 'channel'].includes(pending.kind) ||
-        typeof pending.key !== 'string') throw problem('STATE_INVALID');
-    if (pending.kind === 'category') {
-      if (!categories.has(pending.key) || pending.parentId !== null || layout.categoryIds[pending.key]) throw problem('STATE_INVALID');
-    } else {
-      const parentKey = LAYOUT.find(category => category.channels.some(channel => channel.key === pending.key))?.key;
-      if (!channels.has(pending.key) || !isSnowflake(pending.parentId) || layout.channelIds[pending.key] ||
-          layout.categoryIds[parentKey] !== pending.parentId) throw problem('STATE_INVALID');
-    }
-  }
-  return layout;
+  return validateLayoutState(layout);
 }
 function validEmoji(emoji, guild) {
   return emoji && isSnowflake(emoji.id) && emoji.guild?.id === guild.id && typeof emoji.name === 'string' &&

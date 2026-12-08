@@ -294,16 +294,28 @@ async function renderCase(dir, context, record, log, options) {
     if (record.messageAttempted) throw problem('MESSAGE_CREATE_UNCERTAIN');
     record.messageAttempted = true;
     await save(dir, context.state);
-    try { message = await log.send({ ...payload, nonce: record.nonce, enforceNonce: true }); }
+    let sendStarted = false;
+    try {
+      // The durable marker write can outlive the private-channel evidence.
+      // Recheck after it, while retaining uncertainty once a POST has begun.
+      log = (await getChannels(context)).log;
+      sendStarted = true;
+      message = await log.send({ ...payload, nonce: record.nonce, enforceNonce: true });
+    }
     catch (error) {
-      if (rejected(error)) { record.messageAttempted = false; await save(dir, context.state); }
+      if (!sendStarted || rejected(error)) { record.messageAttempted = false; await save(dir, context.state); }
       throw error;
     }
     if (!isOwnedMessage(message, context.botId, ids)) throw problem('MESSAGE_CONFLICT');
     record.messageId = message.id;
-  } else if (record.renderedRevision !== record.revision) {
-    const updated = await message.edit(payload);
-    if (updated?.id !== record.messageId || !isOwnedMessage(updated, context.botId, ids)) throw problem('MESSAGE_CONFLICT');
+  } else {
+    // Both an exact message read and uncertain-send history reconciliation can
+    // observe a later permission change. No case metadata may be edited then.
+    await getChannels(context);
+    if (record.renderedRevision !== record.revision) {
+      const updated = await message.edit(payload);
+      if (updated?.id !== record.messageId || !isOwnedMessage(updated, context.botId, ids)) throw problem('MESSAGE_CONFLICT');
+    }
   }
   if (!record.messageId) record.messageId = message.id;
   record.renderedRevision = record.revision;
@@ -345,6 +357,9 @@ async function actionSource(dir, context, record) {
     if (error?.code === 'MESSAGE_UNAVAILABLE') { record.unavailable = true; await save(dir, context.state); }
     throw error;
   }
+  // Current source privacy must survive the final summary read too, before a
+  // new decision is accepted or an unattempted moderation intent can proceed.
+  await getChannels(context);
 }
 async function expireAction(dir, context, record, options, knownUnsent = false) {
   const action = record.action;

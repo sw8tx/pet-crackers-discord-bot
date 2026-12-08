@@ -168,6 +168,68 @@ async function interaction(env, action, changes = {}) {
   };
 }
 const act = (env, action) => handleGuardInteraction(action, opt(env));
+
+test('a case log made public during its exact message read receives no saved update', async t => {
+  const env = await environment(t); await post(env);
+  const state = await read(env); const log = env.guild.channels.cache.get(state.channels.log);
+  const overwrite = log.permissionOverwrites.cache.get(GUILD);
+  const original = overwrite.deny.bitfield;
+  const fetch = log.messages.fetch;
+  log.messages.fetch = async options => {
+    const result = await fetch(options);
+    if (options.message) overwrite.deny = new PermissionsBitField(0n);
+    return result;
+  };
+  const before = env.mutations.length;
+  const { result } = await post(env);
+  assert.equal(result.logged, false); assert.equal(result.code, 'GUARD_CHANNEL_CONFLICT');
+  assert.equal(env.mutations.length, before);
+  assert.equal((await caseRecord(env)).count, 2, 'Accepted hit metadata stays durable for later safe recovery.');
+  overwrite.deny = new PermissionsBitField(original); log.messages.fetch = fetch;
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal((await caseRecord(env)).renderedRevision, (await caseRecord(env)).revision);
+  assert.equal(log.messages.cache.size, 1);
+});
+
+test('a log made public while the first-send marker is saved cannot receive case metadata', async t => {
+  const env = await environment(t);
+  const state = await read(env); const log = env.guild.channels.cache.get(state.channels.log);
+  const overwrite = log.permissionOverwrites.cache.get(GUILD);
+  const original = overwrite.deny.bitfield;
+  const rename = fs.rename; let changed = false;
+  const hook = t.mock.method(fs, 'rename', async (source, destination) => {
+    const result = await rename(source, destination);
+    if (!changed && destination === path.join(env.dataDir, 'server-guard.json') &&
+        Object.values((await read(env)).cases).some(record => record.messageAttempted && !record.messageId)) {
+      changed = true; overwrite.deny = new PermissionsBitField(0n);
+    }
+    return result;
+  });
+  const before = env.mutations.length;
+  const { result } = await post(env);
+  assert.equal(changed, true); assert.equal(result.logged, false);
+  assert.equal(result.code, 'GUARD_CHANNEL_CONFLICT'); assert.equal(env.mutations.length, before);
+  const saved = await caseRecord(env);
+  assert.equal(saved.messageId, null); assert.equal(saved.messageAttempted, false);
+  hook.mock.restore(); overwrite.deny = new PermissionsBitField(original);
+  assert.equal((await run(env)).status, 'complete'); assert.equal(log.messages.cache.size, 1);
+});
+
+test('a new review decision cannot commit when privacy changes during its final summary read', async t => {
+  const env = await environment(t); await post(env);
+  const state = await read(env); const log = env.guild.channels.cache.get(state.channels.log);
+  const fetch = log.messages.fetch; let reads = 0;
+  log.messages.fetch = async options => {
+    const result = await fetch(options);
+    if (options.message && ++reads === 2) log.permissionOverwrites.cache.get(GUILD).deny = new PermissionsBitField(0n);
+    return result;
+  };
+  const before = env.mutations.length;
+  await act(env, await interaction(env, 'dismiss'));
+  assert.equal((await caseRecord(env)).stage, 'review');
+  assert.equal(env.mutations.length, before);
+});
+
 const caseText = record => buildGuardCase(record).components.filter(component => component.type === 10).map(component => component.content).join('\n');
 async function savePendingAction(env, kind = 'timeout', attempted = false) {
   const state = await read(env);

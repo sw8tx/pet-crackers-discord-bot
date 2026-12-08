@@ -348,3 +348,200 @@ test('blocklist persistence failure keeps the running bot and scheduled update c
   assert.equal(f.updater.current.version, '2026.12.07.1');
   assert.ok(f.updater.blocked.has(f.state.remote.pointer.sha256));
 });
+
+test('an unconfirmed child stop cannot start a second bot or block an untried release', { timeout: 10000 }, async t => {
+  const { fork } = require('node:child_process');
+  const children = [];
+  const f = await setup(t, { forkImpl: (...args) => { const child = fork(...args); children.push(child); return child; } });
+  const original = f.updater.record;
+  const originalSend = original.child.send;
+  const originalKill = original.child.kill;
+  original.child.send = (_message, callback) => { callback?.(); return true; };
+  original.child.kill = () => false;
+  try {
+    const result = await f.updater.checkForUpdate();
+    assert.equal(children.length, 1, 'Never fork while the previous child has not closed.');
+    assert.equal(result.status, 'waiting-for-stop');
+    assert.equal(f.updater.record, original);
+    assert.equal(f.updater.current.version, '2026.12.07.1');
+    assert.equal(f.updater.status.lastError, 'BOT_STOP_UNCONFIRMED');
+    assert.equal(f.updater.status.botPid, original.child.pid);
+    assert.equal(f.updater.transitioning, false, 'A failed stop must not leave the transition mutex held.');
+    assert.equal(f.updater.blocked.has(f.state.remote.pointer.sha256), false, 'The candidate never ran.');
+    assert.ok(alive(original.child.pid));
+    assert.ok(await fs.stat(path.join(f.dataDir, 'updater.lock')));
+  } finally {
+    original.child.send = originalSend;
+    original.child.kill = originalKill;
+    original.child.kill('SIGKILL');
+    await original.closed;
+  }
+  await waitFor(() => f.updater.record !== original && f.updater.status.state === 'online', 'confirmed late child exit did not recover the selected release');
+  assert.equal(f.updater.current.version, '2026.12.07.1');
+  assert.equal(children.filter(child => alive(child.pid)).length, 1);
+  assert.equal((await f.updater.checkForUpdate()).status, 'updated');
+  assert.equal(f.updater.current.version, '2026.12.07.2');
+  assert.equal(children.filter(child => alive(child.pid)).length, 1);
+});
+
+test('shutdown retains the updater lock and honest status until the child actually exits', { timeout: 10000 }, async t => {
+  const f = await setup(t);
+  const record = f.updater.record;
+  const originalSend = record.child.send;
+  const originalKill = record.child.kill;
+  record.child.send = (_message, callback) => { callback?.(); return true; };
+  record.child.kill = () => false;
+  let stopped = false;
+  const stopping = f.updater.stop().then(() => { stopped = true; });
+  try {
+    await waitFor(() => stopped || f.updater.status.lastError === 'BOT_STOP_UNCONFIRMED', 'shutdown did not reach a bounded stop outcome');
+    assert.equal(stopped, false, 'A still-running child is not a completed stop.');
+    assert.equal(f.updater.status.state, 'error');
+    assert.equal(f.updater.status.lastError, 'BOT_STOP_UNCONFIRMED');
+    assert.equal(f.updater.status.botPid, record.child.pid);
+    assert.ok(await fs.stat(path.join(f.dataDir, 'updater.lock')));
+    await assert.rejects(new BotUpdater(f.options).acquireLock(), { code: 'ALREADY_RUNNING' });
+  } finally {
+    record.child.send = originalSend;
+    record.child.kill = originalKill;
+    record.child.kill('SIGKILL');
+    await record.closed;
+    await stopping;
+  }
+  assert.equal(f.updater.status.state, 'stopped');
+  assert.equal(f.updater.status.botPid, null);
+  assert.equal(f.updater.token, '');
+  assert.equal(await fs.stat(path.join(f.dataDir, 'updater.lock')).catch(() => null), null);
+  assert.equal(await fs.readFile(f.secretPath, 'utf8'), 'pretend-encrypted-windows-data');
+});
+
+test('a failed candidate with an uncertain stop blocks only its bundle and waits before rollback', { timeout: 10000 }, async t => {
+  const { fork } = require('node:child_process');
+  const children = []; let blockedChild;
+  const f = await setup(t, {
+    forkImpl: (...args) => {
+      const child = fork(...args); children.push(child);
+      if (children.length === 2) {
+        blockedChild = { child, send: child.send, kill: child.kill };
+        child.send = (_message, callback) => { callback?.(); return true; };
+        child.kill = () => { throw new Error('private-operating-system-detail'); };
+      }
+      return child;
+    },
+  });
+  f.state.remote = bundle('2026.12.07.2', 'hang');
+  try {
+    const result = await f.updater.checkForUpdate();
+    assert.equal(result.status, 'waiting-for-stop');
+    assert.equal(children.length, 2, 'The rollback must wait for the candidate to close.');
+    assert.equal(alive(children[0].pid), false);
+    assert.equal(alive(children[1].pid), true);
+    assert.equal(f.updater.current.version, '2026.12.07.1');
+    assert.equal(f.updater.status.lastError, 'BOT_STOP_UNCONFIRMED');
+    assert.equal(f.updater.status.targetVersion, '2026.12.07.2');
+    assert.ok(f.updater.blocked.has(f.state.remote.pointer.sha256));
+    assert.ok(f.state.logs.every(message => !message.includes('private-operating-system-detail')));
+  } finally {
+    if (blockedChild) {
+      blockedChild.child.send = blockedChild.send;
+      blockedChild.child.kill = blockedChild.kill;
+      blockedChild.child.kill('SIGKILL');
+      await new Promise(resolve => blockedChild.child.once('close', resolve));
+    }
+  }
+  await waitFor(() => children.length === 3 && f.updater.status.state === 'online', 'selected version did not recover after confirmed candidate exit');
+  assert.equal(f.updater.current.version, '2026.12.07.1');
+  assert.equal((await f.updater.checkForUpdate()).status, 'blocked');
+  assert.equal(children.filter(child => alive(child.pid)).length, 1);
+});
+
+test('uncertain recovery shutdown preserves the real child and pauses recovery and update checks until close', { timeout: 10000 }, async t => {
+  const { fork } = require('node:child_process');
+  const children = []; let blockedChild; let hangingPath;
+  const f = await setup(t, {
+    forkImpl: (...args) => {
+      const child = fork(children.length === 1 ? hangingPath : args[0], args[1], args[2]);
+      children.push(child);
+      if (children.length === 2) {
+        blockedChild = { child, send: child.send, kill: child.kill };
+        child.send = (_message, callback) => { callback?.(); return true; };
+        child.kill = () => false;
+      }
+      return child;
+    },
+  });
+  hangingPath = path.join(f.root, 'synthetic-recovery-hang.cjs');
+  await fs.writeFile(hangingPath, bundle('2026.12.07.1', 'hang').value.files[0].content);
+  let rejectFetch; let fetched = 0;
+  f.updater.fetchImpl = () => { fetched++; return new Promise((_resolve, reject) => { rejectFetch = reject; }); };
+  const pendingCheck = f.updater.checkForUpdate();
+  try {
+    await waitFor(() => Boolean(rejectFetch), 'the independent update read did not start');
+    f.updater.record.child.kill('SIGKILL');
+    await waitFor(() => children.length === 2 && ['BOT_STOP_UNCONFIRMED', 'BOT_START_FAILED'].includes(f.updater.status.lastError), 'recovery did not reach its stop outcome');
+    assert.equal(f.updater.status.lastError, 'BOT_STOP_UNCONFIRMED');
+    assert.equal(f.updater.status.botPid, blockedChild.child.pid);
+    assert.equal(f.updater.recoveryTimer, null, 'The late close event owns the next recovery attempt.');
+
+    rejectFetch(new Error('private-network-error'));
+    assert.equal((await pendingCheck).status, 'waiting-for-stop');
+    assert.equal(f.updater.status.lastError, 'BOT_STOP_UNCONFIRMED', 'An unrelated failed fetch must not replace the live process warning.');
+    assert.equal(f.updater.status.botPid, blockedChild.child.pid);
+    assert.equal((await f.updater.checkForUpdate()).status, 'waiting-for-stop');
+    assert.equal(fetched, 1, 'No additional download can be used until the existing child closes.');
+    assert.equal(children.length, 2);
+    assert.ok(f.state.logs.every(message => !message.includes('private-network-error')));
+  } finally {
+    rejectFetch?.(new Error('synthetic-cleanup'));
+    await pendingCheck;
+    if (blockedChild) {
+      blockedChild.child.send = blockedChild.send;
+      blockedChild.child.kill = blockedChild.kill;
+      blockedChild.child.kill('SIGKILL');
+      await new Promise(resolve => blockedChild.child.once('close', resolve));
+    }
+  }
+  await waitFor(() => children.length === 3 && f.updater.status.state === 'online', 'confirmed late recovery-child exit did not resume recovery');
+  assert.equal(f.updater.current.version, '2026.12.07.1');
+  assert.equal(children.filter(child => alive(child.pid)).length, 1);
+});
+
+test('an uncertain stop of a failed rollback keeps its child warning without another recovery timer', { timeout: 10000 }, async t => {
+  const { fork } = require('node:child_process');
+  const children = []; let blockedChild; let hangingPath;
+  const f = await setup(t, {
+    forkImpl: (...args) => {
+      const child = fork(children.length === 2 ? hangingPath : args[0], args[1], args[2]);
+      children.push(child);
+      if (children.length === 3) {
+        blockedChild = { child, send: child.send, kill: child.kill };
+        child.send = (_message, callback) => { callback?.(); return true; };
+        child.kill = () => false;
+      }
+      return child;
+    },
+  });
+  hangingPath = path.join(f.root, 'synthetic-rollback-hang.cjs');
+  await fs.writeFile(hangingPath, bundle('2026.12.07.1', 'hang').value.files[0].content);
+  f.state.remote = bundle('2026.12.07.2', 'bad');
+  try {
+    const result = await f.updater.checkForUpdate();
+    assert.equal(result.status, 'waiting-for-stop');
+    assert.equal(children.length, 3);
+    assert.equal(f.updater.status.state, 'error');
+    assert.equal(f.updater.status.lastError, 'BOT_STOP_UNCONFIRMED');
+    assert.equal(f.updater.status.botPid, blockedChild.child.pid);
+    assert.equal(f.updater.recoveryTimer, null);
+    assert.ok(f.updater.blocked.has(f.state.remote.pointer.sha256));
+  } finally {
+    if (blockedChild) {
+      blockedChild.child.send = blockedChild.send;
+      blockedChild.child.kill = blockedChild.kill;
+      blockedChild.child.kill('SIGKILL');
+      await new Promise(resolve => blockedChild.child.once('close', resolve));
+    }
+  }
+  await waitFor(() => children.length === 4 && f.updater.status.state === 'online', 'confirmed rollback-child exit did not recover the selected version');
+  assert.equal(f.updater.current.version, '2026.12.07.1');
+  assert.equal(children.filter(child => alive(child.pid)).length, 1);
+});

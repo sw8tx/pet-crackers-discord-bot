@@ -158,6 +158,25 @@ test('uses only the saved layout guild even while its channel setup is incomplet
   assert.equal((await readState(env)).guildId, GUILD_ID);
 });
 
+test('damaged root layout bindings cannot authorize role setup or rewrite saved state', async t => {
+  for (const changes of [
+    { completedVersion: 'unknown-layout' },
+    { completedVersion: 'pet-crackers-layout-1' },
+    { channelIds: { arbitrary: '200000000000000001' } },
+    { categoryIds: { start: '200000000000000001' }, channelIds: { welcome: '200000000000000001' } },
+    { pendingCreate: { kind: 'channel', key: 'welcome', parentId: '200000000000000001' } },
+  ]) {
+    const env = await environment(t);
+    await writeLayout(env, changes);
+    const file = path.join(env.dataDir, 'server-layout.json');
+    const original = await fs.readFile(file, 'utf8');
+    assert.equal((await run(env)).code, 'STATE_INVALID');
+    assert.equal(env.guild.mutations.length, 0);
+    assert.equal(await fs.readFile(file, 'utf8'), original);
+    await assert.rejects(fs.access(statePath(env)), { code: 'ENOENT' });
+  }
+});
+
 test('missing layout binding, unavailable saved guild, and missing Manage Roles permission cause no creations', async t => {
   const env = await environment(t);
   await fs.rm(path.join(env.dataDir, 'server-layout.json'));

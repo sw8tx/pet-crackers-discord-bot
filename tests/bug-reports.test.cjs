@@ -502,6 +502,29 @@ test('provisions only the saved guild/channel and reconciles a lost panel respon
   assert.equal((await readState(env)).channelId, SOURCE_ID);
 });
 
+test('bug workflows reject corrupt root bindings without resetting existing reports or changing Discord', async t => {
+  const changes = [
+    value => { value.channelIds.support = SOURCE_ID; },
+    value => { value.categoryIds.start = SOURCE_ID; },
+    value => { value.channelIds.unexpected = '200000000000000099'; },
+    value => { value.completedVersion = 'unknown-layout'; },
+    value => { value.completedVersion = 'pet-crackers-layout-1'; },
+    value => { value.pendingCreate = { kind: 'channel', key: 'rules', parentId: '200000000000000098' }; },
+  ];
+  for (const change of changes) {
+    const env = await prepared(t); const report = await openTicket(env); const before = env.guild.mutations.length;
+    const filename = path.join(env.dataDir, 'server-layout.json');
+    const layout = JSON.parse(await fs.readFile(filename, 'utf8')); change(layout);
+    const bytes = JSON.stringify(layout); await fs.writeFile(filename, bytes);
+    assert.equal((await run(env)).code, 'STATE_INVALID');
+    await handle(env, ticketInteraction(env, report, 'close'));
+    assert.equal(env.guild.mutations.length, before);
+    assert.deepEqual(await readReport(env, report.nonce), report);
+    assert.equal(await fs.readFile(filename, 'utf8'), bytes);
+    assert.equal((await readState(env)).active[USER_ID], report.nonce);
+  }
+});
+
 test('a report opens a source-bound modal, acknowledges submission early, and creates one genuinely private ticket', async t => {
   const env = await prepared(t);
   const nonce = await openForm(env);
@@ -1153,6 +1176,74 @@ test('report export is private, source-bound, contains persisted updates, and re
   const exposed = ticketInteraction(env, report, 'download', administrator(OTHER_USER_ID));
   await handle(env, exposed);
   assert.equal(exposed.calls.some(call => call.payload.files?.length), false, 'Do not export a report through a channel whose saved privacy no longer matches.');
+});
+
+test('report exports recheck privacy after the last summary read for both opener and administrator', async t => {
+  for (const asStaff of [false, true]) {
+    const env = await prepared(t); const report = await openTicket(env);
+    const channel = env.guild.channels.cache.get(report.channelId);
+    const fetch = channel.messages.fetch.bind(channel.messages); let reads = 0;
+    channel.messages.fetch = async query => {
+      const message = await fetch(query);
+      if (query?.message === report.messageId && ++reads === (asStaff ? 2 : 1)) {
+        channel.permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel);
+      }
+      return message;
+    };
+    const event = ticketInteraction(env, report, 'download', asStaff ? administrator(OTHER_USER_ID) : {});
+    await handle(env, event);
+    assert.equal(event.calls.some(call => call.payload.files?.length), false,
+      'No export may be released after the final message read exposed its source.');
+    assert.deepEqual(await readReport(env, report.nonce), report);
+  }
+});
+
+test('a saved bug note is not rendered into a channel exposed during its summary read and recovers after repair', async t => {
+  const env = await prepared(t); const report = await openTicket(env);
+  const modal = await actionModal(env, report, 'details'); const note = 'Private saved note after a final source read.';
+  const channel = env.guild.channels.cache.get(report.channelId); const fetch = channel.messages.fetch.bind(channel.messages);
+  channel.messages.fetch = async query => {
+    const message = await fetch(query);
+    if ((await readReport(env, report.nonce)).workflow.history.some(entry => entry.text === note)) {
+      channel.permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel);
+    }
+    return message;
+  };
+  const before = env.guild.mutations.length;
+  await handle(env, actionSubmission(env, report, modal, note));
+  assert.equal(env.guild.mutations.slice(before).some(item => item.method === 'message.edit'), false);
+  assert.equal((await readReport(env, report.nonce)).workflow.history.filter(entry => entry.text === note).length, 1);
+  channel.messages.fetch = fetch; channel.permissionOverwrites.cache.get(GUILD_ID).deny.add(P.ViewChannel);
+  env.client = makeClient([env.guild]); assert.equal((await run(env)).status, 'complete');
+  assert.match(messageText(channel.messages.cache.get(report.messageId)), /Private saved note/);
+  assert.equal((await readReport(env, report.nonce)).workflow.history.filter(entry => entry.text === note).length, 1);
+});
+
+test('a late privacy failure before the first bug summary preserves files and resumes one delivery after repair', async t => {
+  const env = await prepared(t); const id = await openForm(env); const file = attachment(env);
+  const filename = path.join(env.dataDir, 'bug-reports', 'reports', id + '.json');
+  const originalRename = fs.rename; let exposed = false; let channel;
+  t.mock.method(fs, 'rename', async (from, to) => {
+    const result = await originalRename(from, to);
+    if (!exposed && to === filename) {
+      const saved = await readReport(env, id);
+      if (saved.messageAttempted && !saved.messageId) {
+        channel = env.guild.channels.cache.get(saved.channelId);
+        channel.permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel); exposed = true;
+      }
+    }
+    return result;
+  });
+  await handle(env, submit(env, id, {}, [file]));
+  assert.equal(exposed, true); assert.equal(ticketSends(env).length, 0);
+  assert.equal((await readReport(env, id)).messageAttempted, false);
+  assert.equal((await readState(env)).active[USER_ID], id);
+  assert.equal((await readReport(env, id)).files.length, 1);
+  channel.permissionOverwrites.cache.get(GUILD_ID).deny.add(P.ViewChannel);
+  env.client = makeClient([env.guild]); assert.equal((await run(env)).status, 'complete');
+  assert.equal(ticketSends(env).length, 1); assert.equal(ticketCreates(env).length, 1);
+  assert.equal(env.downloads.length, 1);
+  assert.equal(channel.messages.cache.first().attachments.size, 1);
 });
 
 test('a manually deleted summary is never recreated merely to add workflow controls', async t => {

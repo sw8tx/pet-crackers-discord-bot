@@ -6,6 +6,8 @@ const os = require('node:os');
 const crypto = require('node:crypto');
 const { ChannelType, MessageFlags, PermissionFlagsBits: P } = require('discord.js');
 
+const { validateLayoutState } = require('./layout-state.cjs');
+
 const queues = new Map();
 const SAFE_CODES = new Set([
   'STATE_INVALID', 'STATE_WRITE_FAILED', 'LAYOUT_PENDING', 'GUILD_BINDING_CONFLICT',
@@ -71,16 +73,10 @@ async function writeJson(filename, value) {
   } catch { throw problem('STATE_WRITE_FAILED'); }
   finally { await fs.unlink(temporary).catch(() => {}); }
 }
-function validIdMap(value) {
-  return object(value) && Object.entries(value).every(([key, id]) => /^[a-z][a-z-]{0,40}$/.test(key) && snowflake(id));
-}
 async function loadLayout(client, dir) {
   const layout = await readJson(path.join(dir, 'server-layout.json'), 32768);
   if (!layout) throw problem('LAYOUT_PENDING');
-  if (layout.schema !== 1 || !snowflake(layout.guildId) || !validIdMap(layout.categoryIds) ||
-      !validIdMap(layout.channelIds) || (layout.completedVersion !== null && typeof layout.completedVersion !== 'string')) {
-    throw problem('STATE_INVALID');
-  }
+  validateLayoutState(layout);
   const guild = client.guilds.cache.get(layout.guildId);
   if (!guild || guild.available === false || guild.id !== layout.guildId) throw problem('SAVED_GUILD_UNAVAILABLE');
   if (!snowflake(client.user?.id)) throw problem('STATE_INVALID');

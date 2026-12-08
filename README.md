@@ -4,6 +4,16 @@ Status: **🐾 Playing Pet Crackers**
 
 Dieses Projekt verbindet den Bot mit einem automatischen Updater. Der Discord-Token wird einmal auf deinem Windows-PC hinterlegt und bleibt bei Code-Updates erhalten. Für Updates ist kein GitHub-Token erforderlich.
 
+## Sichere Übergänge und private Ausgaben · 2026.12.08.4
+
+- **Sauberer Bot-Stopp:** Wenn der Launcher unerwartet verschwindet und die Prozessverbindung abbricht, nimmt der Bot keine neuen Aufgaben mehr an. Bereits laufende Arbeit nutzt dieselbe begrenzte Abschlussphase wie ein regulärer Neustart.
+- **Gespeicherte Kanalstruktur:** Alle Verbraucher prüfen jetzt denselben vollständigen Vertrag für Kategorien, Kanäle und offene Einrichtungsschritte. Doppelte IDs, unbekannte Schlüssel und widersprüchliche Abschlussmarkierungen werden als Datenfehler behandelt. Gültige, noch unvollständige Einrichtung bleibt unterstützt.
+- **Rollen:** Direkt vor automatischen Rollenänderungen werden aktuelle Rechte, Namen, Verwaltung, Hierarchie und Kanalüberschreibungen geprüft. Eine während des Abrufs geänderte Rolle wird nicht aufgrund eines älteren Zwischenergebnisses vergeben oder entfernt. Bewerbungsrollen prüfen zusätzlich den privaten Quellkanal im selben aktuellen Abgleich.
+- **Private Vorgänge:** Support, Bug Reports, Bewerbungen und Honeypot-Prüffälle prüfen ihren privaten Kanal nach Nachrichtenabrufen und vor neuen Ausgaben erneut. Bereits gespeicherte Angaben, Anhänge und Entscheidungen bleiben erhalten, wenn eine manuelle Rechteänderung die weitere Bearbeitung blockiert.
+- **Zusätzliche Launcher-Korrektur:** Ein angeforderter Stopp gilt erst nach dem tatsächlichen Prozessende als bestätigt. Solange das alte Kind weiterläuft, startet der korrigierte Launcher keinen zweiten Bot und gibt seine Installationssperre nicht frei. Dieser Teil liegt außerhalb des automatischen Bot-Pakets und wird erst mit einer Aktualisierung des Launchers wirksam; der gespeicherte Token bleibt erhalten.
+
+Die Bot-Korrekturen kommen über den bestehenden Auto-Updater ohne neue Token-Eingabe. Roblox bleibt bis zu einer echten Spielverbindung bei **Coming Soon**. Das transparente Rules-Banner und die öffentliche Hauptnachricht ohne Kartenhintergrund bleiben erhalten.
+
 ## Verlässliche Einrichtung und gespeicherte Vorgänge · 2026.12.08.3
 
 - **Kanäle und Icons:** Unklare Antworten auf einen Erstellversuch bleiben gespeichert. Der Bot prüft den tatsächlichen Serverbestand, bevor er weitermacht. Zwischenzeitlich vorhandene Kanäle oder Emojis führen zu keinem doppelten Erstellen. Ein fehlender Einrichtungsindex bei erhaltenen Bot-Daten startet keine neue Einrichtung auf einem anderen Server.

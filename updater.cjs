@@ -357,6 +357,9 @@ class BotUpdater {
   }
   async launch(release) {
     if (this.stopping) throw failure('OPERATION_ABORTED');
+    // A kill request is not proof of process termination. This is the last
+    // invariant before every fork, including rollback and crash recovery.
+    if (this.record && !this.record.exited) throw failure('BOT_STOP_UNCONFIRMED');
     const child = this.forkImpl(path.join(release.directory, release.entryPoint), [], {
       cwd: release.directory,
       env: { ...this.baseEnvironment, DISCORD_BOT_TOKEN: this.token },
@@ -398,7 +401,7 @@ class BotUpdater {
       record.exitCode = code;
       record.readyReject(failure(code === 78 ? 'TOKEN_REJECTED' : 'BOT_EXITED'));
       record.resolveClosed();
-      if (this.record === record && !record.expectedStop && !this.stopping) {
+      if (this.record === record && (!record.expectedStop || record.stopUnconfirmed) && !this.stopping) {
         this.setStatus({ state: 'offline', botPid: null, discordConnected: false, lastError: code === 78 ? 'TOKEN_REJECTED' : 'BOT_EXITED' });
         if (!this.transitioning && code !== 78) this.scheduleRecovery(record);
       }
@@ -414,13 +417,22 @@ class BotUpdater {
   }
   async stopRecord(record) {
     if (!record || record.exited) return;
+    if (record.stopUnconfirmed) throw failure('BOT_STOP_UNCONFIRMED');
+    if (record.stopPromise) return record.stopPromise;
+    record.stopPromise = this.performRecordStop(record);
+    try { await record.stopPromise; }
+    finally { record.stopPromise = null; }
+  }
+  async performRecordStop(record) {
     record.expectedStop = true;
     clearTimeout(record.readyTimer);
     record.readyReject?.(failure('OPERATION_ABORTED'));
     try {
       if (record.child.connected) record.child.send({ type: 'bot-stop' }, () => {});
       else record.child.kill('SIGTERM');
-    } catch { record.child.kill('SIGTERM'); }
+    } catch {
+      try { record.child.kill('SIGTERM'); } catch { /* Await authoritative close. */ }
+    }
     let timer;
     await Promise.race([
       record.closed,
@@ -428,7 +440,7 @@ class BotUpdater {
     ]);
     clearTimeout(timer);
     if (!record.exited) {
-      record.child.kill('SIGKILL');
+      try { record.child.kill('SIGKILL'); } catch { /* Await authoritative close. */ }
       let forcedTimer;
       await Promise.race([
         record.closed,
@@ -436,6 +448,19 @@ class BotUpdater {
       ]);
       clearTimeout(forcedTimer);
     }
+    if (!record.exited) {
+      record.stopUnconfirmed = true;
+      throw failure('BOT_STOP_UNCONFIRMED');
+    }
+  }
+  async reportUnconfirmedStop(record) {
+    await this.setStatus({
+      state: 'error', version: this.current?.version || null,
+      targetVersion: record?.release.version !== this.current?.version ? record?.release.version || null : null,
+      botPid: record && !record.exited ? record.child.pid || null : null,
+      discordConnected: Boolean(record && !record.exited && record.connected), lastError: 'BOT_STOP_UNCONFIRMED',
+    });
+    this.log('Das Ende des bisherigen Bot-Prozesses ist noch nicht bestaetigt. Es wird kein zweiter Bot gestartet.');
   }
   async activate(release, { update = true } = {}) {
     while (this.transitioning && !this.stopping) await new Promise(resolve => setTimeout(resolve, 25));
@@ -444,9 +469,11 @@ class BotUpdater {
     this.transitioning = true;
     clearTimeout(this.recoveryTimer);
     this.recoveryTimer = null;
-    await this.setStatus({ state: 'restarting', targetVersion: release.version, lastError: null });
-    await this.stopRecord(this.record);
+    let attemptedCandidate = false;
     try {
+      await this.setStatus({ state: 'restarting', targetVersion: release.version, lastError: null });
+      await this.stopRecord(this.record);
+      attemptedCandidate = true;
       const record = await this.launch(release);
       if (this.stopping || record.exited) throw failure('BOT_EXITED');
       await this.writeCurrent({
@@ -464,9 +491,17 @@ class BotUpdater {
       return true;
     } catch (error) {
       if (this.stopping) return false;
-      await this.stopRecord(this.record);
-      if (update) await this.blockRelease(release.sha256).catch(() => this.log('Fehlgeschlagene Version konnte nicht dauerhaft markiert werden.'));
+      let confirmedStop = true;
+      try { await this.stopRecord(this.record); }
+      catch { confirmedStop = false; }
+      if (update && attemptedCandidate) await this.blockRelease(release.sha256).catch(() => this.log('Fehlgeschlagene Version konnte nicht dauerhaft markiert werden.'));
       this.current = previous;
+      if (!confirmedStop || !attemptedCandidate) {
+        // Keep the selected version and process lock. A late close event can
+        // recover that version; a still-running child must never be replaced.
+        await this.reportUnconfirmedStop(this.record);
+        return false;
+      }
       await this.setStatus({
         state: previous && update ? 'rollback' : 'error', targetVersion: null,
         version: previous?.version || null, botPid: null, discordConnected: false,
@@ -499,12 +534,20 @@ class BotUpdater {
   }
   scheduleRecovery(record) {
     if (this.stopping || this.recoveryTimer || !this.current) return;
+    if (this.record?.stopUnconfirmed && !this.record.exited) {
+      void this.reportUnconfirmedStop(this.record);
+      return;
+    }
     if (record && Date.now() - record.beganAt > 60000) this.crashCount = 0;
     const delay = Math.min(this.crashBaseMs * 2 ** Math.min(this.crashCount++, 8), this.crashMaxMs);
     this.setStatus({ state: 'recovering', discordConnected: false, botPid: null });
     this.recoveryTimer = setTimeout(async () => {
       this.recoveryTimer = null;
       if (this.stopping) return;
+      if (this.record?.stopUnconfirmed && !this.record.exited) {
+        await this.reportUnconfirmedStop(this.record);
+        return;
+      }
       if (this.transitioning) { this.scheduleRecovery(null); return; }
       this.transitioning = true;
       try {
@@ -514,6 +557,10 @@ class BotUpdater {
           botPid: ready.child.pid || null, discordConnected: true, lastError: null,
         });
       } catch (error) {
+        if (error.code === 'BOT_STOP_UNCONFIRMED' && this.record && !this.record.exited) {
+          await this.reportUnconfirmedStop(this.record);
+          return;
+        }
         await this.setStatus({ state: 'error', targetVersion: null, botPid: null, discordConnected: false, lastError: error.code === 'TOKEN_REJECTED' ? 'TOKEN_REJECTED' : 'BOT_START_FAILED' });
         if (error.code !== 'TOKEN_REJECTED') this.scheduleRecovery(null);
       } finally {
@@ -532,11 +579,19 @@ class BotUpdater {
   }
   async performUpdateCheck() {
     let pointer;
+    if (this.record?.stopUnconfirmed && !this.record.exited) {
+      await this.reportUnconfirmedStop(this.record);
+      return { status: 'waiting-for-stop', version: this.current?.version || null };
+    }
     await this.setStatus({ lastCheckAt: new Date().toISOString() });
     try {
       pointer = validatePointer(parseJson(await this.fetchBytes(POINTER_URL, MAX_POINTER_BYTES), 'INVALID_POINTER'));
       this.checkFailures = 0;
       if (this.stopping) return { status: 'stopped' };
+      if (this.record?.stopUnconfirmed && !this.record.exited) {
+        await this.reportUnconfirmedStop(this.record);
+        return { status: 'waiting-for-stop', version: this.current?.version || null };
+      }
       if (pointer.sha256 === this.current?.sha256) return { status: 'unchanged', version: this.current.version };
       if (this.blocked.has(pointer.sha256)) return { status: 'blocked', version: this.current?.version || null };
       await this.setStatus({ state: 'preparing', targetVersion: pointer.version, lastError: null });
@@ -544,9 +599,13 @@ class BotUpdater {
       const release = await this.stageBundle(bytes, pointer);
       if (this.stopping) return { status: 'stopped' };
       const activated = await this.activate(release, { update: true });
-      return { status: activated ? 'updated' : 'rolled-back', version: this.current?.version || null };
+      return { status: activated ? 'updated' : this.status.lastError === 'BOT_STOP_UNCONFIRMED' ? 'waiting-for-stop' : 'rolled-back', version: this.current?.version || null };
     } catch (error) {
       if (this.stopping) return { status: 'stopped' };
+      if (this.record?.stopUnconfirmed && !this.record.exited) {
+        await this.reportUnconfirmedStop(this.record);
+        return { status: 'waiting-for-stop', version: this.current?.version || null };
+      }
       this.checkFailures++;
       if (pointer && error.code === 'INVALID_BUNDLE') {
         await this.blockRelease(pointer.sha256).catch(() => this.log('Fehlgeschlagene Version konnte nicht dauerhaft markiert werden.'));
@@ -613,7 +672,14 @@ class BotUpdater {
     clearInterval(this.stopPollTimer);
     this.abortController.abort();
     await this.setStatus({ state: 'stopping', nextCheckAt: null });
-    await this.stopRecord(this.record);
+    const record = this.record;
+    try { await this.stopRecord(record); }
+    catch {
+      await this.reportUnconfirmedStop(record);
+      // Releasing the installation lock here would let a second launcher
+      // start while this child is still alive. Keep ownership until close.
+      await record.closed;
+    }
     await this.setStatus({ state: 'stopped', botPid: null, discordConnected: false, targetVersion: null });
     await this.releaseLock();
     this.token = '';

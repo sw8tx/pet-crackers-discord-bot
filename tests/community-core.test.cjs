@@ -72,6 +72,27 @@ async function environment(t) {
   return env;
 }
 
+test('all shared consumers reject corrupt root layout bindings before public setup', async t => {
+  for (const corrupt of [
+    state => { state.channelIds.rules = state.channelIds.support; },
+    state => { state.categoryIds.start = state.channelIds.support; },
+    state => { state.channelIds.unrecognized = '200000000000000009'; },
+    state => { state.completedVersion = 'unknown-layout'; },
+    state => { state.completedVersion = 'pet-crackers-layout-1'; },
+    state => { state.pendingCreate = { kind: 'channel', key: 'rules', parentId: '200000000000000009' }; },
+  ]) {
+    const env = await environment(t);
+    const filename = path.join(env.dataDir, 'server-layout.json');
+    const state = await core.readJson(filename); corrupt(state);
+    await core.writeJson(filename, state);
+    const before = await fs.readFile(filename, 'utf8');
+    await assert.rejects(env.run(), { code: 'STATE_INVALID' });
+    assert.equal(env.sends, 0); assert.equal(env.edits, 0);
+    assert.equal(await core.readJson(path.join(env.dataDir, 'test-panel.json')), null);
+    assert.equal(await fs.readFile(filename, 'utf8'), before);
+  }
+});
+
 test('shared panel saves binding before sending and concurrent starts edit only the same owned message', async t => {
   const env = await environment(t);
   const results = await Promise.all([env.run(), env.run(), env.run()]);
