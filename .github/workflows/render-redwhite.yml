@@ -1,0 +1,48 @@
+name: Render Pet Crackers Red & White Banner Artwork
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/render-redwhite.yml'
+      - 'scripts/redwhite_generate.py.gz'
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [a, b, c]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install image renderer
+        run: python -m pip install --disable-pip-version-check pillow==11.3.0
+      - name: Render all 1200x400 Pet Crackers artwork
+        run: |
+          gzip -dc scripts/redwhite_generate.py.gz > /tmp/redwhite_generate.py
+          python /tmp/redwhite_generate.py
+      - name: Export verified public artwork as immutable Git blobs
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from PIL import Image
+          import os, base64, hashlib
+          groups = {
+            'a': ['welcome','rules','warning','links','creator','codes','giveaways','levels'],
+            'b': ['boosters','member-hub','support','applications','suggestions','game-status','server-health'],
+            'c': ['server-safety','bug-reports','announcements','profile','leaderboard','playtest','icon-pack'],
+          }
+          for name in groups[os.environ['GROUP']]:
+              source=Path('/tmp/redwhite_assets')/(name+'.webp')
+              data=source.read_bytes()
+              with Image.open(source) as image:
+                  assert image.size==(1200,400) and image.format=='WEBP'
+              assert 3000 < len(data) < 150000
+              print('PC_ASSET_START:'+name+':'+hashlib.sha256(data).hexdigest()+':'+str(len(data)))
+              print(base64.b64encode(data).decode('ascii'))
+              print('PC_ASSET_END:'+name)
+          PY
