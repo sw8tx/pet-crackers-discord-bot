@@ -20,13 +20,11 @@ const migrationPending = migrationMode === 'pending';
 const { Client, Events, GatewayIntentBits, ActivityType } = require('discord.js');
 const { performance } = require('node:perf_hooks');
 const { isGatewayReady } = require('./gateway-state.cjs');
-// This exact opt-in is the owner's one-time request for entirely new public
-// panels. It is intentionally disabled on ordinary Windows and cloud starts.
-const repostEnabled = !migrationPending &&
-  process.env.PET_CRACKERS_REPOST_REQUEST === 'repost-2026-12-08-1';
-const { repostPanels } = repostEnabled ? require('./repost-panels.cjs') : {};
-let repostBusy = false;
-let repostFinished = false;
+// The latest owner request supersedes the earlier one-time repost. Keep
+// all existing message IDs and remove only decorative artwork in place.
+const { cleanupPanelBanners } = migrationPending ? {} : require('./banner-cleanup.cjs');
+let bannerCleanupBusy = false;
+let bannerCleanupFinished = false;
 // An operator may authorize one missing-XP initialization after a cloud move.
 // This short-lived request never weakens normal state validation. The feature
 // owns the durable create-only receipt and refuses any later missing index.
@@ -235,22 +233,20 @@ async function setupEmojis() {
   }
 }
 
-async function publishNewPanels() {
-  if (!repostEnabled || migrationPending || stopping || repostBusy || repostFinished || !isGatewayReady(client)) return;
-  repostBusy = true;
+async function cleanOldBanners() {
+  if (migrationPending || stopping || bannerCleanupBusy || bannerCleanupFinished || !isGatewayReady(client)) return;
+  bannerCleanupBusy = true;
   try {
-    const result = await trackWork(() => repostPanels(client, {
-      assertCanPost() {
-        if (stopping || !isGatewayReady(client)) throw new Error('REPOST_NOT_READY');
+    const result = await trackWork(() => cleanupPanelBanners(client, {
+      assertCanEdit() {
+        if (stopping || !isGatewayReady(client)) throw new Error('BANNER_CLEANUP_NOT_READY');
       },
     }));
-    repostFinished = result.status === 'complete';
-    log(repostFinished
-      ? 'Alle angeforderten neuen Pet-Crackers-Panels wurden gepostet.'
-      : 'Neue Pet-Crackers-Panels: ' + result.completed + '/' + result.total + '; ausstehende Channels werden erneut geprueft.');
+    bannerCleanupFinished = result.status === 'complete';
+    log('BANNER_CLEANUP: ' + result.completed + '/' + result.total + ' channels; ' + result.edited + ' edited; ' + result.status);
   } catch {
-    log('Panel-Neuveroeffentlichung konnte nicht vollstaendig verarbeitet werden.');
-  } finally { repostBusy = false; }
+    log('BANNER_CLEANUP: pending; will retry the saved guild.');
+  } finally { bannerCleanupBusy = false; }
 }
 
 async function setupLayout() {
@@ -325,10 +321,9 @@ client.on(Events.ClientReady, readyClient => {
       setupGameStats(), setupGiveaways(), setupGuard(), setupSupport(),
       setupHealth(), setupCodes(),
     ];
-    // The new panels post only after the existing setups have settled.
-    // Readiness and normal Discord interactions are never held for delivery.
-    if (repostEnabled) void Promise.allSettled(jobs).then(() => {
-      if (!stopping) void publishNewPanels();
+    // Let normal bound panels refresh first; then clean old/static cards.
+    void Promise.allSettled(jobs).then(() => {
+      if (!stopping) void cleanOldBanners();
     });
   });
 });
@@ -431,7 +426,7 @@ const communityRetry = featureRetry(() => {
   void setupSupport();
   void setupHealth();
   void setupCodes();
-  if (repostEnabled && !repostFinished) void publishNewPanels();
+  if (!bannerCleanupFinished) void cleanOldBanners();
 });
 process.on('SIGINT', () => stop(0));
 process.on('SIGTERM', () => stop(0));

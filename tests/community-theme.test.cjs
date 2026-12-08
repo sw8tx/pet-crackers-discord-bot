@@ -101,8 +101,11 @@ test('branded headers serialize with the immutable transparent icon and reject a
   assert.throws(() => brandedHeader('## Support', 'Choose an area.', '../other'), /Unknown/);
 });
 
-test('full-width banners accept only fixed project artwork and leave native instructions outside the image', () => {
-  const [heading, banner, description] = brandedPanelHeader('## Support', 'Choose a support area.', 'support').map(item => item.toJSON());
+test('archived banner assets remain validated; current headers contain only native instructions', () => {
+  const header = brandedPanelHeader('## Support', 'Choose a support area.', 'support').map(item => item.toJSON());
+  assert.equal(header.length, 2);
+  const [heading, description] = header;
+  const banner = brandedBanner('support').toJSON();
   assert.equal(heading.type, ComponentType.TextDisplay);
   assert.equal(heading.content, '## Support');
   assert.equal(description.type, ComponentType.TextDisplay);

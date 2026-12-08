@@ -220,7 +220,7 @@ function makeInteraction(env, topic, changes = {}) {
   };
 }
 
-test('welcome panel serializes as real Components V2 with the banner, top-right game button and seven information buttons', () => {
+test('welcome panel serializes as real Components V2 without the banner, with the top-right game button and seven information buttons', () => {
   const payload = buildWelcomePanel({ channels: CHANNELS });
   const components = validateV2(payload);
   assert.ok(payload.components.every(component => component.type !== ComponentType.Container), 'The welcome message must have no card background or accent line.');
@@ -234,7 +234,7 @@ test('welcome panel serializes as real Components V2 with the banner, top-right 
   assert.equal(section.accessory.url, undefined);
   assert.deepEqual(components.filter(x => x.type === ComponentType.ActionRow).map(x => x.components.length), [3, 4]);
   const gallery = components.find(x => x.type === ComponentType.MediaGallery);
-  assert.equal(gallery.items[0].media.url, EXPECTED_BANNER);
+  assert.equal(gallery, undefined);
   assert.match(textOf(payload), /Welcome to Pet Crackers/);
   assert.match(textOf(payload), new RegExp('<#' + CHANNELS.general + '>'));
   const sdkClient = new Client({ intents: [] });
@@ -397,7 +397,7 @@ test('newly role-restricted icons fall back on the saved flat panel and private 
   assert.equal(env.guild.mutations.filter(x => x.method === 'edit').length, 1);
   const panelPayload = env.guild.mutations.at(-1).payload;
   assert.ok(panelPayload.components.every(component => component.type !== ComponentType.Container));
-  assert.equal(componentsOf(panelPayload).find(x => x.type === ComponentType.MediaGallery).items[0].media.url, EXPECTED_BANNER);
+  assert.equal(componentsOf(panelPayload).some(x => x.type === ComponentType.MediaGallery), false);
   const interaction = makeInteraction(env, 'rules');
   assert.equal(await handlePanelInteraction(interaction, { dataDir: env.dataDir }), true);
   validateV2(interaction.calls.at(-1).payload);
@@ -598,7 +598,7 @@ test('a verified game binding updates the original panel in place and powers pri
   assert.equal((await readState(env)).repostRevision, original.repostRevision);
   const updated = env.rules.messages.cache.get(original.messageId);
   assert.match(textOf(updated), /Roblox page connected/);
-  assert.equal(componentsOf(updated).find(x => x.type === ComponentType.MediaGallery).items[0].media.url, EXPECTED_BANNER);
+  assert.equal(componentsOf(updated).some(x => x.type === ComponentType.MediaGallery), false);
   for (const topic of ['visit_game', 'links']) {
     const interaction = makeInteraction(env, topic);
     assert.equal(await handlePanelInteraction(interaction, { dataDir: env.dataDir }), true);

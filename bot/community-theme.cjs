@@ -43,8 +43,9 @@ function brandedBanner(name) {
     .setDescription(description));
 }
 function brandedPanelHeader(title, description, bannerName) {
-  return [new TextDisplayBuilder().setContent(title), brandedBanner(bannerName),
-    new TextDisplayBuilder().setContent(description)];
+  // Decorative artwork is archived, not rendered in current panels.
+  if (typeof bannerName !== 'string' || !Object.hasOwn(BANNERS, bannerName)) throw new TypeError('Unknown Pet Crackers banner.');
+  return [new TextDisplayBuilder().setContent(title), new TextDisplayBuilder().setContent(description)];
 }
 
 // Optional custom artwork must never block a usable interaction. Only the

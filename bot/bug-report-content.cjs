@@ -2,7 +2,7 @@
 
 const {
   ActionRowBuilder, ButtonBuilder, ButtonStyle, FileBuilder, FileUploadBuilder,
-  LabelBuilder, MediaGalleryBuilder, MediaGalleryItemBuilder, MessageFlags,
+  LabelBuilder, MessageFlags,
   ModalBuilder, SectionBuilder, SeparatorBuilder, SeparatorSpacingSize,
   TextDisplayBuilder, TextInputBuilder, TextInputStyle,
 } = require('discord.js');
@@ -91,12 +91,8 @@ function buildBugReportPanel({ channels = {}, emojiIds = {} } = {}) {
   const heading = new SectionBuilder()
     .addTextDisplayComponents(text('## 🐛 Bug Reports'))
     .setButtonAccessory(button(BUG_REPORT_IDS.visitGame, 'Visit Game', ButtonStyle.Secondary, themedEmoji(emojiIds, 'pc_paw', '🐾')));
-  const banner = new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder()
-    .setURL(BUG_REPORT_BANNER_URL)
-    .setDescription('Pet Crackers bug reports banner'));
   return message([
     heading,
-    banner,
     text('Found something that does not work as expected? Help us make **Pet Crackers** better.'),
     text('📝 **Tell us what happened**\nOpen the form, explain the issue and add screenshots, a clip or a log.\n\n'
       + '🔒 **Follow your report privately**\nYour ticket shows its status and who is handling it. Use **Add Details** to answer questions.\n\n'

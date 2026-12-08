@@ -178,21 +178,21 @@ test('missing root layout never creates a receipt or public message',async t=>{
   assert.equal(e.sends.length,0);
 });
 
-test('an existing owned Coming Soon announcement receives its red/white banner in place, never a duplicate post', async t => {
+test('an existing owned Coming Soon announcement has its old banner removed in place, never a duplicate post', async t => {
   const e=await env(t);
   const first=await repostPanels(e.client,{dataDir:e.dir});
   assert.equal(first.status,'complete');
   const announcement=e.sends.find(row=>row.channel==='announcements').message;
   assert.ok(announcement);
-  const target=announcement.components[1].items[0].media.url;
-  assert.match(target,/community-red-2\/announcements\.webp$/);
-  announcement.components[1].items[0].media.url =
-    'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-v3/game-status.webp';
+  assert.equal(announcement.components.length,2);
+  announcement.components.splice(1,0,{type:12,items:[{media:{url:
+    'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-v3/game-status.webp'}}]});
   const again=await repostPanels(e.client,{dataDir:e.dir});
   assert.equal(again.status,'complete');
   assert.equal(again.newlySent,0);
   assert.equal(announcement.edited,true);
-  assert.equal(announcement.components[1].items[0].media.url,target);
+  assert.equal(announcement.components.length,2);
+  assert.equal(announcement.components.some(component=>component.type===12),false);
   assert.equal(e.sends.length,16);
   const afterRestart=await repostPanels(e.client,{dataDir:e.dir});
   assert.equal(afterRestart.status,'complete');
@@ -205,8 +205,8 @@ test('manually changed announcements are preserved, not rebranded or reposted', 
   await repostPanels(e.client,{dataDir:e.dir});
   const announcement=e.sends.find(row=>row.channel==='announcements').message;
   announcement.components[0].content='Custom staff announcement';
-  announcement.components[1].items[0].media.url =
-    'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-v3/game-status.webp';
+  announcement.components.splice(1,0,{type:12,items:[{media:{url:
+    'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-v3/game-status.webp'}}]});
   const again=await repostPanels(e.client,{dataDir:e.dir});
   assert.equal(again.status,'pending');
   assert.equal(again.pending,1);

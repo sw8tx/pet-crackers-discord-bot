@@ -2,7 +2,7 @@
 
 const {
   ActionRowBuilder, ButtonBuilder, ButtonStyle, ContainerBuilder,
-  MediaGalleryBuilder, MediaGalleryItemBuilder, MessageFlags,
+  MessageFlags,
   SectionBuilder, SeparatorBuilder, SeparatorSpacingSize, TextDisplayBuilder,
 } = require('discord.js');
 
@@ -27,9 +27,6 @@ function button(topic, label, style, name, fallback, emojiIds) {
 }
 function text(content) { return new TextDisplayBuilder().setContent(content); }
 function separator() { return new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small); }
-function gallery(url, description) {
-  return new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder().setURL(url).setDescription(description));
-}
 function message(components, ephemeral = false) {
   return {
     flags: MessageFlags.IsComponentsV2 | (ephemeral ? MessageFlags.Ephemeral : 0),
@@ -68,7 +65,6 @@ function buildWelcomePanel({ channels = {}, emojiIds = {}, bannerUrl = BANNER_UR
   // would add the filled card and accent stripe the user asked to remove.
   return message([
     heading,
-    gallery(bannerUrl, 'Red and white Pet Crackers welcome banner with a paw icon'),
     text(introduction),
     separator(),
     text(guide),
@@ -82,7 +78,6 @@ function buildWelcomePanel({ channels = {}, emojiIds = {}, bannerUrl = BANNER_UR
 function infoCard(topic, title, body, footer) {
   const card = new ContainerBuilder().setAccentColor(ACCENT)
     .addTextDisplayComponents(text('## ' + title))
-    .addMediaGalleryComponents(gallery(HEADER_URLS[topic], title.replace(/<:[^>]+>/g, '').trim() + ' — Pet Crackers'))
     .addTextDisplayComponents(text(body));
   if (footer) card
     .addSeparatorComponents(separator())

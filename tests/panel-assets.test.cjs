@@ -67,13 +67,13 @@ function webpCanvas(bytes) {
   return canvas || codec;
 }
 
-test('the welcome and private information panels use their unique new red-and-white artworks', () => {
-  assert.deepEqual(mediaUrls(buildWelcomePanel()), [BANNER_URL]);
+test('the welcome and private information panels do not render archived artwork', () => {
+  assert.deepEqual(mediaUrls(buildWelcomePanel()), []);
   for (const topic of INFO_TOPICS) {
-    assert.deepEqual(mediaUrls(buildInfoReply(topic)), [ASSET_ROOT + topic + '.webp']);
+    assert.deepEqual(mediaUrls(buildInfoReply(topic)), []);
   }
   assert.deepEqual(mediaUrls(buildInfoReply('visit_game')), []);
-  assert.deepEqual(mediaUrls(buildBugReportPanel()), [BUG_REPORT_BANNER_URL]);
+  assert.deepEqual(mediaUrls(buildBugReportPanel()), []);
   assert.equal(BUG_REPORT_BANNER_URL, 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-2/bug-reports.webp');
 });
 

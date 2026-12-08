@@ -73,27 +73,23 @@ function inspect(payload) {
   return { ids, galleries, content };
 }
 
-test('native banner panels preserve every existing control and remain usable without decorative media', async t => {
+test('native banner-free panels preserve every existing control and remain usable without decorative media', async t => {
   for (const item of cases) await t.test(item.name, () => {
     const payload = item.build();
     const result = inspect(payload);
     assert.deepEqual(result.ids, item.ids);
     assert.match(result.content, item.text);
-    assert.equal(result.galleries.length, 1);
-    assert.equal(result.galleries[0].items.length, 1);
-    assert.equal(result.galleries[0].items[0].media.url, ROOT + 'assets/panels/' + item.asset);
-    assert.match(result.galleries[0].items[0].description, /^Pet Crackers /);
+    assert.equal(result.galleries.length, 0);
     const withoutMedia = inspect({ ...payload, components: payload.components.filter(component => component.type !== ComponentType.MediaGallery) });
     assert.deepEqual(withoutMedia.ids, result.ids);
     assert.equal(withoutMedia.content, result.content, 'A remote image is not the only copy of any instruction.');
   });
 });
 
-test('native health navigation retains its exact view controls and safe status text with banners', () => {
+test('native health navigation retains its exact view controls and safe status text without banners', () => {
   for (const page of ['permissions', 'setup']) {
     const result = inspect(buildHealthDashboard({ snapshot, nonce: NONCE, page }));
-    assert.equal(result.galleries.length, 1);
-    assert.equal(result.galleries[0].items[0].media.url, ROOT + 'assets/panels/community-red-2/server-health.webp');
+    assert.equal(result.galleries.length, 0);
     assert.deepEqual(result.ids, [HEALTH_PREFIX, HEALTH_OVERVIEW_PREFIX,
       page === 'permissions' ? HEALTH_SETUP_PREFIX : HEALTH_PERMISSIONS_PREFIX].map(prefix => prefix + NONCE));
     assert.match(result.content, /Administrator view/);
@@ -110,8 +106,7 @@ test('native private profile and guide retain their readable content while brief
   ]) {
     const result = inspect(payload);
     assert.ok(Number(payload.flags) & MessageFlags.Ephemeral);
-    assert.equal(result.galleries.length, 1);
-    assert.equal(result.galleries[0].items[0].media.url, ROOT + 'assets/panels/community-red-2/' + banner + '.webp');
+    assert.equal(result.galleries.length, 0);
     assert.match(result.content, /Community/);
   }
   assert.match(inspect(buildMemberProfile({ userId: '300000000000000002' })).content, /saved progress is unavailable/);

@@ -7,7 +7,8 @@ const crypto = require('node:crypto');
 const { ChannelType, MessageFlags, PermissionFlagsBits: P, TextDisplayBuilder } = require('discord.js');
 const { dataDirectory, loadLayout, getPublicChannel, readJson, writeJson, lock,
   snowflake, nonce, isOwnedMessage, componentIds, problem } = require('./community-core.cjs');
-const { readEmojiIds, brandedBanner } = require('./community-theme.cjs');
+const { readEmojiIds } = require('./community-theme.cjs');
+const { stripPanelBanners } = require('./banner-cleanup.cjs');
 const { buildWelcomePanel } = require('./panel-content.cjs');
 const { buildMemberHub } = require('./member-hub-content.cjs');
 const { buildApplicationPanel } = require('./application-content.cjs');
@@ -88,7 +89,6 @@ function simpleBannerMessage(title, banner, details) {
     flags: MessageFlags.IsComponentsV2,
     components: [
       new TextDisplayBuilder().setContent('## ' + title).toJSON(),
-      brandedBanner(banner).toJSON(),
       new TextDisplayBuilder().setContent(details).toJSON(),
     ],
     allowedMentions: { parse: [], repliedUser: false },
@@ -132,7 +132,6 @@ async function content(row, context, dir, emojiIds) {
       flags: MessageFlags.IsComponentsV2,
       components: [
         new TextDisplayBuilder().setContent('## 🐾 Pet Crackers · Coming Soon').toJSON(),
-        brandedBanner('announcements').toJSON(),
         new TextDisplayBuilder().setContent(
           'An adventure full of cute pets is on its way. Follow this channel for official launch news, updates and events. ' +
           'The Roblox game is not published yet; a real game link will be shared here when it is ready.').toJSON(),
@@ -306,21 +305,10 @@ async function refreshAnnouncement(client, dir, context, row, item) {
     typeof component?.toJSON === 'function' ? component.toJSON() : component);
   const payload = await content(row, { ...context, guild: { ...context.guild, client } }, dir, {});
   const desired = payload.components;
-  if (components.length !== 3 || components[0]?.type !== 10 || components[1]?.type !== 12 ||
-      components[2]?.type !== 10 || components[0].content !== desired[0].content ||
-      components[2].content !== desired[2].content ||
-      components[1]?.items?.length !== 1 || typeof components[1].items[0]?.media?.url !== 'string') {
-    throw problem('MESSAGE_CONFLICT');
-  }
-  const oldUrl = components[1].items[0].media.url;
-  const newUrl = desired[1].items[0].media.url;
-  if (oldUrl === newUrl) return false;
-  const permitted = new Set([
-    'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-v3/game-status.webp',
-    'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-1/game-status.webp',
-    'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-1/announcements.webp',
-  ]);
-  if (!permitted.has(oldUrl)) throw problem('MESSAGE_CONFLICT');
+  const stripped = stripPanelBanners(components);
+  if (stripped.components.length !== desired.length || stripped.components.some((component, i) =>
+    component.type !== 10 || component.content !== desired[i].content)) throw problem('MESSAGE_CONFLICT');
+  if (!stripped.changed) return false;
   const sameChannel = await destination(client, dir, row, context);
   if (sameChannel.id !== channel.id) throw problem('GUILD_BINDING_CONFLICT');
   const updated = await message.edit(payload);

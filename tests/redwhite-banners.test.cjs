@@ -44,18 +44,18 @@ test('25 individual red/white banners are real nonempty WebP files with unique c
   assert.equal(hashes.size, names.length, 'Every banner must be a separate illustrated asset.');
 });
 
-test('each of seven information embeds shows its own red/white Pet Crackers header', () => {
+test('each of seven information embeds is banner-free', () => {
   const topics = TOPICS.filter(name => name !== 'visit_game');
   assert.equal(topics.length, 7);
   for (const topic of topics) {
     const reply = buildInfoReply(topic);
-    assert.deepEqual(galleryUrls(reply), [root + topic + '.webp'], topic);
+    assert.deepEqual(galleryUrls(reply), [], topic);
   }
-  assert.deepEqual(galleryUrls(buildWelcomePanel()), [root + 'welcome.webp']);
+  assert.deepEqual(galleryUrls(buildWelcomePanel()), []);
 });
 
-test('feature guidance uses distinct bug, warning and icon pack images', () => {
-  assert.deepEqual(galleryUrls(buildBugReportPanel()), [root + 'bug-reports.webp']);
-  assert.deepEqual(galleryUrls(buildGuardHelp()), [root + 'warning.webp']);
-  assert.deepEqual(galleryUrls(buildIconGuide()), [root + 'icon-pack.webp']);
+test('feature guidance stays banner-free', () => {
+  assert.deepEqual(galleryUrls(buildBugReportPanel()), []);
+  assert.deepEqual(galleryUrls(buildGuardHelp()), []);
+  assert.deepEqual(galleryUrls(buildIconGuide()), []);
 });

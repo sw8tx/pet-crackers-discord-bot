@@ -4,7 +4,7 @@ const {
   ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags, StringSelectMenuBuilder,
   StringSelectMenuOptionBuilder, SeparatorBuilder, TextDisplayBuilder,
 } = require('discord.js');
-const { icon, emoji, brandedBanner, brandedPanelHeader } = require('./community-theme.cjs');
+const { icon, emoji, brandedPanelHeader } = require('./community-theme.cjs');
 
 const HUB_VERSION = 'pet-crackers-member-hub-1';
 const HUB_IDS = Object.freeze({ roles: 'pc:member:roles', profile: 'pc:member:profile', guide: 'pc:member:guide',
@@ -87,7 +87,7 @@ function buildMemberProfile({ userId, progress = null, roles = null, rulesReadAt
   }
   const i = (name, fallback) => icon(emojiIds, name, fallback);
   const number = value => value.toLocaleString('en-US');
-  const parts = [text('## ' + i('pc_paw', '🐾') + ' Your Community Profile'), brandedBanner('profile'), text(`<@${userId}>`)];
+  const parts = [text('## ' + i('pc_paw', '🐾') + ' Your Community Profile'), text(`<@${userId}>`)];
   if (progress === null) parts.push(text(`${i('pc_star', '⭐')} **Community XP**\nYour saved progress is unavailable right now. Try My Profile or **/rank** again shortly.`));
   else {
     const filled = Math.floor(progress.levelProgressPercent / 10);
@@ -140,7 +140,6 @@ function buildServerGuide({ channels = {}, emojiIds = {} } = {}) {
   const i = (name, fallback) => icon(emojiIds, name, fallback);
   return message([
     text('## ' + i('pc_scroll', '📜') + ' Find Your Way'),
-    brandedBanner('member-hub'),
     text(`${i('pc_paw', '🐾')} **Start Here**\n`
       + `1. Read **Server Rules** in ${channel(channels, 'rules')}. The same panel contains useful links, perks and community information.\n`
       + `2. In ${channel(channels, 'welcome')}, press **I've Read the Rules** for your **Community Member** badge.\n`
@@ -170,7 +169,6 @@ function buildIconGuide(emojiIds = {}) {
   ];
   return message([
     text('## ' + icon(emojiIds, 'pc_heart', '💜') + ' A Little More Pet Crackers'),
-    brandedBanner('icon-pack'),
     text(groups.map(group => group.map(([key, fallback, name]) => icon(emojiIds, key, fallback) + ' **' + name + '**').join(' · ')).join('\n\n')),
     sep(), text('-# Find the matching pc_ icons in the server emoji picker. Unicode symbols are shown whenever a custom icon is not currently available.'),
   ], true);

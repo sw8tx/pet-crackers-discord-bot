@@ -1,5 +1,9 @@
 # Pet Crackers Discord bot
 
+## Latest presentation request (2026-12-08)
+
+The owner now requests only removal of decorative panel banners, superseding all older banner and repost appearance requirements below. Preserve existing message IDs, text, controls, emoji assets, permissions, attachments and feature records. Do not send duplicate panels or delete messages to accomplish this request. The runtime banner cleanup is bounded to the saved guild's validated public channels and the bound public safety notice, edits only exact bot-owned Components V2 messages containing known project banner URLs, and persists its progress. Ordinary feature renderers and private replies no longer include decorative banners. Keep the 25 emoji artwork and historic banner files intact.
+
 This is the user's NEW bot/update project. Do not edit unrelated old repositories.
 
 ## Runtime and credentials
