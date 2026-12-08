@@ -27,23 +27,23 @@ const snapshot = {
     'Roblox live statistics', 'Honeypot & security', 'Game Codes'].map(label => ({ label, phase: 'ready', checkedAt: NOW })),
 };
 const cases = [
-  { name: 'Member Hub', build: buildMemberHub, asset: 'community-red-1/member-hub.webp',
+  { name: 'Member Hub', build: buildMemberHub, asset: 'community-red-2/member-hub.webp',
     ids: [HUB_IDS.roles, HUB_IDS.profile, HUB_IDS.guide, HUB_IDS.rules, HUB_IDS.icons], text: /Community Member/ },
-  { name: 'Applications', build: buildApplicationPanel, asset: 'community-red-1/applications.webp',
+  { name: 'Applications', build: buildApplicationPanel, asset: 'community-red-2/applications.webp',
     ids: [APPLICATION_IDS.tester, APPLICATION_IDS.creator, APPLICATION_IDS.mine], text: /private application channel/ },
-  { name: 'Support Desk', build: buildSupportPanel, asset: 'community-red-1/support.webp',
+  { name: 'Support Desk', build: buildSupportPanel, asset: 'community-red-2/support.webp',
     ids: [SUPPORT_IDS.select, SUPPORT_IDS.mine, SUPPORT_IDS.help], text: /private support channel/ },
-  { name: 'Suggestions', build: buildSuggestionPanel, asset: 'community-red-1/suggestions.webp',
+  { name: 'Suggestions', build: buildSuggestionPanel, asset: 'community-red-2/suggestions.webp',
     ids: [SUGGESTION_IDS.submit, SUGGESTION_IDS.mine, SUGGESTION_IDS.help], text: /Submissions and your name are public/ },
-  { name: 'Giveaways', build: buildGiveawayPanel, asset: 'community-red-1/giveaways.webp',
+  { name: 'Giveaways', build: buildGiveawayPanel, asset: 'community-red-2/giveaways.webp',
     ids: [GIVEAWAY_IDS.active, GIVEAWAY_IDS.help, GIVEAWAY_IDS.create], text: /one entry per person/ },
-  { name: 'Game Codes', build: buildGameCodePanel, asset: 'community-red-1/codes.webp',
+  { name: 'Game Codes', build: buildGameCodePanel, asset: 'community-red-2/codes.webp',
     ids: [CODE_IDS.active, CODE_IDS.help, CODE_IDS.add], text: /No codes published yet/ },
-  { name: 'Game Status', build: buildGameStatsPanel, asset: 'community-red-1/game-status.webp',
+  { name: 'Game Status', build: buildGameStatsPanel, asset: 'community-red-2/game-status.webp',
     ids: [GAME_STATS_IDS.visit, GAME_STATS_IDS.refresh, GAME_STATS_IDS.about, GAME_STATS_IDS.connect], text: /Coming Soon/ },
-  { name: 'Server Safety', build: buildGuardPanel, asset: 'community-red-1/server-safety.webp',
+  { name: 'Server Safety', build: buildGuardPanel, asset: 'community-red-2/server-safety.webp',
     ids: [GUARD_IDS.about], text: /Please do not post in this channel/ },
-  { name: 'Server Health', build: () => buildHealthDashboard({ snapshot, nonce: NONCE }), asset: 'community-red-1/server-health.webp',
+  { name: 'Server Health', build: () => buildHealthDashboard({ snapshot, nonce: NONCE }), asset: 'community-red-2/server-health.webp',
     ids: [HEALTH_PREFIX, HEALTH_PERMISSIONS_PREFIX, HEALTH_SETUP_PREFIX].map(prefix => prefix + NONCE), text: /Running release/ },
 ];
 
@@ -93,7 +93,7 @@ test('native health navigation retains its exact view controls and safe status t
   for (const page of ['permissions', 'setup']) {
     const result = inspect(buildHealthDashboard({ snapshot, nonce: NONCE, page }));
     assert.equal(result.galleries.length, 1);
-    assert.equal(result.galleries[0].items[0].media.url, ROOT + 'assets/panels/community-red-1/server-health.webp');
+    assert.equal(result.galleries[0].items[0].media.url, ROOT + 'assets/panels/community-red-2/server-health.webp');
     assert.deepEqual(result.ids, [HEALTH_PREFIX, HEALTH_OVERVIEW_PREFIX,
       page === 'permissions' ? HEALTH_SETUP_PREFIX : HEALTH_PERMISSIONS_PREFIX].map(prefix => prefix + NONCE));
     assert.match(result.content, /Administrator view/);
@@ -111,7 +111,7 @@ test('native private profile and guide retain their readable content while brief
     const result = inspect(payload);
     assert.ok(Number(payload.flags) & MessageFlags.Ephemeral);
     assert.equal(result.galleries.length, 1);
-    assert.equal(result.galleries[0].items[0].media.url, ROOT + 'assets/panels/community-red-1/' + banner + '.webp');
+    assert.equal(result.galleries[0].items[0].media.url, ROOT + 'assets/panels/community-red-2/' + banner + '.webp');
     assert.match(result.content, /Community/);
   }
   assert.match(inspect(buildMemberProfile({ userId: '300000000000000002' })).content, /saved progress is unavailable/);

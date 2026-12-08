@@ -31,6 +31,11 @@ const specs = [
   ['game-status','updates','game-stats-panel.json',false],
   ['server-safety','trap','server-guard.json',true],
   ['announcements','announcements',null,false],
+  ['welcome-intro','welcome',null,false],
+  ['rules-intro','rules',null,false],
+  ['updates-intro','updates',null,false],
+  ['general-intro','general',null,false],
+  ['media-intro','media',null,false],
 ];
 let idCounter = 200000000000000000n;
 const id = () => (++idCounter).toString();
@@ -121,18 +126,18 @@ async function env(t) {
   }
   return {dir,client,ids,originals,sends,channels,layout,control};
 }
-test('explicit one-time repost publishes eleven full native panels, binds new sources and does not reset private records',async t=>{
+test('explicit one-time repost publishes sixteen native panels across all public text areas, binds new sources and does not reset private records',async t=>{
   const e=await env(t);
   assert.equal(REQUEST,'repost-2026-12-08-1');
   const first=await repostPanels(e.client,{dataDir:e.dir});
   const receipt=JSON.parse(await fs.readFile(path.join(e.dir,'repost-panels.json'),'utf8'));
   const missed=specs.filter(row=>!receipt.items[row[0]]?.done).map(row=>row[0]);
   assert.deepEqual({status:first.status,completed:first.completed,newlySent:first.newlySent},
-    {status:'complete',completed:11,newlySent:11}, 'Missing panel: '+missed.join(','));
-  assert.equal(e.sends.length,11);
+    {status:'complete',completed:16,newlySent:16}, 'Missing panel: '+missed.join(','));
+  assert.equal(e.sends.length,16);
   for(const [name,key,file,nested] of specs){
     const hits=e.sends.filter(row=>row.channel===key);
-    assert.equal(hits.length,key==='support'?2:1,key);
+    assert.equal(hits.length,specs.filter(row=>row[1]===key).length,key);
     if(!file) continue;
     const state=JSON.parse(await fs.readFile(path.join(e.dir,file),'utf8'));
     const panel=nested?state.panel:state;
@@ -149,7 +154,7 @@ test('explicit one-time repost publishes eleven full native panels, binds new so
   }
   const again=await repostPanels(e.client,{dataDir:e.dir});
   assert.deepEqual({status:again.status,newlySent:again.newlySent}, {status:'complete',newlySent:0});
-  assert.equal(e.sends.length,11);
+  assert.equal(e.sends.length,16);
 });
 test('a successfully posted panel with a lost network response is recovered once by exact nonce',async t=>{
   const e=await env(t);
@@ -159,11 +164,11 @@ test('a successfully posted panel with a lost network response is recovered once
   const receipt=JSON.parse(await fs.readFile(path.join(e.dir,'repost-panels.json'),'utf8'));
   const missed=specs.filter(row=>!receipt.items[row[0]]?.done).map(row=>row[0]);
   assert.equal(first.pending,1,'Missing panels: '+missed.join(','));
-  assert.equal(e.sends.length,11);
+  assert.equal(e.sends.length,16);
   const next=await repostPanels(e.client,{dataDir:e.dir});
   assert.equal(next.status,'complete');
-  assert.equal(next.completed,11);
-  assert.equal(e.sends.length,11,'Never repeat the unknown initial send');
+  assert.equal(next.completed,16);
+  assert.equal(e.sends.length,16,'Never repeat the unknown initial send');
 });
 test('missing root layout never creates a receipt or public message',async t=>{
   const e=await env(t);
@@ -180,7 +185,7 @@ test('an existing owned Coming Soon announcement receives its red/white banner i
   const announcement=e.sends.find(row=>row.channel==='announcements').message;
   assert.ok(announcement);
   const target=announcement.components[1].items[0].media.url;
-  assert.match(target,/community-red-1\/announcements\.webp$/);
+  assert.match(target,/community-red-2\/announcements\.webp$/);
   announcement.components[1].items[0].media.url =
     'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-v3/game-status.webp';
   const again=await repostPanels(e.client,{dataDir:e.dir});
@@ -188,11 +193,11 @@ test('an existing owned Coming Soon announcement receives its red/white banner i
   assert.equal(again.newlySent,0);
   assert.equal(announcement.edited,true);
   assert.equal(announcement.components[1].items[0].media.url,target);
-  assert.equal(e.sends.length,11);
+  assert.equal(e.sends.length,16);
   const afterRestart=await repostPanels(e.client,{dataDir:e.dir});
   assert.equal(afterRestart.status,'complete');
   assert.equal(afterRestart.newlySent,0);
-  assert.equal(e.sends.length,11);
+  assert.equal(e.sends.length,16);
 });
 
 test('manually changed announcements are preserved, not rebranded or reposted', async t => {
@@ -207,5 +212,5 @@ test('manually changed announcements are preserved, not rebranded or reposted', 
   assert.equal(again.pending,1);
   assert.equal(announcement.edited,undefined);
   assert.equal(announcement.components[0].content,'Custom staff announcement');
-  assert.equal(e.sends.length,11);
+  assert.equal(e.sends.length,16);
 });

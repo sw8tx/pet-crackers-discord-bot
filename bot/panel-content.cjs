@@ -9,7 +9,7 @@ const {
 const PANEL_VERSION = 'pet-crackers-panel-3';
 const CUSTOM_ID_PREFIX = 'pc:panel:';
 const TOPICS = Object.freeze(['visit_game', 'rules', 'levels', 'boosters', 'creator', 'links', 'codes', 'giveaways']);
-const ASSET_ROOT = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-1/';
+const ASSET_ROOT = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-2/';
 const BANNER_URL = ASSET_ROOT + 'welcome.webp';
 const HEADER_URLS = Object.freeze(Object.fromEntries(TOPICS.filter(topic => topic !== 'visit_game')
   .map(topic => [topic, ASSET_ROOT + topic + '.webp'])));
