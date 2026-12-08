@@ -1035,7 +1035,9 @@ test('new suggestion reviews reject administrator revocation during final messag
   for (const boundary of ['message', 'local']) await t.test(boundary, async () => {
     const env = await prepared(t); const idea = await publish(env);
     const id = await openReview(env, idea, 'planned');
-    const revoke = () => { env.guild.ownerId = USER_ID; env.guild.administrators.delete(ADMIN_ID); };
+    const formPath = path.join(env.dataDir, 'suggestions', 'review-forms', ADMIN_ID + '.json');
+    let revocations = 0;
+    const revoke = () => { revocations++; env.guild.ownerId = USER_ID; env.guild.administrators.delete(ADMIN_ID); };
     if (boundary === 'message') {
       const original = env.guild.channel.messages.fetch;
       env.guild.channel.messages.fetch = async input => {
@@ -1045,11 +1047,12 @@ test('new suggestion reviews reject administrator revocation during final messag
       const original = fs.readFile; t.after(() => { fs.readFile = original; });
       fs.readFile = async (...args) => {
         const result = await original(...args);
-        if (env.guild.authorityReads.length === 3 && String(args[0]).endsWith('/review-forms/' + ADMIN_ID + '.json')) revoke();
+        if (env.guild.authorityReads.length === 3 && args[0] === formPath) revoke();
         return result;
       };
     }
     await handle(env, reviewSubmission(env, idea, id));
+    assert.equal(revocations, 1, 'The fixture must revoke access at the selected boundary on every platform.');
     assert.equal((await readIdea(env, idea.nonce)).reviewCount, 0);
   });
 });
