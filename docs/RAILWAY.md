@@ -1,6 +1,6 @@
 # Railway deployment preparation
 
-**Status: code and dependencies installed on Railway; Discord bot not started.** On 8 December 2026 the user connected Railway and selected Free after the old trial had expired. The private project `pet-crackers-discord-bot`, production service `pet-crackers` and 500 MB volume `pet-crackers-data` mounted at `/data` exist. At the user's subsequent request to transfer the existing files now, a code-only deployment installed the verified **2026.12.08.7** release and its dependencies. The Windows feature state and token are still unavailable; the first cloud Discord login must wait for the state-preserving cutover below.
+**Status: code and dependencies installed on Railway; token variable present; Discord bot not started.** On 8 December 2026 the user connected Railway and selected Free after the old trial had expired. The private project `pet-crackers-discord-bot`, production service `pet-crackers` and 500 MB volume `pet-crackers-data` mounted at `/data` exist. At the user's subsequent request to transfer the existing files now, a code-only deployment installed the verified **2026.12.08.7** release and its dependencies. After the user reported entering the token, a names-only service read confirmed `DISCORD_BOT_TOKEN` with no pending changes. Its value, validity and sealed status were not read or independently verified. The Windows feature state is still unavailable; the first cloud Discord login must wait for the state-preserving cutover below.
 
 ### Current preparation deployment
 
@@ -9,6 +9,7 @@
 - Railway's actual runtime log confirmed `state: code-prepared`, **43 source files**, version `.7`, SHA-256 `a50784ec16a73fd5e0ab79fca3242bcfbeb9a36f9a18e04f5a0cc2d76bd02a25`, **413863936 free bytes**, `discordConnected: false` and `existingWindowsStateImported: false`.
 - The preparation process has exited. Railway may label the deployment `SUCCESS`/Online while showing **zero running replicas**; this is not evidence that the Discord bot is online. No token, feature state, `current.json` or `runner-status.json` was created by this command.
 - The **current** restart policy is `NEVER`, and the service still has the temporary preparation command. Adding a token alone does not start Discord. After the reviewed Windows-state import and sealed-token handoff, restore **`node updater.cjs`** and **On Failure / ten retries**, keeping Serverless enabled, then deploy once and verify actual Discord readiness. The normal runtime table below describes that eventual state, not the completed preparation process.
+- After the user's token entry, deployment `1f9b3910-f97a-4ea7-9302-6701f84888ed` completed the same preparation command at **08:52:12 UTC / 09:52:12 CET**. It again reported `.7`, the matching checksum, 43 files and 413863936 free bytes, with `discordConnected: false` and `existingWindowsStateImported: false`. Read-back confirmed the variable name is applied, no staged changes, the preparation command, restart `NEVER` and zero running replicas. This verifies the saved configuration and prepared code only, not the token's validity or a bot login.
 
 The user selected **free hosting only on 8 December 2026**. The target below is Railway **Free, $0**, without a credit card or a paid upgrade. Current plan, sleep and restart documentation was checked on that date; the container base was checked on 7 December. This is a migration plan for the current project, not a second Discord application or a new server. The game is still unpublished; its public statistics stay **Coming Soon**.
 
@@ -107,7 +108,7 @@ The same existing token must be handed off once to the sealed `DISCORD_BOT_TOKEN
 
 Railway's sealed variables remain available to deployments but cannot be revealed through the UI or retrieved through its API. They are not copied when duplicating services, environments or PR environments. Do not duplicate this bot service and copy its token into the duplicate. Do not put an infrastructure-admin `RAILWAY_TOKEN` into the bot's runtime variables. [Sealed variables](https://docs.railway.com/variables#sealed-variables)
 
-Once the cloud secret is correctly configured, normal process restarts and bot releases reuse it. **That transfer has not happened here**, and the existing Windows token has not been accessed or changed.
+Once the cloud secret is correctly configured, normal process restarts and bot releases reuse it. The user reported entering the token and the service now lists `DISCORD_BOT_TOKEN`; no value was retrieved. The names-only inspection does not confirm whether it is sealed or whether Discord accepts it. The existing Windows token has not been accessed or changed.
 
 ## State preservation and first cutover
 
@@ -139,7 +140,7 @@ Carry out the eventual cutover in this order:
 7. Complete the sealed-token handoff and start exactly one cloud worker. Verify the same bot identity, the expected release and Discord readiness. Let existing pending operations reconcile from their durable state.
 8. Verify one ordinary automatic bot update and one controlled worker restart with the same volume. Confirm that channels, panels, tickets, XP, giveaways and other retained state were not recreated or lost. Keep the Windows startup disabled afterwards.
 
-This cutover is **still pending**. The account connection, service/volume preparation and verified Linux code installation are complete; the user's computer, private records and secret have not been accessed or migrated.
+This cutover is **still pending**. The account connection, service/volume preparation, verified Linux code installation and the presence of the user-entered token variable are confirmed. The user's computer and private records have not been accessed or migrated. No secret value has been retrieved and no Discord authentication has been attempted.
 
 ## Ongoing updates, health and rollback
 
@@ -159,4 +160,4 @@ Completed locally: the new lock regression was reproduced against the old implem
 
 The pinned Docker image was built successfully by GitHub's Linux runner on 8 December. Its first network-disabled, tokenless start returned the expected exit code 78; the initial log-marker check then exposed a missing runner utility and was changed to use the Node.js already installed by CI. The corrected workflow verifies both exit status and the fixed `TOKEN_MISSING` marker. This is an image/startup gate, not a live Discord or Railway load test.
 
-**Still not performed:** private-state import, sealed-token transfer, Windows shutdown, normal updater activation or live cloud Discord login. Docker, Podman and image-inspection CLIs remain absent from the local workspace. The repository source and temporary preparation configuration are applied on Railway; there are no pending staged changes. Finish the state/token handoff before switching the preparation command to normal operation.
+**Still not performed:** private-state import, independent confirmation of token validity/sealing, Windows shutdown, normal updater activation or live cloud Discord login. Docker, Podman and image-inspection CLIs remain absent from the local workspace. The repository source, temporary preparation configuration and token variable name are applied on Railway; there are no pending staged changes. Finish the state-preserving cutover before switching the preparation command to normal operation.
