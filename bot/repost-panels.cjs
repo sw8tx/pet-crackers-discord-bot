@@ -245,8 +245,10 @@ async function deliver(client, dir, row, context, receipt, save, emojiIds, asser
     item.newId = fresh.id;
     await save();
   }
-  const mutex = row.mutex ? dir + ':' + row.mutex : dir + ':public-panel:' + row.file.replace(/\.json$/, '');
-  await lock(mutex, async () => commitPanel(dir, row, context, channel.id, item));
+  if (!row.announcement) {
+    const mutex = row.mutex ? dir + ':' + row.mutex : dir + ':public-panel:' + row.file.replace(/\.json$/, '');
+    await lock(mutex, async () => commitPanel(dir, row, context, channel.id, item));
+  }
   item.done = true;
   await save();
   // Only after the new source is fully committed, turn an existing exact owned
