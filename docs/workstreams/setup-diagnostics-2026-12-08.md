@@ -32,3 +32,5 @@ Each section returns `{state, expected, saved, present, ready, issues}`:
 **13 focused tests passed**, using real SDK Guild, Role, Member, Channel and Emoji objects. Coverage includes complete/partial setup, preserved manual changes, missing/corrupt/foreign bindings, private channel and role-override conflicts, current role-cache disagreement, read failures, malformed/oversized snapshots, bounded deadline with ignored late response, hidden emoji restrictions, fixed safe output, and a filesystem spy rejecting all writes/private reads.
 
 Syntax check passed. The helper is frozen for independent review and Root UI integration; it has not been published yet.
+
+Root integrated the explicit private Setup Checks page with current-administrator checks on both sides of inspection and a shared 30-second cache. Runtime independently reviewed its view/source binding, read-only fallback for damaged root state, unknown-value rendering and V2 limits. **60 combined Health/Setup/authority tests passed.** Root coordinates publication.
