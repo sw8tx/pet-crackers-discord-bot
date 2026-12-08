@@ -13,6 +13,7 @@ const { isGatewayReady } = require('../bot/gateway-state.cjs');
 // modules, timers and process I/O are replaced; its real event handlers run.
 const entrypoint = fs.readFileSync(path.join(__dirname, '../bot/index.cjs'), 'utf8');
 const MODULES = {
+  './banner-cleanup.cjs': ['cleanupPanelBanners'],
   './server-layout.cjs': ['provisionServerLayout'],
   './emoji-import.cjs': ['provisionEmojis'],
   './level-roles.cjs': ['provisionLevelRoles'],
@@ -56,6 +57,7 @@ function harness(overrides = {}) {
   const modules = Object.fromEntries(Object.entries(MODULES).map(([id, names]) => [id, Object.fromEntries(names.map(name => [name, async (...args) => {
     calls.push({ name, args }); trace.push({ event: 'call', name });
     if (overrides[name]) return overrides[name](...args);
+    if (name === 'cleanupPanelBanners') return { status: 'complete', total: 12, completed: 12, edited: 0 };
     return name.startsWith('provision') ? { status: 'complete' } : true;
   }]))]));
   let nextTimer = 0;
@@ -599,4 +601,20 @@ test('shutdown invalidates pending XP initialization and drains it before destro
   assert.equal(env.count('provisionLeveling'), 0);
   assert.equal(env.trace.filter(value => value.event === 'destroy').length, 1);
   assert.deepEqual(env.trace.filter(value => value.event === 'exit').map(value => value.code), [0]);
+});
+
+test('banner cleanup starts after readiness, retries pending work and stops once complete', async () => {
+  let runs = 0;
+  const env = harness({ cleanupPanelBanners: async (_client, options) => {
+    options.assertCanEdit();
+    runs++;
+    return { status: runs === 1 ? 'pending' : 'complete', total: 12, completed: runs === 1 ? 11 : 12, edited: 1 };
+  } });
+  assert.equal(env.count('cleanupPanelBanners'), 0);
+  env.ready(); await flush();
+  assert.equal(env.count('cleanupPanelBanners'), 1);
+  env.firePeriod(60000); await flush();
+  assert.equal(env.count('cleanupPanelBanners'), 2);
+  env.firePeriod(60000); await flush();
+  assert.equal(env.count('cleanupPanelBanners'), 2);
 });

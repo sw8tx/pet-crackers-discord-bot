@@ -399,7 +399,7 @@ async function withdraw(env, record, changes = {}) {
   await handle(env, event);
   return event;
 }
-test('real SDK emits bounded flat V2 cards, key artwork and native publish/withdraw Label modals', () => {
+test('real SDK emits bounded flat V2 cards, custom key emoji and native publish/withdraw Label modals', () => {
   const id = 'a'.repeat(24);
   const record = { nonce: id, guildId: GUILD_ID, channelId: CHANNEL_ID, messageId: '400000000000000001', hostId: ADMIN_ID,
     code: 'A'.repeat(40), reward: '@everyone **[]**'.repeat(16), createdAt: Date.now(), expiresAt: Date.now() + DAY,
@@ -410,9 +410,7 @@ test('real SDK emits bounded flat V2 cards, key artwork and native publish/withd
   const custom = buildGameCodePanel({ emojiIds: { pc_key: '600000000000000001' } });
   assert.match(JSON.stringify(custom), /600000000000000001/);
   const banner = custom.components.find(component => component.type === ComponentType.MediaGallery);
-  assert.equal(banner.items.length, 1);
-  assert.equal(banner.items[0].media.url,
-    'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-2/codes.webp');
+  assert.equal(banner, undefined);
   for (const kind of ['add', 'withdraw']) {
     const modal = buildGameCodeModal({ nonce: id, recordNonce: 'b'.repeat(24), kind }).toJSON();
     assert.ok(modal.custom_id.length <= 100);
