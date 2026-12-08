@@ -79,7 +79,7 @@ Das Spiel bleibt ohne echte Place-ID **Coming Soon**. Diese Bot-Funktionen benö
 - **Giveaway-Ablauf:** Ein früher eingereichter Abbruch behält seinen Platz vor späteren Klicks, auch wenn seine Discord-Bestätigung langsamer kommt. Nach der Ablaufzeit erfolgt die gespeicherte reguläre Auslosung; ein verspäteter Abbruch ersetzt sie nicht.
 - **Formulare:** Ein neu geöffnetes Formular bleibt schnell bedienbar, während eine frühere Einreichung auf Rechteprüfungen wartet. Alte, ersetzte oder inzwischen abgelaufene Formulare verändern keinen neuen Vorgang.
 
-Die normale Bot-Erweiterung verwendet weiterhin den vorhandenen Auto-Updater und gespeicherten Token. Für einen späteren Umzug ist ein kleines [Railway-Containerpaket](docs/RAILWAY.md) vorbereitet. Ein Railway-Dienst, ein Token-Transfer oder das Abschalten der Windows-Instanz sind damit noch nicht erfolgt.
+Die normale Bot-Erweiterung verwendet weiterhin den vorhandenen Auto-Updater und gespeicherten Token. Für den gewählten kostenlosen Cloudbetrieb sind ein [Railway-Dienst mit 500 MB dauerhaftem Speicher und das Containerpaket](docs/RAILWAY.md) vorbereitet. Der Bot ist dort noch nicht gestartet: Die vorhandenen Windows-Daten und der bestehende Token müssen zuerst sicher übernommen und der lokale Autostart deaktiviert werden. Der Free-Tarif hat ein monatliches Nutzungslimit; tatsächlicher Dauerbetrieb ist noch nicht bestätigt.
 
 ## Bedienung und sichere Wiederherstellung · 2026.12.07.15
 

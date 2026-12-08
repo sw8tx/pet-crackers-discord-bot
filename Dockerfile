@@ -16,7 +16,8 @@ RUN node -e "require('./updater.cjs').validateBundle(JSON.parse(require('node:fs
 
 ENV NODE_ENV=production \
     PET_CRACKERS_DATA_DIR=/data \
-    PET_CRACKERS_LOCK_DIR=/run/pet-crackers
+    PET_CRACKERS_LOCK_DIR=/run/pet-crackers \
+    PET_CRACKERS_RETAIN_VERSIONS=3
 
 STOPSIGNAL SIGTERM
 CMD ["node", "updater.cjs"]

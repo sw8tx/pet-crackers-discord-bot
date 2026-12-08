@@ -14,6 +14,90 @@ const MAX_POINTER_BYTES = 16 * 1024;
 const HASH_RE = /^[a-f0-9]{64}$/;
 const VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SAFE_PART_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
+const MAX_CACHE_ENTRIES = 10000;
+const MAX_CACHE_BYTES = 64 * 1024 * 1024;
+
+function retentionCount(value) {
+  if (value === undefined || value === '' || value === 0 || value === '0') return 0;
+  if (!['string', 'number'].includes(typeof value)) return null;
+  return /^(?:[2-9]|10)$/.test(String(value)) ? Number(value) : null;
+}
+function sameFile(a, b) {
+  return a.dev === b.dev && a.ino === b.ino && a.mode === b.mode && a.nlink === b.nlink &&
+    a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+function sameDirectory(a, b) {
+  return a.isDirectory() && b.isDirectory() && !b.isSymbolicLink() &&
+    a.dev === b.dev && a.ino === b.ino && a.birthtimeNs === b.birthtimeNs;
+}
+async function cacheFile(filename, limit) {
+  const before = await fs.lstat(filename, { bigint: true });
+  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n || before.size > BigInt(limit)) throw failure('CACHE_UNVERIFIED');
+  const handle = await fs.open(filename, fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW || 0));
+  try {
+    if (!sameFile(before, await handle.stat({ bigint: true }))) throw failure('CACHE_UNVERIFIED');
+    const buffer = Buffer.alloc(Number(before.size) + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, null);
+      if (!bytesRead) break;
+      length += bytesRead;
+    }
+    if (length !== Number(before.size) || length > limit || !sameFile(before, await handle.stat({ bigint: true })) ||
+        !sameFile(before, await fs.lstat(filename, { bigint: true }))) throw failure('CACHE_UNVERIFIED');
+    return { bytes: buffer.subarray(0, length), stat: before };
+  } finally { await handle.close(); }
+}
+// Only code, its exact release and npm's reproducible dependency tree belong to
+// a version cache. A digest made before the first bot launch detects later data
+// or manual additions, including additions inside node_modules. Legacy installs
+// have no such ownership evidence and are deliberately never pruned.
+async function cacheTree(directory, bundle, guard = () => true, budget = { bytes: 0, entries: 0 }) {
+  const allowedFiles = new Map(bundle.files.map(file => [file.path, file.sha256]));
+  allowedFiles.set('release.json', null);
+  const allowedDirectories = new Set(['node_modules']);
+  for (const filename of allowedFiles.keys()) {
+    const parts = filename.split('/');
+    for (let i = 1; i < parts.length; i++) allowedDirectories.add(parts.slice(0, i).join('/'));
+  }
+  const digest = crypto.createHash('sha256');
+  const entries = [];
+  const seen = new Set();
+  let bytes = 0;
+  async function visit(relative, depth) {
+    if (!guard() || entries.length >= MAX_CACHE_ENTRIES || budget.entries++ >= 40000 || depth > 30) throw failure('CACHE_UNVERIFIED');
+    const filename = path.join(directory, relative);
+    const stat = await fs.lstat(filename, { bigint: true });
+    if (stat.isSymbolicLink()) throw failure('CACHE_UNVERIFIED');
+    const dependency = relative === 'node_modules' || relative.startsWith('node_modules/');
+    if (stat.isDirectory()) {
+      if (relative && !dependency && !allowedDirectories.has(relative)) throw failure('CACHE_UNVERIFIED');
+      entries.push({ relative, stat });
+      digest.update(JSON.stringify([relative, 'directory']) + '\n');
+      const names = [];
+      for await (const item of await fs.opendir(filename)) {
+        if (names.length >= MAX_CACHE_ENTRIES) throw failure('CACHE_UNVERIFIED');
+        if (relative || item.name !== 'installed.json') names.push(item.name);
+      }
+      for (const name of names.sort()) await visit(relative ? relative + '/' + name : name, depth + 1);
+      if (!sameFile(stat, await fs.lstat(filename, { bigint: true }))) throw failure('CACHE_UNVERIFIED');
+    } else {
+      if (!dependency && !allowedFiles.has(relative)) throw failure('CACHE_UNVERIFIED');
+      const file = await cacheFile(filename, Math.min(MAX_CACHE_BYTES - bytes, 256 * 1024 * 1024 - budget.bytes));
+      if (!sameFile(stat, file.stat)) throw failure('CACHE_UNVERIFIED');
+      bytes += file.bytes.length;
+      budget.bytes += file.bytes.length;
+      const hash = sha256(file.bytes);
+      if (allowedFiles.get(relative) && allowedFiles.get(relative) !== hash) throw failure('CACHE_UNVERIFIED');
+      seen.add(relative);
+      entries.push({ relative, stat });
+      digest.update(JSON.stringify([relative, 'file', file.bytes.length, hash]) + '\n');
+    }
+  }
+  await visit('', 0);
+  if ([...allowedFiles.keys()].some(filename => !seen.has(filename))) throw failure('CACHE_UNVERIFIED');
+  return { digest: digest.digest('hex'), entries, bytes };
+}
 
 function failure(code) {
   const error = new Error(code);
@@ -188,6 +272,14 @@ class BotUpdater {
     this.writeCurrent = options.writeCurrent || (value => atomicJson(path.join(this.dataDir, 'current.json'), value));
     this.forkImpl = options.forkImpl || fork;
     this.logger = options.logger || (message => console.log('[Pet Crackers] ' + message));
+    const configuredRetention = options.retainVersions === undefined ? process.env.PET_CRACKERS_RETAIN_VERSIONS : options.retainVersions;
+    this.retainVersions = retentionCount(configuredRetention);
+    if (this.retainVersions === null) {
+      this.retainVersions = 0;
+      this.log('Ungueltige Cache-Aufbewahrung; vorhandene Versionen bleiben erhalten.');
+    }
+    this.previousHash = undefined;
+    this.retentionStateValid = true;
     this.pollMs = options.pollMs || 180000;
     this.readyTimeoutMs = options.readyTimeoutMs || 60000;
     this.stopTimeoutMs = options.stopTimeoutMs || 7000;
@@ -313,6 +405,86 @@ class BotUpdater {
     }
     return { version: bundle.version, sha256: hash, directory, entryPoint: bundle.entryPoint };
   }
+  async pruneInstalledCaches(record, previousRecord) {
+    // Called only inside the successful activation, with its transition lock
+    // still held. Startup, rollback and crash recovery never prune caches.
+    const currentHash = this.current?.sha256;
+    const previousHash = this.previousHash;
+    const versions = path.join(this.dataDir, 'versions');
+    const currentPath = path.join(this.dataDir, 'current.json');
+    const eligible = () => this.retainVersions >= 2 && this.retentionStateValid && this.hasLock &&
+      this.transitioning && !this.stopping && this.record === record && record &&
+      !record.exited && !record.expectedStop && !record.stopUnconfirmed && record.connected &&
+      previousRecord?.exited && this.current?.sha256 === currentHash &&
+      record.release.sha256 === currentHash && this.previousHash === previousHash &&
+      HASH_RE.test(previousHash || '') && previousHash !== currentHash;
+    if (!eligible()) return;
+    const root = await fs.lstat(versions, { bigint: true });
+    if (!root.isDirectory() || root.isSymbolicLink() ||
+        await fs.realpath(versions) !== path.join(await fs.realpath(this.dataDir), 'versions')) return;
+    const currentFile = await cacheFile(currentPath, 4096);
+    const saved = parseJson(currentFile.bytes, 'CACHE_UNVERIFIED');
+    if (saved.schema !== 1 || saved.sha256 !== currentHash || saved.version !== this.current.version ||
+        saved.previousSha256 !== previousHash) return;
+    const stillCurrent = () => eligible() &&
+      sameDirectory(root, fsSync.lstatSync(versions, { bigint: true })) &&
+      sameFile(currentFile.stat, fsSync.lstatSync(currentPath, { bigint: true }));
+    const protectedHashes = new Set([currentHash, previousHash, record.release.sha256, previousRecord.release.sha256]);
+    const names = [];
+    for await (const item of await fs.opendir(versions)) {
+      if (names.length >= 64) return;
+      names.push(item.name);
+    }
+    const candidates = [];
+    const budget = { bytes: 0, entries: 0 };
+    for (const hash of names) {
+      if (!stillCurrent()) return;
+      if (!HASH_RE.test(hash) || protectedHashes.has(hash)) continue;
+      const directory = path.join(versions, hash);
+      try {
+        const stat = await fs.lstat(directory, { bigint: true });
+        if (!stat.isDirectory() || stat.isSymbolicLink()) continue;
+        const marker = await cacheFile(path.join(directory, 'installed.json'), 4096);
+        const installed = parseJson(marker.bytes, 'CACHE_UNVERIFIED');
+        if (!installed || installed.schema !== 1 || installed.sha256 !== hash || !HASH_RE.test(installed.cacheSha256 || '') ||
+            Object.keys(installed).some(key => !['schema', 'sha256', 'installedAt', 'cacheSha256'].includes(key)) ||
+            typeof installed.installedAt !== 'string' || !Number.isFinite(Date.parse(installed.installedAt)) ||
+            new Date(installed.installedAt).toISOString() !== installed.installedAt) continue;
+        const release = await cacheFile(path.join(directory, 'release.json'), MAX_BUNDLE_BYTES);
+        if (sha256(release.bytes) !== hash) continue;
+        const bundle = validateBundle(parseJson(release.bytes, 'CACHE_UNVERIFIED'));
+        const tree = await cacheTree(directory, bundle, eligible, budget);
+        if (tree.digest !== installed.cacheSha256 || !sameFile(stat, tree.entries[0].stat)) continue;
+        tree.entries.push({ relative: 'installed.json', stat: marker.stat });
+        candidates.push({ hash, directory, tree, installedAt: installed.installedAt });
+      } catch { /* Unknown, changed, foreign or inaccessible content is retained. */ }
+      if (budget.bytes >= 256 * 1024 * 1024 || budget.entries >= 40000) return;
+    }
+    candidates.sort((a, b) => b.installedAt.localeCompare(a.installedAt) || a.hash.localeCompare(b.hash));
+    for (const candidate of candidates.slice(Math.max(0, this.retainVersions - protectedHashes.size))) {
+      if (!stillCurrent()) return;
+      const { directory, tree } = candidate;
+      // Recheck the whole snapshot before the first unlink. There is no recursive
+      // rm: an unrecognized new entry is never swept up by directory removal.
+      if (tree.entries.some(entry => !sameFile(entry.stat, fsSync.lstatSync(path.join(directory, entry.relative), { bigint: true })))) continue;
+      const directories = new Map(tree.entries.filter(entry => entry.stat.isDirectory()).map(entry => [entry.relative, entry.stat]));
+      const files = tree.entries.filter(entry => entry.stat.isFile()).sort((a, b) =>
+        Number(['installed.json', 'release.json'].includes(a.relative)) - Number(['installed.json', 'release.json'].includes(b.relative)));
+      for (const entry of [...files, ...tree.entries.filter(entry => entry.stat.isDirectory()).reverse()]) {
+        if (!stillCurrent()) return;
+        for (let parent = entry.stat.isDirectory() ? entry.relative : path.posix.dirname(entry.relative); ; parent = path.posix.dirname(parent)) {
+          const relative = parent === '.' ? '' : parent;
+          if (!sameDirectory(directories.get(relative), fsSync.lstatSync(path.join(directory, relative), { bigint: true }))) throw failure('CACHE_UNVERIFIED');
+          if (!relative) break;
+        }
+        const filename = path.join(directory, entry.relative);
+        if (entry.stat.isFile()) {
+          if (!sameFile(entry.stat, fsSync.lstatSync(filename, { bigint: true }))) throw failure('CACHE_UNVERIFIED');
+          await fs.unlink(filename);
+        } else await fs.rmdir(filename);
+      }
+    }
+  }
   async stageBundle(bytes, pointer = null) {
     if (bytes.length > MAX_BUNDLE_BYTES) throw failure('INVALID_BUNDLE');
     const hash = sha256(bytes);
@@ -339,7 +511,15 @@ class BotUpdater {
       await this.install(stage, { env: { ...this.baseEnvironment }, signal: this.abortController.signal });
       if (this.stopping) throw failure('OPERATION_ABORTED');
       await fs.writeFile(path.join(stage, 'release.json'), bytes, { mode: 0o600 });
-      await atomicJson(path.join(stage, 'installed.json'), { schema: 1, sha256: hash, installedAt: new Date().toISOString() });
+      let cacheSha256;
+      if (this.retainVersions) {
+        try { cacheSha256 = (await cacheTree(stage, bundle, () => !this.stopping)).digest; }
+        catch { this.log('Cache konnte nicht eindeutig geprueft werden; diese Version bleibt von der Aufbewahrung ausgenommen.'); }
+      }
+      await atomicJson(path.join(stage, 'installed.json'), {
+        schema: 1, sha256: hash, installedAt: new Date().toISOString(), ...(cacheSha256 ? { cacheSha256 } : {}),
+      });
+      if (this.stopping) throw failure('OPERATION_ABORTED');
       // Only a directory derived from this validated hash is replaced. Never touch secrets.
       await fs.rm(directory, { recursive: true, force: true });
       await fs.rename(stage, directory);
@@ -352,6 +532,9 @@ class BotUpdater {
       if (saved.schema !== 1) return null;
       const release = await this.verifyInstalled(saved.sha256);
       if (release.version !== saved.version) return null;
+      this.previousHash = saved.previousSha256;
+      if (saved.previousSha256 !== undefined && (typeof saved.previousSha256 !== 'string' ||
+          !HASH_RE.test(saved.previousSha256) || saved.previousSha256 === saved.sha256)) this.retentionStateValid = false;
       return release;
     } catch { return null; }
   }
@@ -466,6 +649,8 @@ class BotUpdater {
     while (this.transitioning && !this.stopping) await new Promise(resolve => setTimeout(resolve, 25));
     if (this.stopping) return false;
     const previous = this.current;
+    const previousRecord = this.record;
+    const previousHash = this.previousHash;
     this.transitioning = true;
     clearTimeout(this.recoveryTimer);
     this.recoveryTimer = null;
@@ -478,16 +663,24 @@ class BotUpdater {
       if (this.stopping || record.exited) throw failure('BOT_EXITED');
       await this.writeCurrent({
         schema: 1, version: release.version, sha256: release.sha256, activatedAt: new Date().toISOString(),
+        ...(this.retainVersions && (previous?.sha256 !== release.sha256 || previousHash !== undefined)
+          ? { previousSha256: previous?.sha256 !== release.sha256 ? previous?.sha256 : previousHash } : {}),
       });
       if (this.stopping) return false;
       if (record.exited) throw failure('BOT_EXITED');
       this.current = release;
+      if (previous?.sha256 !== release.sha256) this.previousHash = previous?.sha256;
       await this.setStatus({
         state: record.connected ? 'online' : 'offline', version: release.version,
         targetVersion: null, botPid: record.child.pid || null,
         discordConnected: record.connected, lastError: null,
       });
       this.log('Bot-Version ' + release.version + ' verbunden.');
+      if (update && previous?.sha256 !== release.sha256) {
+        // Optional housekeeping must never enter the activation rollback path.
+        try { await this.pruneInstalledCaches(record, previousRecord); }
+        catch { try { this.log('Cache-Aufbewahrung konnte nicht abgeschlossen werden; der Bot bleibt gestartet.'); } catch {} }
+      }
       return true;
     } catch (error) {
       if (this.stopping) return false;
@@ -496,6 +689,7 @@ class BotUpdater {
       catch { confirmedStop = false; }
       if (update && attemptedCandidate) await this.blockRelease(release.sha256).catch(() => this.log('Fehlgeschlagene Version konnte nicht dauerhaft markiert werden.'));
       this.current = previous;
+      this.previousHash = previousHash;
       if (!confirmedStop || !attemptedCandidate) {
         // Keep the selected version and process lock. A late close event can
         // recover that version; a still-running child must never be replaced.
@@ -511,6 +705,7 @@ class BotUpdater {
         let rollbackStateSaved = true;
         await this.writeCurrent({
           schema: 1, version: previous.version, sha256: previous.sha256, activatedAt: new Date().toISOString(),
+          ...(this.retainVersions && previousHash !== undefined ? { previousSha256: previousHash } : {}),
         }).catch(() => { rollbackStateSaved = false; });
         this.log('Neue Version konnte nicht starten. Vorherige Version wird wiederhergestellt.');
         try {

@@ -22,6 +22,19 @@ jobs:
       - name: Verify published release matches source
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: npm run release:verify
+      - name: Build cloud launcher image
+        if: runner.os == 'Linux'
+        run: docker build --pull --tag pet-crackers-updater:check .
+      - name: Verify cloud start requires an explicit token
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set +e
+          docker run --rm --network none --read-only --tmpfs /run --tmpfs /data pet-crackers-updater:check > cloud-start.log 2>&1
+          PC_CLOUD_EXIT=$?
+          set -e
+          test "$PC_CLOUD_EXIT" -eq 78
+          rg --fixed-strings --quiet 'TOKEN_MISSING' cloud-start.log
       - name: Parse Windows launch scripts
         if: runner.os == 'Windows'
         shell: pwsh

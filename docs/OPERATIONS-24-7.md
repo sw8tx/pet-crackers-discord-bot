@@ -1,6 +1,6 @@
 # Pet Crackers: Dauerbetrieb und aktuelle Grenzen
 
-Stand: 8. Dezember 2026. Diese Anleitung beschreibt den geprüften Projektcode; eine laufende Windows-Instanz wurde in dieser Arbeitssitzung nicht direkt beobachtet.
+Stand: 8. Dezember 2026. Diese Anleitung beschreibt den geprüften Projektcode. Der Nutzer bestätigte inzwischen, dass der Windows-Rechner ausgeschaltet oder im Standby ist. Eine laufende Windows-Instanz wurde nicht direkt beobachtet.
 
 ## Was bereits überwacht wird
 
@@ -22,4 +22,10 @@ Der Launcher bereitet neue Bot-Pakete vor, startet sie und wartet auf die Bereit
 4. Die vorhandene Benutzer-Startup-Verknüpfung nach einer Windows-Anmeldung prüfen. Ein Betrieb ohne Anmeldung benötigt eine gesondert implementierte und geprüfte Betriebsform.
 5. Für einen späteren äußeren Supervisor echte Windows-Prüfungen vorsehen: Launcher-Hardcrash, Neustart ohne doppelte Bot-Kinder, Token-Wiederverwendung, neue Version, Rollback und reguläres Stoppsignal. Erst danach dessen automatische Aktivierung behaupten.
 
-Es wurden keine Zugangsdaten geändert, keine neue Hosting-Instanz eingerichtet und keine Gerätezugriffe erfunden.
+## Kostenloses Hosting in Vorbereitung
+
+Der Nutzer hat Railway verbunden und den Free-Tarif gewählt. Ein privates Projekt mit einem Bot-Dienst und 500 MB dauerhaftem Speicher ist angelegt; eine einzelne Instanz mit 0,5 GB Arbeitsspeicher und 1 vCPU ist eingestellt. Der Bot wurde dort noch nicht gestartet. Für die sichere Übernahme fehlen die vorhandenen Windows-Daten und der bestehende Token über eine getrennte geheime Variable. Vor dem Cloud-Start muss der Windows-Autostart deaktiviert und sein Prozessende bestätigt werden. Der vollständige Ablauf steht in [RAILWAY.md](RAILWAY.md).
+
+Der aktuelle Free-Tarif enthält monatliches Nutzungsguthaben. Ist es aufgebraucht, stoppt der Dienst. Eine aktive Discord-Verbindung kann das Einschlafen bei Inaktivität verhindern; ein unbegrenzter 24/7-Betrieb ist damit noch nicht nachgewiesen. Reale Auslastung und ein kontrollierter Neustart mit erhaltenen Daten müssen nach dem Umzug geprüft werden. [Offizielle Free-Dokumentation](https://docs.railway.com/pricing/free-plan)
+
+Es wurden keine Zugangsdaten geändert und keine Gerätezugriffe angenommen. Angelegte Hosting-Ressourcen sind noch kein Beleg für einen online verbundenen Bot.
