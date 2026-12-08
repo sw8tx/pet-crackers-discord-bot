@@ -1068,3 +1068,93 @@ test('application discovery rechecks privacy after summary reads and defers alre
   assert.deepEqual(uncertain.calls.map(call => call.method), ['defer-attempt']);
   assert.equal(reads, 0);
 });
+
+test('a decline revalidates its form, expiry and exact active reservation after remote reviewer checks', { timeout: 5000 }, async t => {
+  for (const change of ['expired', 'replacement', 'kind', 'application', 'source', 'slot', 'latest']) {
+    const env = await prepared(t);
+    const record = await application(env);
+    const event = await decisionEvent(env, record, 'decline');
+    const beforeRecord = await readRecord(env, record.nonce);
+    const mutations = env.guild.mutations.length;
+    const originalFetch = env.guild.fetch;
+    let afterChange;
+    let changed = false;
+    env.guild.fetch = async (...args) => {
+      if (!changed) {
+        changed = true;
+        if (change === 'expired') env.time += 16 * 60 * 1000;
+        else if (change === 'replacement') {
+          // This modal must be able to acquire the local state queue while the
+          // older decline is waiting for a network-bound authority response.
+          await openForm(env, 'creator', SECOND_ADMIN_ID);
+        } else {
+          const state = await readState(env);
+          const form = state.forms[SECOND_ADMIN_ID];
+          if (change === 'kind') { form.kind = 'creator'; form.applicationNonce = null; }
+          if (change === 'application') form.applicationNonce = 'f'.repeat(24);
+          if (change === 'source') form.channelId = SOURCE_ID;
+          if (change === 'slot') delete state.active[USER_ID + ':tester'];
+          if (change === 'latest') state.latest[USER_ID + ':tester'] = 'e'.repeat(24);
+          await fs.writeFile(path.join(env.dataDir, 'applications.json'), JSON.stringify(state));
+        }
+        afterChange = await fs.readFile(path.join(env.dataDir, 'applications.json'), 'utf8');
+      }
+      return originalFetch(...args);
+    };
+    await handle(env, event);
+    assert.equal(changed, true, change);
+    assert.deepEqual(await readRecord(env, record.nonce), beforeRecord, change);
+    assert.equal(await fs.readFile(path.join(env.dataDir, 'applications.json'), 'utf8'), afterChange, change);
+    assert.equal(env.guild.mutations.length, mutations, change);
+    assert.match(allText(event), change === 'expired' ? /expired/ : change === 'slot' || change === 'latest' ? /STATE_INVALID/ : /fresh form/, change);
+  }
+});
+
+test('a decline refuses an already missing active slot without saving a decision or consuming its form', async t => {
+  const env = await prepared(t);
+  const record = await application(env);
+  const event = await decisionEvent(env, record, 'decline');
+  const state = await readState(env); delete state.active[USER_ID + ':tester'];
+  await fs.writeFile(path.join(env.dataDir, 'applications.json'), JSON.stringify(state));
+  const mutations = env.guild.mutations.length;
+  await handle(env, event);
+  assert.match(allText(event), /STATE_INVALID/);
+  assert.deepEqual(await readRecord(env, record.nonce), record);
+  assert.deepEqual(await readState(env), state);
+  assert.equal(env.guild.mutations.length, mutations);
+});
+
+test('a decline whose form-consumption write fails retains its one saved decision for recovery', async t => {
+  const env = await prepared(t);
+  const record = await application(env);
+  const event = await decisionEvent(env, record, 'decline');
+  const originalRename = fs.rename;
+  let rejectConsumption = true;
+  t.mock.method(fs, 'rename', async (from, to) => {
+    if (rejectConsumption && to === path.join(env.dataDir, 'applications.json')) {
+      const state = JSON.parse(await fs.readFile(from, 'utf8'));
+      if (!state.forms[SECOND_ADMIN_ID]) throw Object.assign(new Error('Synthetic consumption failure'), { code: 'EIO' });
+    }
+    return originalRename(from, to);
+  });
+  const mutations = env.guild.mutations.length;
+  await handle(env, event);
+  const pending = await readRecord(env, record.nonce);
+  assert.equal(pending.status, 'declining');
+  assert.equal(pending.decision.actorId, SECOND_ADMIN_ID);
+  assert.equal((await readState(env)).active[USER_ID + ':tester'], record.nonce);
+  assert.ok((await readState(env)).forms[SECOND_ADMIN_ID]);
+  assert.equal(env.guild.mutations.length, mutations);
+  rejectConsumption = false;
+  env.time += 1000;
+  env.client = makeClient([env.guild]);
+  assert.equal((await run(env)).status, 'complete');
+  const completed = await readRecord(env, record.nonce);
+  assert.equal(completed.status, 'declined');
+  assert.deepEqual(completed.decision, pending.decision);
+  assert.equal((await readState(env)).active[USER_ID + ':tester'], undefined);
+  assert.equal(roleGrants(env).length, 0);
+  const replay = await decisionEvent(env, { ...record }, 'approve');
+  await handle(env, replay);
+  assert.deepEqual((await readRecord(env, record.nonce)).decision, pending.decision);
+});

@@ -19,6 +19,7 @@ const { buildBugReportExport } = require('./bug-report-export.cjs');
 const MAX_BYTES = 8 * 1024 * 1024;
 const FORM_TTL = 15 * 60 * 1000;
 const MAX_RECORD_BYTES = 4 * 1024 * 1024;
+const TRANSITION_RESERVE_BYTES = 1024;
 const MAX_INDEX_BYTES = 1024 * 1024;
 const MAX_RECENT_REPORTS = 10000;
 const MAX_HISTORY = 500;
@@ -45,7 +46,7 @@ const SAFE_CODES = new Set([
   'FORM_INVALID', 'FORM_EXPIRED', 'REPORT_LIMIT', 'ATTACHMENT_INVALID', 'ATTACHMENT_TOO_LARGE',
   'ATTACHMENT_DOWNLOAD_FAILED', 'ATTACHMENT_UNAVAILABLE', 'DISCORD_PERMISSION_DENIED',
   'BUG_REPORTS_RETRY_PENDING',
-  'ACTION_FORBIDDEN', 'CLAIM_CONFLICT', 'HISTORY_LIMIT', 'REPORT_BUSY', 'ADMIN_REQUIRED', 'ADMIN_STATE_UNCERTAIN',
+  'ACTION_FORBIDDEN', 'CLAIM_CONFLICT', 'HISTORY_LIMIT', 'REPORT_BUSY', 'REPORT_RECORD_CAPACITY', 'ADMIN_REQUIRED', 'ADMIN_STATE_UNCERTAIN',
 ]);
 function problem(code) { return Object.assign(new Error(code), { code }); }
 function object(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
@@ -482,7 +483,67 @@ async function reportRecord(dir, id, state) {
   if (report.guildId !== state.guildId || report.sourceChannelId !== state.channelId) throw problem('GUILD_BINDING_CONFLICT');
   return report;
 }
-async function saveReport(dir, report) { await saveJson(recordPath(dir, report.nonce), report); }
+function assertReportBudget(report, reserve = 0) {
+  let bytes;
+  try { bytes = Buffer.byteLength(JSON.stringify(report, null, 2) + '\n'); }
+  catch { throw problem('STATE_INVALID'); }
+  if (bytes > MAX_RECORD_BYTES - reserve) throw problem('REPORT_RECORD_CAPACITY');
+}
+function assertOpenUpdateBudget(report, options) {
+  // A new note or assignment must not spend the room needed to close later.
+  // Existing durable notes/assignments still recover without this new gate.
+  const value = workflow(report);
+  let next = 0;
+  while (value.history.some(entry => entry.id === next.toString(16).padStart(24, '0'))) next++;
+  assertTransitionBudget({ ...report, status: 'closing', closeRequestedBy: '9'.repeat(22),
+    transitionId: next.toString(16).padStart(24, '0'), workflow: { ...value, lastActionId: '9'.repeat(22) } }, 'closed', options);
+}
+function assertTransitionBudget(report, kind, options, intent) {
+  // Project on a copy so a failed preflight preserves existing records and
+  // already durable intents. Include the largest intermediate rendered state.
+  let projected;
+  try { projected = JSON.parse(JSON.stringify(report)); }
+  catch { throw problem('STATE_INVALID'); }
+  const value = workflow(projected);
+  if (kind === 'closed') {
+    projected.status = 'closing';
+    projected.transitionId ||= randomNonce();
+    appendHistory(projected, 'closed', projected.closeRequestedBy || projected.openerId, options, '', projected.transitionId);
+  } else if (kind === 'reopened') {
+    if (!intent || intent.reportNonce !== projected.nonce) throw problem('STATE_INVALID');
+    projected.status = 'reopening';
+    projected.reopenRequestedBy = intent.actorId;
+    projected.transitionId = intent.eventId;
+    if (intent.interactionId && (!value.lastActionId || BigInt(intent.interactionId) > BigInt(value.lastActionId))) {
+      value.lastActionId = intent.interactionId;
+    }
+    value.stage = value.assigneeId ? 'in_review' : 'open';
+    appendHistory(projected, 'reopened', intent.actorId, options, '', intent.eventId);
+  } else throw problem('STATE_INVALID');
+  value.renderedRevision = value.revision;
+  value.uiVersion = TICKET_UI_VERSION;
+  validateReport(projected, projected.nonce);
+  assertReportBudget(projected, TRANSITION_RESERVE_BYTES);
+  if (kind === 'reopened') {
+    // Reopening must leave enough space to close again, including an actor
+    // with a longer snowflake and a distinct final event. No event is saved.
+    let next = 0;
+    while (value.history.some(entry => entry.id === next.toString(16).padStart(24, '0'))) next++;
+    projected.status = 'closing';
+    projected.reopenRequestedBy = null;
+    projected.closeRequestedBy = '9'.repeat(22);
+    projected.transitionId = next.toString(16).padStart(24, '0');
+    value.lastActionId = '9'.repeat(22);
+    appendHistory(projected, 'closed', projected.closeRequestedBy, options, '', projected.transitionId);
+    value.renderedRevision = value.revision;
+    validateReport(projected, projected.nonce);
+    assertReportBudget(projected, TRANSITION_RESERVE_BYTES);
+  }
+}
+async function saveReport(dir, report) {
+  assertReportBudget(report);
+  await saveJson(recordPath(dir, report.nonce), report);
+}
 async function downloadFile(file, fetchImpl) {
   const url = attachmentURL(file.url, file.id);
   let response;
@@ -620,6 +681,8 @@ function renderPending(report) {
     report.workflow.renderedRevision !== report.workflow.revision;
 }
 async function renderSummary(dir, client, report, channel, closed) {
+  const value = workflow(report);
+  assertReportBudget({ ...report, workflow: { ...value, renderedRevision: value.revision, uiVersion: TICKET_UI_VERSION } });
   const message = await existingMessage(channel, report.messageId, client.user.id, report.nonce);
   // The saved transition remains pending until this edit succeeds, while the
   // visible summary already describes the final usable state.
@@ -633,7 +696,6 @@ async function renderSummary(dir, client, report, channel, closed) {
   }
   const edited = await message.edit(payload);
   if (!owned(edited, client.user.id, report.nonce) || edited.id !== report.messageId) throw problem('MESSAGE_CONFLICT');
-  const value = workflow(report);
   value.renderedRevision = value.revision;
   value.uiVersion = TICKET_UI_VERSION;
   await saveReport(dir, report);
@@ -647,6 +709,7 @@ async function refreshSummary(dir, client, report) {
   await renderSummary(dir, client, report, channel, closed);
 }
 async function finishClose(dir, client, report, options) {
+  assertTransitionBudget(report, 'closed', options);
   const { state, guild } = await bound(dir, client);
   await permissions(guild);
   const all = await freshChannels(guild, state.channelId, false);
@@ -682,6 +745,7 @@ async function finishReopen(dir, client, report, options) {
   const { state, guild } = await bound(dir, client);
   const intent = state.pendingReopens?.[report.openerId];
   if (!intent || intent.reportNonce !== report.nonce || state.active[report.openerId] !== report.nonce) throw problem('STATE_INVALID');
+  assertTransitionBudget(report, 'reopened', options, intent);
   await permissions(guild);
   const all = await freshChannels(guild, state.channelId, false);
   privateChannel(all.get(state.categoryId), guild, client.user.id);
@@ -718,6 +782,7 @@ async function resumeReportLocked(dir, client, id, options) {
   const report = await reportRecord(dir, id, state);
   const intent = state.pendingReopens?.[report.openerId];
   if (intent?.reportNonce === id) {
+    if (['closed', 'reopening'].includes(report.status)) assertTransitionBudget(report, 'reopened', options, intent);
     if (intent.interactionId && (!workflow(report).lastActionId || BigInt(intent.interactionId) > BigInt(workflow(report).lastActionId))) {
       workflow(report).lastActionId = intent.interactionId;
       await saveReport(dir, report);
@@ -1098,10 +1163,10 @@ async function closeReport(dir, interaction, id, options, acknowledgement) {
       return answer(interaction, 'This report is already closed.');
     }
     if (state.active[report.openerId] !== id) throw problem('FORM_INVALID');
-    report.status = 'closing';
-    report.closeRequestedBy = interaction.user.id;
-    report.transitionId = randomNonce();
-    workflow(report).lastActionId = interaction.id;
+    const closing = { ...report, status: 'closing', closeRequestedBy: interaction.user.id, transitionId: randomNonce(),
+      workflow: { ...workflow(report), lastActionId: interaction.id } };
+    assertTransitionBudget(closing, 'closed', options);
+    Object.assign(report, closing);
     await saveReport(dir, report);
     await finishClose(dir, interaction.client, report, options);
     await answer(interaction, 'Report closed. The private channel has been kept as a read-only archive.', report.channelId);
@@ -1171,6 +1236,7 @@ async function submitActionForm(dir, interaction, id, options) {
         appendHistory(report, form.action, interaction.user.id, options, text.trim(), id);
         if (form.action === 'request_info') value.stage = 'waiting_on_member';
         else if (interaction.user.id === report.openerId) value.stage = value.assigneeId ? 'in_review' : 'open';
+        assertOpenUpdateBudget(report, options);
         // Persist the note before consuming its form. If the second write is
         // interrupted, the same history ID prevents another copy on retry.
         await saveReport(dir, report);
@@ -1207,6 +1273,7 @@ async function claimReport(dir, interaction, id, options, release = false, ackno
     value.assigneeId = claim ? interaction.user.id : null;
     value.lastActionId = interaction.id;
     if (value.stage !== 'waiting_on_member') value.stage = claim ? 'in_review' : 'open';
+    assertOpenUpdateBudget(report, options);
     await saveReport(dir, report);
     await renderSummary(dir, interaction.client, report, channel, false);
     await answer(interaction, claim ? 'This report is now assigned to you.' : 'You released this report. Another administrator can claim it.');
@@ -1237,6 +1304,7 @@ async function reopenReport(dir, interaction, id, options, acknowledgement) {
         const saved = current.pendingReopens[report.openerId];
         const next = saved || { reportNonce: id, actorId: interaction.user.id, eventId: randomNonce(), interactionId: interaction.id };
         if (next.reportNonce !== id) throw problem('STATE_INVALID');
+        assertTransitionBudget(report, 'reopened', options, next);
         // Intent and the one-active-report reservation share one atomic write.
         current.active[report.openerId] = id;
         current.pendingReopens[report.openerId] = next;
@@ -1358,6 +1426,7 @@ async function handleBugReportInteraction(interaction, options = {}) {
       code === 'CLAIM_CONFLICT' ? 'Another administrator has claimed this report. They can release it when they finish.' :
       code === 'REPORT_LIMIT' ? 'Only one report can be active per member. Use My Report and close the current report before reopening another one.' :
       code === 'HISTORY_LIMIT' ? 'This report has reached its update limit. You can still download and close it. Please open a new report for further updates.' :
+      code === 'REPORT_RECORD_CAPACITY' ? 'This report cannot safely save another update. Its saved record and any pending action are preserved. Ask a server administrator to check its stored data.' :
       code === 'REPORT_BUSY' ? 'This report is closed or is being updated. Please use its current report buttons and try again.' :
         'Your request could not be completed yet. Please check My Report before submitting another report.';
     await answer(interaction, message).catch(() => {});

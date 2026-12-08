@@ -24,6 +24,11 @@ const STATUS_FILES = Object.freeze([
   ['game-codes-status.json', 'Game Codes'],
 ]);
 const MAX_STATUS_BYTES = 128 * 1024;
+const MAX_REPORT_AGE = 5 * 60_000;
+const FUTURE_REPORT_TOLERANCE = 60_000;
+// These provisioners intentionally stop after successful setup. Their saved
+// success is historical configuration evidence, not a recurring liveness probe.
+const ONE_TIME_STATUS_FILES = new Set(['server-layout-status.json', 'emoji-import-status.json', 'level-roles-status.json']);
 const VIEW_TTL = 15 * 60_000;
 const PERMISSION_CACHE_MS = 30_000;
 const PERMISSION_TIMEOUT_MS = 6000;
@@ -66,6 +71,7 @@ const HELP = Object.freeze({
   MISSING_PERMISSIONS: 'Check the bot’s permissions in the affected channel.',
   DISCORD_PERMISSION_DENIED: 'Check the bot’s server and channel permissions.',
   ROLE_HIERARCHY: 'Move the bot’s role above the roles it must assign.',
+  ROLE_STATE_UNCERTAIN: 'Discord role evidence could not be verified; the saved setup and permissions are preserved.',
   ROLE_NAME_CONFLICT: 'Review duplicate, managed or privileged role names.',
   ROLE_ACCESS_CONFLICT: 'Review this role’s channel permission overrides before automatic assignment.',
   SAVED_ROLE_UNAVAILABLE: 'A saved role is missing; automatic replacement is blocked.',
@@ -79,6 +85,9 @@ const HELP = Object.freeze({
   MESSAGE_CREATE_UNCERTAIN: 'Checking an uncertain send before allowing another post.',
   CATEGORY_CREATE_UNCERTAIN: 'Checking an uncertain category creation; no duplicate is created.',
   CHANNEL_CREATE_UNCERTAIN: 'Checking an uncertain channel creation; no duplicate is created.',
+  CHANNEL_STATE_UNCERTAIN: 'Discord channel evidence is incomplete; the saved setup is preserved.',
+  EMOJI_CREATE_UNCERTAIN: 'Checking an uncertain emoji upload; no duplicate is created.',
+  EMOJI_STATE_UNCERTAIN: 'Discord emoji evidence is incomplete; the saved icon pack is preserved.',
   ROLE_CREATE_UNCERTAIN: 'Checking an uncertain role creation; no duplicate is created.',
   HISTORY_UNCERTAIN: 'Discord history could not be verified; retrying safely.',
   STATE_INVALID: 'Saved setup data needs review; it has not been reset.',
@@ -98,10 +107,12 @@ const HELP = Object.freeze({
   SUPPORT_BUSY: 'A saved ticket transition is being checked automatically.',
   SUPPORT_CHANNEL_CONFLICT: 'Review Support Desk channel privacy and the saved setup.',
   SUPPORT_CREATE_UNCERTAIN: 'Checking an uncertain support channel creation; no duplicate is created.',
+  REPORT_RECORD_CAPACITY: 'A report cannot safely save its next action. Review stored data; records and pending actions are preserved.',
   CODE_DUPLICATE: 'This game code already exists; choose a different code.',
   CODE_LIMIT: 'The active code limit has been reached; close an existing code before adding another.',
   CODE_CAPACITY: 'Code storage is full; existing entries are preserved.',
   CODE_CLOSED: 'This code has already expired or been closed.',
+  INTEGRITY_CHECK_PENDING: 'Checking saved entries in bounded batches; new entries resume after verification.',
 });
 
 function statePath(dir) { return path.join(dir, 'server-health.json'); }
@@ -120,7 +131,11 @@ function isHealthMessage(message, botId, id) {
 function isoDate(value) {
   if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(value)) return null;
   const parsed = Date.parse(value);
-  return Number.isFinite(parsed) && parsed >= 0 ? new Date(parsed).toISOString() : null;
+  if (!Number.isFinite(parsed) || parsed < 0) return null;
+  const normalized = new Date(parsed).toISOString();
+  // Date.parse normalizes impossible dates such as February 30. A diagnostic
+  // must not turn corrupted time evidence into a plausible successful check.
+  return normalized === (value.includes('.') ? value : value.replace('Z', '.000Z')) ? normalized : null;
 }
 function administrator(interaction, guild) {
   return interaction.user?.id === guild?.ownerId || interaction.memberPermissions?.has(P.Administrator) === true;
@@ -202,7 +217,7 @@ async function provisionServerHealth(client, options = {}) {
     return result;
   });
 }
-async function statusProjection(dir, filename, label, guildId) {
+async function statusProjection(dir, filename, label, guildId, timestamp) {
   let raw;
   try { raw = await readJson(path.join(dir, filename), MAX_STATUS_BYTES); }
   catch { return { row: { label, phase: 'unavailable', checkedAt: null, help: 'The last status report could not be read.' }, probe: null }; }
@@ -214,8 +229,14 @@ async function statusProjection(dir, filename, label, guildId) {
   const checkedAt = isoDate(raw.updatedAt);
   const phase = raw.status === 'complete' && !raw.code ? 'ready' : 'attention';
   const row = { label, phase, checkedAt, help: phase === 'ready' ? '' : helpFor(raw.code) || 'The feature is waiting and will retry automatically.' };
-  if (filename === 'game-stats-status.json' && raw.connected === false) {
+  if (phase === 'ready' && ONE_TIME_STATUS_FILES.has(filename)) row.phase = 'configured';
+  if (filename === 'game-stats-status.json' && raw.connected === false &&
+      (!raw.code || ['GAME_NOT_CONNECTED', 'GAME_NOT_CONFIGURED'].includes(raw.code))) {
     row.phase = 'disconnected'; row.help = 'Use Connect Game in the Updates channel.';
+  }
+  if (['giveaways-status.json', 'game-codes-status.json'].includes(filename) && raw.code === 'INTEGRITY_CHECK_PENDING' &&
+      Number.isSafeInteger(raw.integrityRemaining) && raw.integrityRemaining >= 0 && raw.integrityRemaining <= 1000) {
+    row.help = `Checking saved entries: ${raw.integrityRemaining} remaining. New entries resume after verification.`;
   }
   if (filename === 'server-guard-status.json') {
     const protection = typeof raw.mentionProtection === 'string' ? raw.mentionProtection : null;
@@ -235,6 +256,11 @@ async function statusProjection(dir, filename, label, guildId) {
     // Keep an unrelated honeypot/privacy failure visible even when the optional
     // mention rule also needs attention. Neither status substitutes for the other.
     if (note) row.help = [row.help, note].filter(Boolean).join(' ');
+  }
+  const reportedAt = Date.parse(checkedAt);
+  if ((row.phase !== 'configured' && timestamp - reportedAt > MAX_REPORT_AGE) || reportedAt - timestamp > FUTURE_REPORT_TOLERANCE) {
+    row.freshness = reportedAt > timestamp ? 'future' : 'overdue';
+    row.phase = 'stale';
   }
   let profile = PERMISSION_ERRORS.has(raw.code) ? PERMISSION_PROFILES[filename] : null;
   const guardFailure = filename === 'server-guard-status.json' && !!profile;
@@ -343,7 +369,8 @@ async function readPermissionChecks(client, dir, context, probes, options) {
   });
 }
 async function readHealthSnapshot(client, dir, context, options = {}) {
-  const projections = await Promise.all(STATUS_FILES.map(([filename, label]) => statusProjection(dir, filename, label, context.guild.id)));
+  const timestamp = now(options);
+  const projections = await Promise.all(STATUS_FILES.map(([filename, label]) => statusProjection(dir, filename, label, context.guild.id, timestamp)));
   const features = projections.map(projection => projection.row);
   let runner = null;
   try {

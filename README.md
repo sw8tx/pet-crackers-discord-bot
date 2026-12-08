@@ -4,6 +4,16 @@ Status: **🐾 Playing Pet Crackers**
 
 Dieses Projekt verbindet den Bot mit einem automatischen Updater. Der Discord-Token wird einmal auf deinem Windows-PC hinterlegt und bleibt bei Code-Updates erhalten. Für Updates ist kein GitHub-Token erforderlich.
 
+## Verlässliche Einrichtung und gespeicherte Vorgänge · 2026.12.08.3
+
+- **Kanäle und Icons:** Unklare Antworten auf einen Erstellversuch bleiben gespeichert. Der Bot prüft den tatsächlichen Serverbestand, bevor er weitermacht. Zwischenzeitlich vorhandene Kanäle oder Emojis führen zu keinem doppelten Erstellen. Ein fehlender Einrichtungsindex bei erhaltenen Bot-Daten startet keine neue Einrichtung auf einem anderen Server.
+- **Giveaways und Codes:** Gespeicherte Einträge und ihre aktiven Reservierungen werden zusammen geprüft. Beschädigte Zuordnungen werden als Fehler gemeldet. Ältere Daten werden in begrenzten Schritten überprüft; bereits angenommene Auslosungen, Ablaufzeiten und Veröffentlichungen laufen dabei weiter. Neue Einträge warten, bis ihre freie Kapazität sicher feststeht.
+- **Bewerbungsentscheidungen:** Ein während einer Rechteprüfung abgelaufenes oder ersetztes Ablehnungsformular verändert keine Bewerbung. Die aktuelle Zuordnung wird unmittelbar vor dem Speichern nochmals geprüft.
+- **Bug Reports:** Jede Speicherung hält die Lesegrenze ein. Schließen, Wiederöffnen, Rückfragen und Zuständigkeitswechsel prüfen vorab den benötigten Platz. Neue Einträge lassen Raum zum späteren Schließen. Bereits gespeicherte Vorgänge, ursprüngliche Angaben und Anhänge bleiben erhalten.
+- **Diagnose:** `/server-status` unterscheidet aktuelle Prüfungen, überfällige Berichte und auffällige Zeitstempel. Erfolgreiche einmalige Einrichtung erscheint als **Setup completed**. Laufende Datenprüfungen zeigen verständliche Fortschrittsangaben; unbekannte oder private Felder werden nicht angezeigt.
+
+Die Veröffentlichung verwendet weiterhin den vorhandenen Update-Weg. Es ist keine erneute Token-Eingabe erforderlich. Ohne Zugriff auf die Windows-Instanz ist ihre tatsächliche Übernahme getrennt von der Veröffentlichung zu prüfen.
+
 ## Sichere Rollen und überprüfte Ticket-Verweise · 2026.12.08.2
 
 - **Rollenwahl:** Eine bestätigte Auswahl wird zusammen mit ihrem Formular-Kennzeichen gespeichert. Verlorene API-Antworten oder ein Neustart machen das alte Menü nicht erneut verwendbar. Für eine weitere Änderung öffnest du **Choose Roles** neu; alte Menüs aus der vorherigen Version bitten einmalig darum.

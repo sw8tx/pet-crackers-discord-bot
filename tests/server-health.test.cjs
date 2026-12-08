@@ -440,6 +440,119 @@ test('missing, corrupt, oversize and cross-server status reports are isolated fr
   assert.equal(snapshot.features[4].phase, 'ready');
 });
 
+test('old and future feature reports never claim current readiness while keeping the last useful diagnosis', async t => {
+  const env = await prepared(t);
+  await writeStatuses(env);
+  const filename = path.join(env.dir, 'support-desk-status.json');
+  for (const [offset, phase, freshness] of [
+    [-5 * 60_000, 'ready', undefined], [-5 * 60_000 - 1, 'stale', 'overdue'],
+    [60_000, 'ready', undefined], [60_001, 'stale', 'future'],
+  ]) {
+    await fs.writeFile(filename, JSON.stringify({ status: 'complete', guildId: GUILD,
+      updatedAt: new Date(env.time + offset).toISOString() }));
+    const snapshot = await readHealthSnapshot(env.client, env.dir, { guild: env.guild }, opts(env));
+    const row = snapshot.features.find(feature => feature.label === 'Support Desk');
+    assert.equal(row.phase, phase, String(offset));
+    assert.equal(row.freshness, freshness, String(offset));
+    assert.equal(snapshot.connected, true);
+  }
+  await fs.writeFile(filename, JSON.stringify({ status: 'pending', guildId: GUILD,
+    code: 'PRIVATE_CHANNEL_CONFLICT', updatedAt: new Date(env.time - 6 * 60_000).toISOString() }));
+  let snapshot = await readHealthSnapshot(env.client, env.dir, { guild: env.guild }, opts(env));
+  let row = snapshot.features.find(feature => feature.label === 'Support Desk');
+  assert.equal(row.phase, 'stale');
+  assert.match(row.help, /privacy changed/);
+  let payload = buildHealthDashboard({ snapshot, nonce: 'a'.repeat(24) });
+  validateV2(payload);
+  assert.match(payloadText(payload), /Check overdue/);
+  assert.match(payloadText(payload), /earlier check/);
+  await fs.writeFile(filename, JSON.stringify({ status: 'complete', guildId: GUILD,
+    updatedAt: new Date(env.time + 60_001).toISOString() }));
+  snapshot = await readHealthSnapshot(env.client, env.dir, { guild: env.guild }, opts(env));
+  payload = buildHealthDashboard({ snapshot, nonce: 'a'.repeat(24) });
+  assert.match(payloadText(payload), /Clock mismatch/);
+  assert.match(payloadText(payload), /computer.*clock/);
+  await writeStatuses(env);
+  snapshot = await readHealthSnapshot(env.client, env.dir, { guild: env.guild }, opts(env));
+  assert.equal(snapshot.features.find(feature => feature.label === 'Support Desk').phase, 'ready');
+});
+
+test('impossible calendar dates are unavailable rather than normalized into a plausible status time', async t => {
+  const env = await prepared(t);
+  await writeStatuses(env);
+  await fs.writeFile(path.join(env.dir, 'support-desk-status.json'), JSON.stringify({
+    status: 'complete', guildId: GUILD, updatedAt: '2026-02-30T10:00:00.000Z',
+  }));
+  const snapshot = await readHealthSnapshot(env.client, env.dir, { guild: env.guild }, opts(env));
+  const row = snapshot.features.find(feature => feature.label === 'Support Desk');
+  assert.equal(row.phase, 'unavailable');
+  assert.equal(row.checkedAt, null);
+});
+
+test('successful one-time setup reports stay historical configuration evidence while pending setup still becomes overdue', async t => {
+  const env = await prepared(t);
+  await writeStatuses(env);
+  const oneTime = STATUS_FILES.slice(0, 3);
+  for (const [filename] of oneTime) await fs.writeFile(path.join(env.dir, filename), JSON.stringify({
+    status: 'complete', guildId: GUILD, updatedAt: new Date(env.time - 30 * 86400_000).toISOString(),
+  }));
+  let snapshot = await readHealthSnapshot(env.client, env.dir, { guild: env.guild }, opts(env));
+  assert.deepEqual(snapshot.features.slice(0, 3).map(row => row.phase), ['configured', 'configured', 'configured']);
+  let payload = buildHealthDashboard({ snapshot, nonce: 'a'.repeat(24) });
+  validateV2(payload);
+  assert.equal((payloadText(payload).match(/Setup completed/g) || []).length, 3);
+  assert.equal((payloadText(payload).match(/Recorded:/g) || []).length, 3);
+  assert.doesNotMatch(payloadText(payload), /Check overdue|automatic checks continue/);
+  await fs.writeFile(path.join(env.dir, oneTime[0][0]), JSON.stringify({ status: 'pending', guildId: GUILD,
+    code: 'MISSING_PERMISSIONS', updatedAt: new Date(env.time - 6 * 60_000).toISOString() }));
+  await fs.writeFile(path.join(env.dir, oneTime[1][0]), JSON.stringify({ status: 'complete', guildId: GUILD,
+    updatedAt: new Date(env.time + 60_001).toISOString() }));
+  snapshot = await readHealthSnapshot(env.client, env.dir, { guild: env.guild }, opts(env));
+  assert.deepEqual(snapshot.features.slice(0, 3).map(row => row.phase), ['stale', 'stale', 'configured']);
+  assert.equal(snapshot.features[0].freshness, 'overdue');
+  assert.equal(snapshot.features[1].freshness, 'future');
+});
+
+test('bounded community integrity progress uses only safe counters and never hides setup errors behind Coming Soon', async t => {
+  const env = await prepared(t);
+  await writeStatuses(env);
+  for (const [filename, label] of [['giveaways-status.json', 'Giveaways'], ['game-codes-status.json', 'Game Codes']]) {
+    for (const remaining of [0, 1, 1000, -1, 1001, 'PRIVATE_RECORD_NAME']) {
+      await fs.writeFile(path.join(env.dir, filename), JSON.stringify({ status: 'pending', guildId: GUILD,
+        code: 'INTEGRITY_CHECK_PENDING', integrityRemaining: remaining, updatedAt: new Date(env.time).toISOString(),
+        records: ['PRIVATE_RECORD_NAME'], reason: 'PRIVATE_REASON' }));
+      const snapshot = await readHealthSnapshot(env.client, env.dir, { guild: env.guild }, opts(env));
+      const row = snapshot.features.find(feature => feature.label === label);
+      assert.equal(row.phase, 'attention');
+      assert.match(row.help, /saved entries/);
+      if (Number.isSafeInteger(remaining) && remaining >= 0 && remaining <= 1000) assert.match(row.help, new RegExp(remaining + ' remaining'));
+      assert.doesNotMatch(JSON.stringify(snapshot), /PRIVATE_RECORD_NAME|PRIVATE_REASON/);
+    }
+  }
+  await fs.writeFile(path.join(env.dir, 'game-stats-status.json'), JSON.stringify({ status: 'pending', guildId: GUILD,
+    code: 'STATE_INVALID', connected: false, updatedAt: new Date(env.time).toISOString() }));
+  const snapshot = await readHealthSnapshot(env.client, env.dir, { guild: env.guild }, opts(env));
+  const row = snapshot.features.find(feature => feature.label === 'Roblox live statistics');
+  assert.equal(row.phase, 'attention');
+  assert.match(row.help, /not been reset/);
+});
+
+test('all fourteen overdue diagnoses remain within real V2 limits with clock guidance and full custom emoji IDs', async t => {
+  const env = await prepared(t);
+  await writeStatuses(env, { status: 'pending', code: 'ROLE_ACCESS_CONFLICT', updatedAt: new Date(env.time - 6 * 60_000).toISOString() });
+  await fs.writeFile(path.join(env.dir, 'server-guard-status.json'), JSON.stringify({ status: 'pending', guildId: GUILD,
+    code: 'PRIVATE_CHANNEL_CONFLICT', mentionProtection: 'pending', mentionProtectionCode: 'MISSING_PERMISSIONS',
+    updatedAt: new Date(env.time + 60_001).toISOString() }));
+  const snapshot = await readHealthSnapshot(env.client, env.dir, { guild: env.guild }, opts(env));
+  const payload = buildHealthDashboard({ snapshot, nonce: 'f'.repeat(24),
+    emojiIds: { pc_shield: '9999999999999999999999', pc_refresh: '9999999999999999999998', pc_key: '9999999999999999999997' } });
+  validateV2(payload);
+  assert.equal(snapshot.features.filter(row => row.phase === 'stale').length, 14);
+  assert.doesNotMatch(payloadText(payload), /✅ Ready/);
+  assert.match(payloadText(payload), /earlier check/);
+  assert.match(payloadText(payload), /computer.*clock/);
+});
+
 test('only the current launcher process can report a running version; invalid runtime metrics stay unavailable', async t => {
   const env = await prepared(t);
   const filename = path.join(env.dir, 'runner-status.json');

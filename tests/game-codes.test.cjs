@@ -233,6 +233,132 @@ function navigate(env, previous, action, changes = {}) {
     isStringSelectMenu: () => action === 'filter', ...changes });
 }
 
+test('an indexed listed code absent from its active queue fails closed without silently missing its expiry', async t => {
+  for (const legacy of [false, true]) {
+    const env = await prepared(t); const record = await publish(env);
+    const index = await readIndex(env); delete index.active[record.nonce];
+    if (legacy) delete index.records[record.nonce].queued;
+    const filename = path.join(env.dataDir, 'game-codes.json'); const bytes = JSON.stringify(index);
+    await fs.writeFile(filename, bytes); const before = env.guild.mutations.length;
+    env.time = record.expiresAt + 1;
+    assert.equal((await run(env)).code, 'STATE_INVALID');
+    assert.equal(await fs.readFile(filename, 'utf8'), bytes);
+    assert.equal((await readRecord(env, record.nonce)).status, 'listed');
+    assert.equal(env.guild.mutations.length, before);
+  }
+});
+
+test('legacy code and orphan checks share a bounded batch and retain progress while new publication waits', async t => {
+  const env = await prepared(t); const archived = [];
+  for (let i = 0; i < 30; i++) {
+    const record = await publish(env, { code: 'Archived_' + i });
+    await withdraw(env, record); archived.push(record.nonce);
+  }
+  const due = await publish(env, { code: 'Accepted_Deadline', days: '1' }); env.time = due.expiresAt + 1;
+  const filename = path.join(env.dataDir, 'game-codes.json'); const index = await readIndex(env);
+  for (const id of archived) delete index.records[id].queued;
+  for (const id of archived.slice(0, 10)) delete index.records[id];
+  await fs.writeFile(filename, JSON.stringify(index));
+  const form = await openForm(env); const blocked = submit(env, form, { values: { code: 'Next_Code' } }); await handle(env, blocked);
+  assert.match(responseText(blocked), /being checked after an update/);
+  assert.equal((await readIndex(env)).records[form], undefined);
+  const first = await run(env);
+  assert.equal(first.status, 'pending'); assert.equal(first.code, 'INTEGRITY_CHECK_PENDING'); assert.equal(first.integrityRemaining, 5);
+  const partiallyChecked = await readIndex(env);
+  assert.equal(archived.filter(id => partiallyChecked.records[id]?.queued === false).length, 25);
+  assert.equal((await readRecord(env, due.nonce)).status, 'expired', 'Accepted expiries continue while legacy archives are being checked.');
+  assert.equal(partiallyChecked.records[due.nonce].queued, false);
+  env.client = { ...env.client };
+  const second = await run(env); assert.equal(second.status, 'complete'); assert.equal(second.integrityRemaining, 0);
+  await handle(env, submit(env, form, { values: { code: 'Next_Code' } }));
+  assert.equal((await readIndex(env)).records[form].queued, true);
+  for (const id of archived) assert.equal((await readRecord(env, id)).status, 'withdrawn');
+});
+
+test('an accepted code orphan can finish while unrelated legacy records still await checking', async t => {
+  const env = await prepared(t); const old = await publish(env, { code: 'Prior_Code' }); await withdraw(env, old);
+  const form = await openForm(env); const filename = path.join(env.dataDir, 'game-codes.json');
+  const rename = fs.rename; let failed = false;
+  const mock = t.mock.method(fs, 'rename', async (from, to) => {
+    if (to === filename && !failed) { failed = true; throw Object.assign(new Error('Lost index write'), { code: 'EIO' }); }
+    return rename(from, to);
+  });
+  await handle(env, submit(env, form)); mock.mock.restore();
+  assert.equal(failed, true); assert.equal((await readIndex(env)).records[form], undefined);
+  assert.equal((await readRecord(env, form)).messageId, null);
+  const index = await readIndex(env); delete index.records[old.nonce].queued;
+  await fs.writeFile(filename, JSON.stringify(index));
+  const before = sends(env).length; await handle(env, submit(env, form));
+  assert.equal((await readIndex(env)).records[form].queued, true);
+  assert.equal((await readIndex(env)).records[old.nonce].queued, undefined);
+  assert.equal(sends(env).length, before + 1);
+});
+
+test('code integrity failures preserve the index, duplicate-key evidence and an existing panel without reset', async t => {
+  for (const change of ['missing', 'corrupt', 'queued-null', 'wrong-key', 'duplicate-key', 'unexpected-file', 'missing-index']) {
+    const env = await prepared(t); const record = await publish(env); await withdraw(env, record);
+    const indexFile = path.join(env.dataDir, 'game-codes.json'); const index = await readIndex(env);
+    delete index.records[record.nonce].queued;
+    if (change === 'queued-null') index.records[record.nonce].queued = null;
+    if (change === 'wrong-key') index.records[record.nonce].codeKey = 'ANOTHER_CODE';
+    if (change === 'duplicate-key') index.records['f'.repeat(24)] = { ...index.records[record.nonce] };
+    const bytes = JSON.stringify(index); await fs.writeFile(indexFile, bytes);
+    const file = path.join(env.dataDir, 'game-codes', 'items', record.nonce + '.json');
+    if (change === 'missing' || change === 'missing-index') await fs.unlink(file);
+    if (change === 'corrupt') await fs.writeFile(file, '{broken');
+    if (change === 'unexpected-file') await fs.writeFile(path.join(env.dataDir, 'game-codes', 'items', 'broken-record.json'), '{}');
+    if (change === 'missing-index') await fs.unlink(indexFile);
+    const before = env.guild.mutations.length;
+    assert.equal((await run(env)).code, 'STATE_INVALID', change);
+    if (change === 'missing-index') await assert.rejects(fs.access(indexFile), { code: 'ENOENT' });
+    else assert.equal(await fs.readFile(indexFile, 'utf8'), bytes, change);
+    assert.equal(env.guild.mutations.length, before, change);
+  }
+});
+
+test('a code terminal write concurrent with its local integrity read neither deadlocks nor looks corrupt', { timeout: 5000 }, async t => {
+  const env = await prepared(t); const record = await publish(env); const form = await withdrawForm(env, record);
+  const filename = path.join(env.dataDir, 'game-codes', 'items', record.nonce + '.json');
+  const indexFile = path.join(env.dataDir, 'game-codes.json'); const index = await readIndex(env);
+  delete index.records[record.nonce].queued; await fs.writeFile(indexFile, JSON.stringify(index));
+  const open = fs.open; let paused = false; let resume; let entered; let terminal;
+  const gate = new Promise(resolve => { resume = resolve; });
+  const reading = new Promise(resolve => { entered = resolve; });
+  const saved = new Promise(resolve => { terminal = resolve; });
+  t.mock.method(fs, 'open', async (file, ...args) => {
+    const handle = await open(file, ...args);
+    if (file === filename && !paused) {
+      paused = true; const read = handle.readFile.bind(handle);
+      handle.readFile = async (...readArgs) => { entered(); await gate; return read(...readArgs); };
+    }
+    return handle;
+  });
+  env.guild.beforeEdit = async message => { if (message.id === record.messageId) terminal(); };
+  const audit = run(env); await reading;
+  const closing = handle(env, withdrawal(env, record, form));
+  try { await saved; } finally { resume(); }
+  const [result] = await Promise.all([audit, closing]);
+  assert.equal(result.status, 'complete');
+  const final = await readRecord(env, record.nonce);
+  assert.equal(final.status, 'withdrawn'); assert.equal(final.code, 'Launch_Code');
+  const current = await readIndex(env);
+  assert.equal(current.active[record.nonce], undefined); assert.equal(current.records[record.nonce].queued, false);
+});
+
+test('a bad code body aborts the whole local audit batch after a valid orphan without rewriting either record', async t => {
+  const env = await prepared(t); const first = await publish(env, { code: 'First_Code' }); await withdraw(env, first);
+  const second = await publish(env, { code: 'Second_Code' }); await withdraw(env, second);
+  const filename = path.join(env.dataDir, 'game-codes.json'); const index = await readIndex(env);
+  delete index.records[first.nonce]; delete index.records[second.nonce].queued;
+  const bytes = JSON.stringify(index); await fs.writeFile(filename, bytes);
+  const firstFile = path.join(env.dataDir, 'game-codes', 'items', first.nonce + '.json');
+  const firstBytes = await fs.readFile(firstFile, 'utf8');
+  await fs.writeFile(path.join(env.dataDir, 'game-codes', 'items', second.nonce + '.json'), '{broken');
+  assert.equal((await run(env)).code, 'STATE_INVALID');
+  assert.equal(await fs.readFile(filename, 'utf8'), bytes);
+  assert.equal(await fs.readFile(firstFile, 'utf8'), firstBytes);
+});
+
 const DAY = 86400_000;
 async function withdrawForm(env, record, changes = {}) {
   const event = cardAction(env, record, 'withdraw', { ...admin, ...changes });

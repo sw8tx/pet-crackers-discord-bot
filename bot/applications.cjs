@@ -536,21 +536,35 @@ async function declineApplication(dir, interaction, id, options) {
   await lock(dir + ':application:' + initialForm.applicationNonce, async () => {
     const { state, guild, botId } = await bound(dir, interaction.client);
     const form = formFor(state, interaction, id, options);
+    if (form.kind !== 'decline' || form.applicationNonce !== initialForm.applicationNonce) throw problem('FORM_INVALID');
     const record = await readRecord(dir, form.applicationNonce, state);
     verifyPrivate(interaction, record, botId);
     if (!isAdmin(interaction, guild)) throw problem('ACTION_FORBIDDEN');
     if (record.status !== 'pending') throw problem('APPLICATION_BUSY');
+    const key = slot(record.userId, record.kind);
+    if (state.active[key] !== record.nonce || state.latest[key] !== record.nonce) throw problem('STATE_INVALID');
     const reason = interaction.fields.getTextInputValue('reason');
     if (typeof reason !== 'string' || !reason.trim() || reason.length > LIMITS.reason) throw problem('FORM_INVALID');
     const { channel } = await loadPrivateChannel(dir, interaction.client, record);
     await summaryMessage(channel, record, botId);
     await authorizeNewDecision(dir, interaction, record, guild, botId);
-    record.status = 'declining';
-    record.decision = { action: 'decline', actorId: interaction.user.id, at: now(options), reason: reason.trim() };
-    await saveRecord(dir, record);
-    applicationNonce = record.nonce;
-    await updateState(dir, interaction.client, current => {
-      if (current.forms[interaction.user.id]?.nonce === id) delete current.forms[interaction.user.id];
+    // Remote reads must not hold the native modal's local state queue. A new
+    // form or an expired nonce can supersede this decline while they wait.
+    await updateState(dir, interaction.client, async (current, context) => {
+      const latest = await readRecord(dir, record.nonce, current);
+      const currentForm = formFor(current, interaction, id, options);
+      if (currentForm.kind !== 'decline' || currentForm.applicationNonce !== record.nonce) throw problem('FORM_INVALID');
+      if (latest.userId !== record.userId || latest.kind !== record.kind ||
+          current.active[key] !== record.nonce || current.latest[key] !== record.nonce) throw problem('STATE_INVALID');
+      verifyPrivate(interaction, latest, context.botId);
+      if (latest.status !== 'pending') throw problem('APPLICATION_BUSY');
+      latest.status = 'declining';
+      latest.decision = { action: 'decline', actorId: interaction.user.id, at: now(options), reason: reason.trim() };
+      // Persist the decision first. If consuming the form fails, recovery keeps
+      // this exact decision and a replay cannot create another one.
+      await saveRecord(dir, latest);
+      applicationNonce = latest.nonce;
+      delete current.forms[interaction.user.id];
     });
   });
   const record = await resumeRecord(dir, interaction.client, applicationNonce, options);

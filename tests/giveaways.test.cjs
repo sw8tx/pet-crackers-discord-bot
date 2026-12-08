@@ -240,6 +240,159 @@ function navigate(env, previous, action, changes = {}) {
     isStringSelectMenu: () => action === 'filter', ...changes });
 }
 
+test('an indexed open giveaway absent from its active queue fails closed without freeing capacity or changing entries', async t => {
+  for (const legacy of [false, true]) {
+    const env = await prepared(t); const record = await publish(env);
+    const index = await readIndex(env); delete index.active[record.nonce];
+    if (legacy) delete index.records[record.nonce].queued;
+    const filename = path.join(env.dataDir, 'giveaways.json'); const bytes = JSON.stringify(index);
+    await fs.writeFile(filename, bytes); const before = env.guild.mutations.length;
+    const click = cardAction(env, record, 'enter'); await handle(env, click);
+    assert.deepEqual((await readRecord(env, record.nonce)).entries, {});
+    env.time = record.endsAt + 1;
+    assert.equal((await run(env)).code, 'STATE_INVALID');
+    assert.equal(await fs.readFile(filename, 'utf8'), bytes);
+    assert.equal((await readRecord(env, record.nonce)).status, 'open');
+    assert.equal(env.guild.mutations.length, before);
+  }
+});
+
+test('legacy giveaway checks are bounded, persist progress across restart and block only genuinely new creation', async t => {
+  const env = await prepared(t); const archived = [];
+  for (let i = 0; i < 27; i++) {
+    const record = await publish(env, { prize: 'Retained prize ' + i });
+    await handle(env, cardAction(env, record, 'end', admin));
+    archived.push(record.nonce); env.time += 60_001;
+  }
+  const due = await publish(env, { prize: 'Already accepted deadline', duration: '10m' });
+  env.time = due.endsAt + 1;
+  const filename = path.join(env.dataDir, 'giveaways.json'); const index = await readIndex(env);
+  for (const id of archived) delete index.records[id].queued;
+  await fs.writeFile(filename, JSON.stringify(index));
+  const form = await openForm(env); const blocked = submit(env, form); await handle(env, blocked);
+  assert.match(responseText(blocked), /being checked after an update/);
+  assert.equal(Object.keys((await readIndex(env)).records).length, 28);
+  const first = await run(env);
+  assert.equal(first.status, 'pending'); assert.equal(first.code, 'INTEGRITY_CHECK_PENDING'); assert.equal(first.integrityRemaining, 2);
+  const partiallyChecked = await readIndex(env);
+  assert.equal(archived.filter(id => partiallyChecked.records[id].queued === false).length, 25);
+  assert.equal((await readRecord(env, due.nonce)).status, 'ended', 'Accepted deadlines continue while legacy archives are being checked.');
+  assert.equal(partiallyChecked.records[due.nonce].queued, false);
+  env.client = { ...env.client }; // Recovery uses the persisted cursor, not a client-local completion flag.
+  const second = await run(env); assert.equal(second.status, 'complete'); assert.equal(second.integrityRemaining, 0);
+  for (const id of archived) assert.equal((await readRecord(env, id)).status, 'ended');
+  await handle(env, submit(env, form));
+  assert.equal((await readIndex(env)).records[form].queued, true);
+});
+
+test('the giveaway integrity byte budget and shared orphan budget preserve archives without a full scan', async t => {
+  const env = await prepared(t); const archived = [];
+  for (let i = 0; i < 4; i++) {
+    const record = await publish(env, { prize: 'Large archive ' + i });
+    await handle(env, cardAction(env, record, 'end', admin));
+    const saved = await readRecord(env, record.nonce); saved.retainedLegacyData = 'x'.repeat(1_500_000);
+    await fs.writeFile(path.join(env.dataDir, 'giveaways', 'items', record.nonce + '.json'), JSON.stringify(saved));
+    archived.push(record.nonce); env.time += 60_001;
+  }
+  const filename = path.join(env.dataDir, 'giveaways.json'); const state = await readIndex(env);
+  for (const meta of Object.values(state.records)) delete meta.queued;
+  delete state.records[archived[0]];
+  await fs.writeFile(filename, JSON.stringify(state));
+  const before = env.guild.mutations.length;
+  const first = await run(env);
+  assert.equal(first.code, 'INTEGRITY_CHECK_PENDING'); assert.equal(first.integrityRemaining, 2);
+  assert.equal(Object.values((await readIndex(env)).records).filter(meta => meta.queued === false).length, 2);
+  assert.equal((await run(env)).integrityRemaining, 0);
+  assert.equal(env.guild.mutations.length, before);
+  for (const id of archived) assert.equal((await readRecord(env, id)).retainedLegacyData.length, 1_500_000);
+});
+
+test('an accepted giveaway orphan can finish while unrelated legacy archives still await checking', async t => {
+  const env = await prepared(t); const old = await publish(env);
+  await handle(env, cardAction(env, old, 'end', admin)); env.time += 60_001;
+  const form = await openForm(env); const filename = path.join(env.dataDir, 'giveaways.json');
+  const rename = fs.rename; let failed = false;
+  const mock = t.mock.method(fs, 'rename', async (from, to) => {
+    if (to === filename && !failed) { failed = true; throw Object.assign(new Error('Lost index write'), { code: 'EIO' }); }
+    return rename(from, to);
+  });
+  await handle(env, submit(env, form)); mock.mock.restore();
+  assert.equal(failed, true); assert.equal((await readIndex(env)).records[form], undefined);
+  assert.equal((await readRecord(env, form)).messageId, null);
+  const index = await readIndex(env); delete index.records[old.nonce].queued;
+  await fs.writeFile(filename, JSON.stringify(index));
+  const before = sends(env).length; await handle(env, submit(env, form));
+  assert.equal((await readIndex(env)).records[form].queued, true);
+  assert.equal((await readIndex(env)).records[old.nonce].queued, undefined);
+  assert.equal(sends(env).length, before + 1);
+});
+
+test('giveaway integrity errors never rewrite a partly checked index or reset retained panel evidence', async t => {
+  for (const change of ['missing', 'corrupt', 'queued-null', 'unexpected-file', 'missing-index']) {
+    const env = await prepared(t); const record = await publish(env);
+    await handle(env, cardAction(env, record, 'end', admin));
+    const indexFile = path.join(env.dataDir, 'giveaways.json'); const index = await readIndex(env);
+    delete index.records[record.nonce].queued;
+    if (change === 'queued-null') index.records[record.nonce].queued = null;
+    const bytes = JSON.stringify(index); await fs.writeFile(indexFile, bytes);
+    const file = path.join(env.dataDir, 'giveaways', 'items', record.nonce + '.json');
+    if (change === 'missing' || change === 'missing-index') await fs.unlink(file);
+    if (change === 'corrupt') await fs.writeFile(file, '{broken');
+    if (change === 'unexpected-file') await fs.writeFile(path.join(env.dataDir, 'giveaways', 'items', 'broken-record.json'), '{}');
+    if (change === 'missing-index') await fs.unlink(indexFile);
+    const before = env.guild.mutations.length;
+    assert.equal((await run(env)).code, 'STATE_INVALID', change);
+    if (change === 'missing-index') await assert.rejects(fs.access(indexFile), { code: 'ENOENT' });
+    else assert.equal(await fs.readFile(indexFile, 'utf8'), bytes, change);
+    assert.equal(env.guild.mutations.length, before, change);
+  }
+});
+
+test('a giveaway terminal write concurrent with its local integrity read neither deadlocks nor looks corrupt', { timeout: 5000 }, async t => {
+  const env = await prepared(t); const record = await publish(env);
+  await handle(env, cardAction(env, record, 'enter'));
+  const filename = path.join(env.dataDir, 'giveaways', 'items', record.nonce + '.json');
+  const indexFile = path.join(env.dataDir, 'giveaways.json'); const index = await readIndex(env);
+  delete index.records[record.nonce].queued; await fs.writeFile(indexFile, JSON.stringify(index));
+  const open = fs.open; let paused = false; let resume; let entered; let terminal;
+  const gate = new Promise(resolve => { resume = resolve; });
+  const reading = new Promise(resolve => { entered = resolve; });
+  const saved = new Promise(resolve => { terminal = resolve; });
+  t.mock.method(fs, 'open', async (file, ...args) => {
+    const handle = await open(file, ...args);
+    if (file === filename && !paused) {
+      paused = true; const read = handle.readFile.bind(handle);
+      handle.readFile = async (...readArgs) => { entered(); await gate; return read(...readArgs); };
+    }
+    return handle;
+  });
+  env.guild.beforeEdit = async message => { if (message.id === record.messageId) terminal(); };
+  const audit = run(env); await reading;
+  const ending = handle(env, cardAction(env, record, 'end', admin));
+  try { await saved; } finally { resume(); }
+  const [result] = await Promise.all([audit, ending]);
+  assert.equal(result.status, 'complete');
+  const final = await readRecord(env, record.nonce);
+  assert.equal(final.status, 'ended'); assert.deepEqual(final.winners, [USER_ID]);
+  const current = await readIndex(env);
+  assert.equal(current.active[record.nonce], undefined); assert.equal(current.records[record.nonce].queued, false);
+});
+
+test('a bad giveaway body aborts the whole local audit batch after a valid orphan without rewriting either record', async t => {
+  const env = await prepared(t); const first = await publish(env);
+  await handle(env, cardAction(env, first, 'end', admin)); env.time += 60_001;
+  const second = await publish(env); await handle(env, cardAction(env, second, 'end', admin));
+  const filename = path.join(env.dataDir, 'giveaways.json'); const index = await readIndex(env);
+  delete index.records[first.nonce]; delete index.records[second.nonce].queued;
+  const bytes = JSON.stringify(index); await fs.writeFile(filename, bytes);
+  const firstFile = path.join(env.dataDir, 'giveaways', 'items', first.nonce + '.json');
+  const firstBytes = await fs.readFile(firstFile, 'utf8');
+  await fs.writeFile(path.join(env.dataDir, 'giveaways', 'items', second.nonce + '.json'), '{broken');
+  assert.equal((await run(env)).code, 'STATE_INVALID');
+  assert.equal(await fs.readFile(filename, 'utf8'), bytes);
+  assert.equal(await fs.readFile(firstFile, 'utf8'), firstBytes);
+});
+
 test('private results paginate every saved draw without changing winners or publishing messages', async t => {
   const env = await prepared(t);
   const records = [];

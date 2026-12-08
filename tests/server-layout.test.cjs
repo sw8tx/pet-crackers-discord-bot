@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
-const { Collection, ChannelType, PermissionFlagsBits: P, PermissionsBitField } = require('../bot/node_modules/discord.js');
+const { Client, Collection, ChannelType, PermissionFlagsBits: P, PermissionsBitField } = require('../bot/node_modules/discord.js');
 const { LAYOUT, LAYOUT_VERSION, provisionServerLayout } = require('../bot/server-layout.cjs');
 
 const BOT_ID = '300000000000000001';
@@ -38,6 +38,12 @@ function makeGuild({ id = GUILD_ID, mePermissions = botPermissions } = {}) {
     roles: { everyone, cache: new Collection([[id, everyone]]) },
     members: { me, fetchMe: async () => me },
   };
+  const botRole = { id: '310000000000000001', guild, permissions: permissions(mePermissions) };
+  everyone.guild = guild; me.guild = guild; me._roles = [botRole.id];
+  Object.defineProperty(me, 'permissions', { get: () => new PermissionsBitField(everyone.permissions.bitfield | botRole.permissions.bitfield),
+    set: value => { botRole.permissions = permissions(value); } });
+  guild.roles.cache.set(botRole.id, botRole);
+  guild.roles.fetch = async () => new Collection(guild.roles.cache);
 
   function makeChannel(options) {
     const channelId = options.id || (++nextId).toString();
@@ -49,7 +55,7 @@ function makeGuild({ id = GUILD_ID, mePermissions = botPermissions } = {}) {
       allow: permissions(item.allow), deny: permissions(item.deny),
     }]));
     const channel = {
-      id: channelId, guild, name: options.name, type: options.type,
+      id: channelId, guild, guildId: guild.id, name: options.name, type: options.type,
       parentId, parent: parentId ? channels.get(parentId) : null,
       topic: options.topic ?? null, rawPosition: options.position ?? channels.size,
       position: options.position ?? channels.size,
@@ -275,4 +281,204 @@ test('corrupt persisted state cannot silently bind setup to a different server',
   assert.equal(result.code, 'STATE_INVALID');
   assert.equal(env.guild.mutations.length, 0);
   assert.equal(await fs.readFile(path.join(env.dataDir, 'server-layout.json'), 'utf8'), '{broken-state');
+});
+
+test('unknown channel or category creation is never repeated while absent and later appearance recovers', async t => {
+  for (const kind of ['category', 'channel']) {
+    const env = await environment(t); const create = env.guild.channels.create;
+    let attempts = 0; let requested;
+    env.guild.channels.create = async options => {
+      const target = kind === 'category' ? options.type === ChannelType.GuildCategory : options.name === LAYOUT[0].channels[0].name;
+      if (target && ++attempts === 1) { requested = options; throw Object.assign(new Error('Unknown outcome'), { code: 'ECONNRESET' }); }
+      return create(options);
+    };
+    assert.equal((await run(env)).status, 'pending');
+    assert.equal((await run(env)).code, 'CHANNEL_CREATE_UNCERTAIN', kind);
+    assert.equal(attempts, 1, kind);
+    const late = env.guild.addExisting(requested);
+    assert.equal((await run(env)).status, 'complete', kind);
+    const state = JSON.parse(await fs.readFile(path.join(env.dataDir, 'server-layout.json'), 'utf8'));
+    assert.equal(kind === 'category' ? state.categoryIds.start : state.channelIds.welcome, late.id);
+    assert.equal(state.pendingCreate, null);
+    assert.equal(env.guild.channels.cache.size, 16, kind);
+  }
+});
+
+test('a channel added during earlier setup work is freshly reused instead of duplicated', async t => {
+  const env = await environment(t); let added;
+  env.guild.beforeMutation = async () => { added ||= env.guild.addExisting({ name: 'rules', type: ChannelType.GuildText }); };
+  assert.equal((await run(env)).status, 'complete');
+  const state = JSON.parse(await fs.readFile(path.join(env.dataDir, 'server-layout.json'), 'utf8'));
+  assert.equal(state.channelIds.rules, added.id);
+  assert.equal(env.guild.channels.cache.size, 16);
+  assert.equal(env.guild.mutations.filter(item => item.method === 'create').length, 15);
+});
+
+test('invalid completed maps, duplicate bindings and unknown version markers are preserved without setup', async t => {
+  for (const invalid of ['empty-complete', 'duplicate-id', 'unknown-key', 'unknown-version']) {
+    const env = await environment(t);
+    const state = { schema: 1, guildId: GUILD_ID, categoryIds: {}, channelIds: {}, completedVersion: null };
+    if (invalid === 'empty-complete') state.completedVersion = LAYOUT_VERSION;
+    if (invalid === 'duplicate-id') { state.categoryIds.start = '200000000000000001'; state.channelIds.rules = state.categoryIds.start; }
+    if (invalid === 'unknown-key') state.channelIds.unexpected = '200000000000000001';
+    if (invalid === 'unknown-version') state.completedVersion = 'unknown-layout';
+    const bytes = JSON.stringify(state);
+    await fs.writeFile(path.join(env.dataDir, 'server-layout.json'), bytes);
+    assert.equal((await run(env)).code, 'STATE_INVALID', invalid);
+    assert.equal(env.guild.mutations.length, 0, invalid);
+    assert.equal(await fs.readFile(path.join(env.dataDir, 'server-layout.json'), 'utf8'), bytes, invalid);
+  }
+});
+
+test('missing layout with persistent feature evidence never guesses a guild or reads private payloads', async t => {
+  for (const name of ['emoji-import.json', 'applications-panel.json', 'server-guard.json', 'giveaways.json', 'support-desk', 'server-health', 'community-history']) {
+    const env = await environment(t, { id: '100000000000000002' });
+    const evidence = path.join(env.dataDir, name);
+    if (!name.endsWith('.json')) await fs.mkdir(evidence);
+    else await fs.writeFile(evidence, 'PRIVATE PAYLOAD MUST NOT BE READ');
+    const readFile = fs.readFile;
+    const guard = t.mock.method(fs, 'readFile', async (filename, ...args) => {
+      assert.notEqual(filename, evidence, 'Only existence evidence is needed.');
+      return readFile(filename, ...args);
+    });
+    assert.equal((await run(env)).code, 'STATE_INVALID', name);
+    guard.mock.restore();
+    assert.equal(env.guild.mutations.length, 0, name);
+    await assert.rejects(fs.stat(path.join(env.dataDir, 'server-layout.json')), { code: 'ENOENT' });
+  }
+});
+
+test('ordinary failed-start status files and token directories do not prevent a fresh layout', async t => {
+  const env = await environment(t);
+  for (const name of ['emoji-import-status.json', 'server-layout-status.json', 'runner-status.json']) await fs.writeFile(path.join(env.dataDir, name), '{"status":"pending"}');
+  await fs.mkdir(path.join(env.dataDir, 'secrets'));
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal(env.guild.channels.cache.size, 16);
+});
+
+test('malformed channel-create responses preserve uncertain intent instead of saving false bindings', async t => {
+  const env = await environment(t); let attempts = 0;
+  env.guild.channels.create = async () => { attempts++; return { id: '200000000000000099' }; };
+  assert.equal((await run(env)).code, 'CHANNEL_STATE_UNCERTAIN');
+  const state = JSON.parse(await fs.readFile(path.join(env.dataDir, 'server-layout.json'), 'utf8'));
+  assert.deepEqual(state.categoryIds, {});
+  assert.deepEqual(state.channelIds, {});
+  assert.equal((await run(env)).code, 'CHANNEL_CREATE_UNCERTAIN');
+  assert.equal(attempts, 1);
+});
+
+test('malformed authoritative channel lists stop setup before any Discord mutation', async t => {
+  for (const invalid of ['null', 'bad-entry', 'wrong-key', 'foreign-guild']) {
+    const env = await environment(t);
+    const channel = env.guild.addExisting({ name: 'general', type: ChannelType.GuildText });
+    if (invalid === 'foreign-guild') channel.guildId = '100000000000000002';
+    env.guild.channels.fetch = async () => invalid === 'null' ? null
+      : new Collection([[invalid === 'wrong-key' ? '200000000000000099' : channel.id, invalid === 'bad-entry' ? null : channel]]);
+    assert.equal((await run(env)).code, 'CHANNEL_STATE_UNCERTAIN', invalid);
+    assert.equal(env.guild.mutations.length, 0, invalid);
+  }
+});
+
+test('a public channel made private during earlier setup is preserved and stops further setup', async t => {
+  const env = await environment(t);
+  const general = env.guild.addExisting({ name: 'general', type: ChannelType.GuildText,
+    permissionOverwrites: [{ id: GUILD_ID, allow: [], deny: [] }] });
+  let changed = false;
+  env.guild.beforeMutation = async () => {
+    if (!changed) { changed = true; general.permissionOverwrites.cache.get(GUILD_ID).deny.add(P.ViewChannel); }
+  };
+  assert.equal((await run(env)).code, 'PRIVATE_CHANNEL_CONFLICT');
+  assert.equal(general.name, 'general'); assert.equal(general.parentId, null);
+  assert.equal(general.permissionsFor(env.guild.roles.everyone).has(P.ViewChannel), false);
+  assert.equal(env.guild.mutations.some(item => item.id === general.id), false);
+});
+
+test('concurrent layout starts serialize and only definite creation rejection permits another POST', async t => {
+  const env = await environment(t);
+  const results = await Promise.all([run(env), run(env)]);
+  assert.ok(results.every(result => result.status === 'complete'));
+  assert.equal(env.guild.mutations.filter(item => item.method === 'create').length, 16);
+  for (const status of [403, 503]) {
+    const other = await environment(t); const create = other.guild.channels.create; let attempts = 0;
+    other.guild.channels.create = async options => {
+      if (++attempts === 1) throw Object.assign(new Error('Request failed'), { status });
+      return create(options);
+    };
+    assert.equal((await run(other)).status, 'pending');
+    const after = await run(other);
+    if (status === 403) { assert.equal(after.status, 'complete'); assert.equal(other.guild.channels.cache.size, 16); }
+    else { assert.equal(after.code, 'CHANNEL_CREATE_UNCERTAIN'); assert.equal(attempts, 1); }
+  }
+});
+
+test('legacy partial layout remains compatible while inconsistent pending-create metadata fails closed', async t => {
+  const legacy = await environment(t);
+  const parent = legacy.guild.addExisting({ name: LAYOUT[0].name, type: ChannelType.GuildCategory });
+  await fs.writeFile(path.join(legacy.dataDir, 'server-layout.json'), JSON.stringify({ schema: 1, guildId: GUILD_ID,
+    categoryIds: { start: parent.id }, channelIds: {}, completedVersion: null }));
+  assert.equal((await run(legacy)).status, 'complete');
+  assert.equal(legacy.guild.channels.cache.size, 16);
+  for (const invalid of ['unknown-key', 'wrong-parent', 'already-bound']) {
+    const env = await environment(t); const state = { schema: 1, guildId: GUILD_ID,
+      categoryIds: { start: '200000000000000001' }, channelIds: {}, completedVersion: null,
+      pendingCreate: { kind: 'channel', key: 'welcome', parentId: '200000000000000001' } };
+    if (invalid === 'unknown-key') state.pendingCreate.key = 'other';
+    if (invalid === 'wrong-parent') state.pendingCreate.parentId = '200000000000000002';
+    if (invalid === 'already-bound') state.channelIds.welcome = '200000000000000003';
+    const file = path.join(env.dataDir, 'server-layout.json'); const bytes = JSON.stringify(state);
+    await fs.writeFile(file, bytes);
+    assert.equal((await run(env)).code, 'STATE_INVALID', invalid);
+    assert.equal(env.guild.mutations.length, 0, invalid);
+    assert.equal(await fs.readFile(file, 'utf8'), bytes, invalid);
+  }
+});
+
+test('actual SDK fresh role definitions stop setup when an existing channel is no longer public', async t => {
+  const env = await environment(t); const client = new Client({ intents: [] });
+  const botRoleId = '310000000000000001'; const generalId = '200000000000000001';
+  client.user = client.users._add({ id: BOT_ID, bot: true, username: 'Pet Crackers', discriminator: '0', avatar: null });
+  let visible = true;
+  const roles = () => [
+    { id: GUILD_ID, name: '@everyone', permissions: String(visible ? memberPermissions.bitfield : memberPermissions.bitfield & ~P.ViewChannel), position: 0, managed: false },
+    { id: botRoleId, name: 'Bot', permissions: String(botPermissions.bitfield), position: 1, managed: true },
+  ];
+  const guild = client.guilds._add({ id: GUILD_ID, name: 'Pet Crackers', owner_id: '300000000000000099',
+    roles: roles(), channels: [], emojis: [], features: [], members: [], unavailable: false,
+    verification_level: 0, explicit_content_filter: 0, default_message_notifications: 0 });
+  const requested = [];
+  client.rest.get = async route => {
+    requested.push(route);
+    if (route === '/guilds/' + GUILD_ID + '/roles') return roles();
+    if (route === '/guilds/' + GUILD_ID + '/members/' + BOT_ID) return {
+      user: { id: BOT_ID, bot: true, username: 'Pet Crackers', discriminator: '0', avatar: null },
+      roles: [botRoleId], joined_at: '2026-01-01T00:00:00Z', deaf: false, mute: false,
+    };
+    if (route === '/guilds/' + GUILD_ID + '/channels') return [
+      { id: generalId, guild_id: GUILD_ID, type: ChannelType.GuildText, name: 'general', parent_id: null, permission_overwrites: [], position: 0 },
+    ];
+    assert.fail('Unexpected read: ' + route);
+  };
+  client.rest.post = client.rest.patch = async () => assert.fail('Private channel preflight must stop every setup mutation.');
+  visible = false; env.guild = guild; env.client = client;
+  assert.equal(guild.roles.everyone.permissions.has(P.ViewChannel), true, 'The gateway cache still has the old public grant.');
+  assert.equal((await run(env)).code, 'PRIVATE_CHANNEL_CONFLICT');
+  assert.deepEqual(requested, ['/guilds/' + GUILD_ID + '/roles', '/guilds/' + GUILD_ID + '/members/' + BOT_ID, '/guilds/' + GUILD_ID + '/channels']);
+  assert.equal(guild.roles.everyone.permissions.has(P.ViewChannel), false);
+  assert.equal(guild.channels.cache.get(generalId).name, 'general');
+});
+
+test('incomplete or stale role-definition evidence cannot authorize channel setup', async t => {
+  for (const invalid of ['null', 'missing-everyone', 'foreign-role', 'wrong-key', 'missing-bot-role', 'stale-cache', 'missing-membership', 'unknown-member-role']) {
+    const env = await environment(t); const roles = new Collection(env.guild.roles.cache); const botRole = roles.get(env.guild.members.me._roles[0]);
+    if (invalid === 'missing-everyone') roles.delete(GUILD_ID);
+    if (invalid === 'foreign-role') roles.set(botRole.id, { ...botRole, guild: { id: '100000000000000002' } });
+    if (invalid === 'wrong-key') { roles.delete(botRole.id); roles.set('310000000000000099', botRole); }
+    if (invalid === 'missing-bot-role') roles.delete(botRole.id);
+    if (invalid === 'stale-cache') roles.set(GUILD_ID, { ...roles.get(GUILD_ID), permissions: new PermissionsBitField() });
+    if (invalid === 'missing-membership') delete env.guild.members.me._roles;
+    if (invalid === 'unknown-member-role') env.guild.members.me._roles = ['310000000000000099'];
+    env.guild.roles.fetch = async () => invalid === 'null' ? null : roles;
+    assert.equal((await run(env)).code, 'ROLE_STATE_UNCERTAIN', invalid);
+    assert.equal(env.guild.mutations.length, 0, invalid);
+  }
 });

@@ -1531,3 +1531,211 @@ test('all private Bug actions require the exact fetched summary ID and preserve 
     }
   }
 });
+
+const REPORT_BYTE_LIMIT = 4 * 1024 * 1024;
+async function paddedReport(env, report, remaining = 80) {
+  const filename = path.join(env.dataDir, 'bug-reports', 'reports', report.nonce + '.json');
+  report.retainedMetadata = '';
+  report.retainedMetadata = 'x'.repeat(REPORT_BYTE_LIMIT - remaining - Buffer.byteLength(JSON.stringify(report, null, 2) + '\n'));
+  const source = JSON.stringify(report, null, 2) + '\n';
+  await fs.writeFile(filename, source);
+  assert.equal(Buffer.byteLength(source), REPORT_BYTE_LIMIT - remaining);
+  return { filename, source };
+}
+
+test('close and reopen preflight the complete record before saving intent or changing permissions at the byte limit', async t => {
+  for (const action of ['close', 'reopen']) {
+    const env = await prepared(t);
+    let report = await openTicket(env);
+    if (action === 'reopen') {
+      await handle(env, ticketInteraction(env, report, 'close'));
+      report = await readReport(env, report.nonce);
+    }
+    const { filename, source } = await paddedReport(env, report);
+    const state = await readState(env);
+    const mutations = env.guild.mutations.length;
+    const click = ticketInteraction(env, report, action);
+    await handle(env, click);
+    assert.match(click.calls.map(call => messageText(call.payload)).join('\n'), /cannot safely save another update/);
+    assert.equal(await fs.readFile(filename, 'utf8'), source, action);
+    assert.deepEqual(await readState(env), state, action);
+    assert.equal(env.guild.mutations.length, mutations, action);
+    assert.equal(env.guild.channels.cache.get(report.channelId).permissionsFor({ id: USER_ID }).has(P.SendMessages), action === 'close');
+  }
+});
+
+test('a blocked close recovery preserves the original durable intent and the active reservation', async t => {
+  const env = await prepared(t);
+  const report = await openTicket(env);
+  report.status = 'closing'; report.closeRequestedBy = OTHER_USER_ID; report.transitionId = 'a'.repeat(24);
+  report.workflow.lastActionId = '700000000000000998';
+  const { filename, source } = await paddedReport(env, report);
+  const mutations = env.guild.mutations.length;
+  env.client = makeClient([env.guild]);
+  assert.equal((await run(env)).code, 'REPORT_RECORD_CAPACITY');
+  assert.equal(await fs.readFile(filename, 'utf8'), source);
+  assert.equal((await readState(env)).active[USER_ID], report.nonce);
+  assert.equal(env.guild.mutations.length, mutations);
+  assert.equal(env.guild.channels.cache.get(report.channelId).permissionsFor({ id: USER_ID }).has(P.SendMessages), true);
+});
+
+test('blocked reopen recovery preserves both index-only and already saved record intent before any mutation', async t => {
+  for (const stage of ['index-only', 'record']) {
+    const env = await prepared(t);
+    let report = await openTicket(env);
+    await handle(env, ticketInteraction(env, report, 'close'));
+    report = await readReport(env, report.nonce);
+    const intent = { reportNonce: report.nonce, actorId: OTHER_USER_ID, eventId: 'b'.repeat(24), interactionId: '700000000000000999' };
+    const state = await readState(env);
+    state.active[USER_ID] = report.nonce; state.pendingReopens = { [USER_ID]: intent };
+    await fs.writeFile(path.join(env.dataDir, 'bug-reports.json'), JSON.stringify(state));
+    if (stage === 'record') {
+      report.status = 'reopening'; report.reopenRequestedBy = intent.actorId; report.transitionId = intent.eventId;
+      report.workflow.lastActionId = intent.interactionId;
+    }
+    const { filename, source } = await paddedReport(env, report);
+    const mutations = env.guild.mutations.length;
+    env.client = makeClient([env.guild]);
+    assert.equal((await run(env)).code, 'REPORT_RECORD_CAPACITY', stage);
+    assert.equal(await fs.readFile(filename, 'utf8'), source, stage);
+    const savedState = await readState(env);
+    assert.equal(savedState.active[USER_ID], report.nonce, stage);
+    assert.deepEqual(savedState.pendingReopens[USER_ID], intent, stage);
+    assert.equal(env.guild.mutations.length, mutations, stage);
+    assert.equal(env.guild.channels.cache.get(report.channelId).permissionsFor({ id: USER_ID }).has(P.SendMessages), false);
+  }
+});
+
+test('bounded report writes reject an oversized note without consuming the form or replacing saved evidence', async t => {
+  const env = await prepared(t);
+  const report = await openTicket(env);
+  const { filename, source } = await paddedReport(env, report);
+  const modal = await actionModal(env, report, 'details');
+  const formFile = path.join(env.dataDir, 'bug-reports', 'actions', USER_ID + '.json');
+  const beforeForm = await fs.readFile(formFile, 'utf8');
+  const mutations = env.guild.mutations.length;
+  const submitted = actionSubmission(env, report, modal, '界'.repeat(1000));
+  await handle(env, submitted);
+  assert.match(submitted.calls.map(call => messageText(call.payload)).join('\n'), /cannot safely save another update/);
+  assert.equal(await fs.readFile(filename, 'utf8'), source);
+  assert.equal(await fs.readFile(formFile, 'utf8'), beforeForm);
+  assert.equal((await readState(env)).active[USER_ID], report.nonce);
+  assert.equal(env.guild.mutations.length, mutations);
+});
+
+test('a new question or detail cannot consume the record space needed to close an otherwise closable report', async t => {
+  for (const route of ['details', 'info']) {
+    const env = await prepared(t);
+    const report = await openTicket(env);
+    const { filename, source } = await paddedReport(env, report, 2800);
+    const changes = route === 'info' ? administrator(OTHER_USER_ID) : {};
+    const userId = route === 'info' ? OTHER_USER_ID : USER_ID;
+    const modal = await actionModal(env, report, route, changes);
+    const formFile = path.join(env.dataDir, 'bug-reports', 'actions', userId + '.json');
+    const formBefore = await fs.readFile(formFile, 'utf8');
+    const mutations = env.guild.mutations.length;
+    const submitted = actionSubmission(env, report, modal, 'a'.repeat(1000), changes);
+    await handle(env, submitted);
+    assert.match(submitted.calls.map(call => messageText(call.payload)).join('\n'), /cannot safely save another update/);
+    assert.equal(await fs.readFile(filename, 'utf8'), source, route);
+    assert.equal(await fs.readFile(formFile, 'utf8'), formBefore, route);
+    assert.equal(env.guild.mutations.length, mutations, route);
+    await handle(env, ticketInteraction(env, report, 'close'));
+    const closed = await readReport(env, report.nonce);
+    assert.equal(closed.status, 'closed', route);
+    assert.equal(closed.retainedMetadata, report.retainedMetadata, route);
+    assert.equal(closed.workflow.history.at(-1).kind, 'closed', route);
+    assert.equal(closed.workflow.history.length, report.workflow.history.length + 1, route);
+    assert.equal((await readState(env)).active[USER_ID], undefined, route);
+  }
+});
+
+test('a new claim or release reserves the eventual close before changing assignment or saved activity', async t => {
+  for (const action of ['claim', 'release']) {
+    const env = await prepared(t);
+    let report = await openTicket(env);
+    if (action === 'release') {
+      await handle(env, ticketInteraction(env, report, 'claim', administrator(OTHER_USER_ID)));
+      report = await readReport(env, report.nonce);
+    }
+    const { filename, source } = await paddedReport(env, report, 1400);
+    const mutations = env.guild.mutations.length;
+    const click = ticketInteraction(env, report, action, administrator(OTHER_USER_ID));
+    await handle(env, click);
+    assert.match(click.calls.map(call => messageText(call.payload)).join('\n'), /cannot safely save another update/);
+    assert.equal(await fs.readFile(filename, 'utf8'), source, action);
+    assert.equal(env.guild.mutations.length, mutations, action);
+    await handle(env, ticketInteraction(env, report, 'close'));
+    const closed = await readReport(env, report.nonce);
+    assert.equal(closed.status, 'closed', action);
+    assert.equal(closed.workflow.assigneeId, report.workflow.assigneeId, action);
+    assert.equal(closed.workflow.history.length, report.workflow.history.length + 1, action);
+    assert.equal((await readState(env)).active[USER_ID], undefined, action);
+  }
+});
+
+test('an already saved note can recover its unconsumed form without applying the new-note close reserve retroactively', async t => {
+  const env = await prepared(t);
+  const report = await openTicket(env);
+  const modal = await actionModal(env, report, 'details');
+  const formId = modal.custom_id.slice('pc:bugs:action_submit:'.length);
+  const entry = { id: formId, kind: 'add_details', actorId: USER_ID, at: new Date(env.time).toISOString(), text: 'Previously accepted details.' };
+  report.workflow.history.push(entry); report.workflow.lastNote = entry; report.workflow.revision++;
+  const { filename } = await paddedReport(env, report, 100);
+  env.client = makeClient([env.guild]);
+  const submitted = actionSubmission(env, report, modal, entry.text);
+  await handle(env, submitted);
+  const saved = await readReport(env, report.nonce);
+  assert.deepEqual(saved.workflow.history, report.workflow.history);
+  assert.equal(saved.retainedMetadata, report.retainedMetadata);
+  assert.equal(saved.workflow.renderedRevision, saved.workflow.revision);
+  assert.equal(JSON.parse(await fs.readFile(path.join(env.dataDir, 'bug-reports', 'actions', USER_ID + '.json'), 'utf8')).consumed, true);
+  assert.ok((await fs.stat(filename)).size <= REPORT_BYTE_LIMIT);
+  assert.match(submitted.calls.map(call => messageText(call.payload)).join('\n'), /Your update is saved/);
+});
+
+test('a large preserved archive with enough room can reopen and close again without losing metadata or files', async t => {
+  const env = await prepared(t);
+  const original = await openTicket(env, { files: [attachment(env)] });
+  await handle(env, ticketInteraction(env, original, 'close'));
+  const archived = await readReport(env, original.nonce);
+  await paddedReport(env, archived, 4096);
+  const metadata = archived.retainedMetadata;
+  for (const action of ['reopen', 'close']) {
+    await handle(env, ticketInteraction(env, original, action));
+    const saved = await readReport(env, original.nonce);
+    assert.equal(saved.status, action === 'reopen' ? 'open' : 'closed');
+    assert.equal(saved.retainedMetadata, metadata);
+    assert.equal(saved.channelId, original.channelId); assert.equal(saved.messageId, original.messageId);
+    assert.deepEqual(saved.files, original.files);
+    assert.ok(Buffer.byteLength(JSON.stringify(saved, null, 2) + '\n') <= REPORT_BYTE_LIMIT);
+    assert.equal(env.guild.channels.cache.get(saved.channelId).messages.cache.get(saved.messageId).attachments.size, 1);
+  }
+  assert.equal((await readState(env)).active[USER_ID], undefined);
+  assert.equal(env.downloads.length, 1);
+  assert.equal(ticketCreates(env).length, 1); assert.equal(ticketSends(env).length, 1);
+});
+
+test('maximum existing UTF-16 history remains readable and closable within the report byte budget', async t => {
+  const env = await prepared(t);
+  const report = await openTicket(env);
+  // Earlier accepted text can contain lone UTF-16 units, serialized as six
+  // bytes each. Preserve these records rather than silently rewriting notes.
+  report.workflow.history = Array.from({ length: 499 }, (_, index) => ({
+    id: index.toString(16).padStart(24, '0'), kind: 'add_details', actorId: USER_ID,
+    at: new Date(env.time).toISOString(), text: '\uD800'.repeat(1000),
+  }));
+  report.workflow.lastNote = report.workflow.history.at(-1);
+  report.workflow.revision = 499; report.workflow.renderedRevision = null;
+  const filename = path.join(env.dataDir, 'bug-reports', 'reports', report.nonce + '.json');
+  await fs.writeFile(filename, JSON.stringify(report, null, 2) + '\n');
+  assert.ok((await fs.stat(filename)).size > 3_000_000);
+  await handle(env, ticketInteraction(env, report, 'close'));
+  const saved = await readReport(env, report.nonce);
+  assert.equal(saved.status, 'closed');
+  assert.equal(saved.workflow.history.length, 500);
+  assert.deepEqual(saved.workflow.history.slice(0, 499), report.workflow.history);
+  assert.equal(saved.workflow.history.at(-1).kind, 'closed');
+  assert.ok((await fs.stat(filename)).size < REPORT_BYTE_LIMIT);
+  assert.equal((await readState(env)).active[USER_ID], undefined);
+});

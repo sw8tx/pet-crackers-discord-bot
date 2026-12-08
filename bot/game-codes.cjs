@@ -17,8 +17,11 @@ const FORM_TTL = 15 * 60_000;
 const DAY = 86400_000;
 const MAX_ACTIVE = 25;
 const MAX_RECORDS = 1000;
+const MAX_RECORD_BYTES = 8192;
+const INTEGRITY_RECORDS = 25;
+const INTEGRITY_BYTES = 4 * 1024 * 1024;
 const EXTRA_CODES = ['FORM_INVALID', 'FORM_EXPIRED', 'ACTION_FORBIDDEN', 'CODE_DUPLICATE', 'CODE_LIMIT', 'CODE_CAPACITY', 'CODE_CLOSED',
-  'ADMIN_REQUIRED', 'ADMIN_STATE_UNCERTAIN'];
+  'ADMIN_REQUIRED', 'ADMIN_STATE_UNCERTAIN', 'INTEGRITY_CHECK_PENDING'];
 const indexPath = dir => path.join(dir, 'game-codes.json');
 const recordsPath = dir => path.join(dir, 'game-codes', 'items');
 const stateLock = dir => dir + ':game-codes-state';
@@ -48,12 +51,14 @@ function clean(value) {
 function validateState(state) {
   if (!object(state) || state.schema !== 1 || state.version !== VERSION || !snowflake(state.guildId) || !snowflake(state.botId) ||
       !snowflake(state.channelId) || !object(state.records) || !object(state.active) || Object.keys(state.records).length > MAX_RECORDS ||
-      Object.keys(state.active).length > MAX_ACTIVE || (state.scanAfter !== null && !nonce(state.scanAfter))) throw problem('STATE_INVALID');
+      Object.keys(state.active).length > MAX_ACTIVE || (state.scanAfter !== null && !nonce(state.scanAfter)) ||
+      (state.integrityAfter !== undefined && state.integrityAfter !== null && !nonce(state.integrityAfter))) throw problem('STATE_INVALID');
   const codes = new Set();
   for (const [id, meta] of Object.entries(state.records)) {
     if (!nonce(id) || !object(meta) || typeof meta.codeKey !== 'string' || !/^[A-Z0-9_-]{1,40}$/.test(meta.codeKey) || codes.has(meta.codeKey) ||
         !snowflake(meta.hostId) || !timestamp(meta.createdAt) || (meta.expiresAt !== null && (!timestamp(meta.expiresAt) ||
           meta.expiresAt <= meta.createdAt || meta.expiresAt > meta.createdAt + 365 * DAY))) throw problem('STATE_INVALID');
+    if (Object.hasOwn(meta, 'queued') && (typeof meta.queued !== 'boolean' || meta.queued !== (state.active[id] === true))) throw problem('STATE_INVALID');
     codes.add(meta.codeKey);
   }
   for (const [id, value] of Object.entries(state.active)) if (value !== true || !Object.hasOwn(state.records, id)) throw problem('STATE_INVALID');
@@ -80,6 +85,7 @@ function validateRecord(record, id, state) {
   if (record.status === 'withdrawn' && (!timestamp(record.finalizedAt) || !snowflake(record.finalizedBy) || !snowflake(record.finalInteractionId) || !record.withdrawReason.trim())) throw problem('STATE_INVALID');
   const meta = state.records[id];
   if (meta && ['codeKey', 'hostId', 'createdAt', 'expiresAt'].some(key => meta[key] !== record[key])) throw problem('STATE_INVALID');
+  if (meta && !state.active[id] && record.status === 'listed' && !record.unavailable) throw problem('STATE_INVALID');
   return record;
 }
 async function bound(client, dir, allowMissing = false) {
@@ -91,50 +97,102 @@ async function bound(client, dir, allowMissing = false) {
   if (state && (state.guildId !== context.guild.id || state.botId !== context.botId || state.channelId !== context.layout.channelIds.codes)) throw problem('GUILD_BINDING_CONFLICT');
   return { ...context, state };
 }
-async function readRecord(dir, id, state) { return validateRecord(await readJson(recordPath(dir, id), 8192), id, state); }
+async function readRecord(dir, id, state) { return validateRecord(await readJson(recordPath(dir, id), MAX_RECORD_BYTES), id, state); }
 const saveRecord = (dir, record) => writeJson(recordPath(dir, record.nonce), record);
-const metaFor = record => ({ codeKey: record.codeKey, hostId: record.hostId, createdAt: record.createdAt, expiresAt: record.expiresAt });
+const metaFor = (record, queued) => ({ codeKey: record.codeKey, hostId: record.hostId, createdAt: record.createdAt, expiresAt: record.expiresAt, queued });
 async function recordNames(dir) {
-  let entries;
-  try { entries = await fs.readdir(recordsPath(dir), { withFileTypes: true }); }
+  let directory;
+  try { directory = await fs.opendir(recordsPath(dir)); }
   catch (error) { if (error.code === 'ENOENT') return []; throw error; }
-  const names = entries.filter(entry => entry.isFile() && /^[a-f0-9]{24}\.json$/.test(entry.name)).map(entry => entry.name.slice(0, -5));
-  if (names.length > MAX_RECORDS) throw problem('CODE_CAPACITY');
-  return names;
-}
-async function reconcileRecords(dir, state) {
-  let changed = false;
-  for (const id of await recordNames(dir)) {
-    if (Object.hasOwn(state.records, id)) continue;
-    const record = await readRecord(dir, id, state);
-    if (Object.keys(state.records).length >= MAX_RECORDS) throw problem('CODE_CAPACITY');
-    if (Object.values(state.records).some(meta => meta.codeKey === record.codeKey)) throw problem('STATE_INVALID');
-    state.records[id] = metaFor(record);
-    if (!record.unavailable && (record.status === 'listed' || record.renderedRevision !== record.revision || !record.messageId)) {
-      if (Object.keys(state.active).length >= MAX_ACTIVE) throw problem('CODE_LIMIT');
-      state.active[id] = true;
-    }
-    changed = true;
+  const names = []; let entries = 0;
+  for await (const entry of directory) {
+    if (++entries > MAX_RECORDS * 2) throw problem('STATE_INVALID');
+    if (entry.isFile() && /^[a-f0-9]{24}\.json$/.test(entry.name)) names.push(entry.name.slice(0, -5));
+    else if (!entry.isFile() || !/^[a-f0-9]{24}\.json\.[a-f0-9]{24}\.tmp$/.test(entry.name)) throw problem('STATE_INVALID');
+    if (names.length > MAX_RECORDS) throw problem('CODE_CAPACITY');
   }
-  return changed;
+  return names.sort();
+}
+function indexRecord(state, record) {
+  if (Object.keys(state.records).length >= MAX_RECORDS) throw problem('CODE_CAPACITY');
+  if (Object.values(state.records).some(meta => meta.codeKey === record.codeKey)) throw problem('STATE_INVALID');
+  const queued = !record.unavailable && (record.status === 'listed' || record.renderedRevision !== record.revision || !record.messageId);
+  if (queued && Object.keys(state.active).length >= MAX_ACTIVE) throw problem('CODE_LIMIT');
+  state.records[record.nonce] = metaFor(record, queued);
+  if (queued) state.active[record.nonce] = true;
+}
+const uncheckedRecords = state => Object.values(state.records).filter(meta => !Object.hasOwn(meta, 'queued')).length;
+async function assertCreationReady(dir, state) {
+  if (uncheckedRecords(state) || (await recordNames(dir)).some(id => !Object.hasOwn(state.records, id))) throw problem('INTEGRITY_CHECK_PENDING');
+}
+async function auditRecord(dir, id, state, budget) {
+  let file;
+  try {
+    // A normal writer atomically replaces this file. Reading through one open
+    // handle keeps its size and contents from different revisions apart.
+    file = await fs.open(recordPath(dir, id), 'r');
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.size > MAX_RECORD_BYTES) throw problem('STATE_INVALID');
+    if (stat.size > budget.bytes) return null;
+    const source = await file.readFile('utf8');
+    const bytes = Buffer.byteLength(source);
+    if (bytes > MAX_RECORD_BYTES || bytes > budget.bytes) throw problem('STATE_INVALID');
+    const record = validateRecord(JSON.parse(source), id, state);
+    budget.bytes -= bytes; budget.records--;
+    return record;
+  } catch { throw problem('STATE_INVALID'); }
+  finally { if (file) await file.close(); }
+}
+async function auditRecords(dir, state) {
+  // Local work under the state queue only: never wait on a record queue or
+  // Discord here. A concurrently saved terminal result may still be active
+  // until its card is rendered and releaseActive commits the queue change.
+  const names = await recordNames(dir);
+  const orphans = names.filter(id => !Object.hasOwn(state.records, id));
+  const ids = Object.keys(state.records).sort();
+  const ordered = [...ids.filter(id => !state.integrityAfter || id > state.integrityAfter),
+    ...ids.filter(id => state.integrityAfter && id <= state.integrityAfter)];
+  const pending = ordered.filter(id => !Object.hasOwn(state.records[id], 'queued'));
+  const checked = ordered.filter(id => Object.hasOwn(state.records[id], 'queued'));
+  const budget = { records: INTEGRITY_RECORDS, bytes: INTEGRITY_BYTES };
+  let recovered = 0;
+  for (const id of [...orphans, ...pending, ...checked]) {
+    if (!budget.records) break;
+    const record = await auditRecord(dir, id, state, budget);
+    if (!record) break;
+    if (!Object.hasOwn(state.records, id)) { indexRecord(state, record); recovered++; }
+    else {
+      state.records[id].queued = state.active[id] === true;
+      state.integrityAfter = id === ids.at(-1) ? null : id;
+    }
+  }
+  validateState(state);
+  return orphans.length - recovered + uncheckedRecords(state);
 }
 async function initialize(client, dir) {
   return lock(stateLock(dir), async () => {
     const context = await bound(client, dir, true);
     let { state } = context;
     if (!state) {
-      if ((await recordNames(dir)).length) throw problem('STATE_INVALID');
+      if ((await recordNames(dir)).length || await readJson(path.join(dir, 'game-codes-panel.json'), 32768)) throw problem('STATE_INVALID');
       state = { schema: 1, version: VERSION, guildId: context.guild.id, botId: context.botId,
-        channelId: context.layout.channelIds.codes, records: {}, active: {}, scanAfter: null };
+        channelId: context.layout.channelIds.codes, records: {}, active: {}, scanAfter: null, integrityAfter: null };
       await writeJson(indexPath(dir), state);
-    } else if (await reconcileRecords(dir, state)) await writeJson(indexPath(dir), state);
-    return state;
+      return { state, integrityRemaining: 0 };
+    }
+    const integrityRemaining = await auditRecords(dir, state);
+    await writeJson(indexPath(dir), state);
+    return { state, integrityRemaining };
   });
 }
 async function releaseActive(client, dir, id) {
   await lock(stateLock(dir), async () => {
     const { state } = await bound(client, dir);
-    if (state.active[id]) { delete state.active[id]; await writeJson(indexPath(dir), state); }
+    if (!state.records[id]) throw problem('STATE_INVALID');
+    if (state.active[id] || state.records[id].queued !== false) {
+      delete state.active[id]; state.records[id].queued = false;
+      await writeJson(indexPath(dir), state);
+    }
   });
 }
 async function panelBinding(client, dir) {
@@ -269,7 +327,7 @@ async function addCode(dir, interaction, formId, options) {
   const fields = addFields(interaction);
   const source = await panelSource(dir, interaction);
   const initialForm = validateForm(await readJson(formPath(dir, interaction.user.id), 4096), interaction, formId, 'add', options);
-  const existing = await readJson(recordPath(dir, formId), 8192);
+  const existing = await readJson(recordPath(dir, formId), MAX_RECORD_BYTES);
   if (existing) {
     validateRecord(existing, formId, source.state);
     if (existing.hostId !== interaction.user.id || existing.sourceMessageId !== initialForm.sourceMessageId) throw problem('FORM_INVALID');
@@ -287,7 +345,7 @@ async function addCode(dir, interaction, formId, options) {
   const record = await lock(formLock(dir, interaction.user.id), () => lock(stateLock(dir), async () => {
     const { state } = await panelSource(dir, interaction);
     const form = validateForm(await readJson(formPath(dir, interaction.user.id), 4096), interaction, formId, 'add', options);
-    await reconcileRecords(dir, state);
+    if (existing && !state.records[formId]) indexRecord(state, await readRecord(dir, formId, state));
     let record;
     if (state.records[formId]) {
       record = await readRecord(dir, formId, state);
@@ -298,6 +356,7 @@ async function addCode(dir, interaction, formId, options) {
       if (Object.values(state.records).some(meta => meta.codeKey === fields.codeKey)) throw problem('CODE_DUPLICATE');
       if (Object.keys(state.active).length >= MAX_ACTIVE) throw problem('CODE_LIMIT');
       if (Object.keys(state.records).length >= MAX_RECORDS) throw problem('CODE_CAPACITY');
+      await assertCreationReady(dir, state);
       const createdAt = now(options);
       record = { schema: 1, version: VERSION, nonce: formId, guildId: state.guildId, channelId: state.channelId,
         sourceMessageId: form.sourceMessageId, hostId: interaction.user.id, createdInteractionId: interaction.id,
@@ -307,7 +366,7 @@ async function addCode(dir, interaction, formId, options) {
         messageId: null, messageAttempted: false, unavailable: false, revision: 0, renderedRevision: null, renderHash: null };
       validateRecord(record, formId, state);
       await saveRecord(dir, record);
-      state.records[formId] = metaFor(record); state.active[formId] = true;
+      state.records[formId] = metaFor(record, true); state.active[formId] = true;
     }
     await writeJson(indexPath(dir), state);
     form.usedAt = now(options); await writeJson(formPath(dir, interaction.user.id), form);
@@ -410,7 +469,8 @@ async function provisionGameCodes(client, options = {}) {
   return lock(dir + ':game-codes-provision', async () => {
     const result = { status: 'pending', version: VERSION, guildId: null, created: false, updated: false, completed: 0 };
     try {
-      const state = await initialize(client, dir); result.guildId = state.guildId;
+      const { state, integrityRemaining } = await initialize(client, dir); result.guildId = state.guildId;
+      result.integrityRemaining = integrityRemaining;
       const ids = Object.keys(state.active).sort();
       const ordered = [...ids.filter(id => !state.scanAfter || id > state.scanAfter), ...ids.filter(id => state.scanAfter && id <= state.scanAfter)];
       let last = state.scanAfter;
@@ -425,6 +485,7 @@ async function provisionGameCodes(client, options = {}) {
       // Existing records recover independently, even if staff removed the hub.
       try { Object.assign(result, await refreshHub(client, dir, options)); }
       catch (error) { result.code ||= safeCode(error, EXTRA_CODES); }
+      if (integrityRemaining) result.code ||= 'INTEGRITY_CHECK_PENDING';
       result.status = result.code ? 'pending' : 'complete';
     } catch (error) { result.status = 'pending'; result.code ||= safeCode(error, EXTRA_CODES); }
     await writeJson(path.join(dir, 'game-codes-status.json'), { ...result, updatedAt: new Date(now(options)).toISOString() }).catch(() => {});
@@ -485,6 +546,7 @@ async function handleGameCodeInteraction(interaction, options = {}) {
       : code === 'CODE_DUPLICATE' ? 'That code has already been saved. Code names are matched without letter-case differences, including expired and withdrawn listings.'
       : code === 'CODE_LIMIT' ? 'Twenty-five codes are listed or still finishing. Wait for one to expire or withdraw a listing before adding another.'
       : code === 'CODE_CAPACITY' ? 'The retained-code limit has been reached. Existing listings are preserved; please ask the team for help.'
+      : code === 'INTEGRITY_CHECK_PENDING' ? 'Saved code listings are being checked after an update. Existing codes are preserved. Try adding a code again shortly; /server-status shows the check progress.'
       : code === 'CODE_CLOSED' ? 'This listing is already closed or its announced expiry has passed.'
       : code === 'MESSAGE_UNAVAILABLE' ? 'The original code card is unavailable. It will not be recreated automatically.'
       : 'This request could not finish yet. Saved codes are preserved and checked again automatically.';

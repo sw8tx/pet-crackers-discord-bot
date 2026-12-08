@@ -25,10 +25,11 @@ function date(value) {
   return value.slice(0, 19).replace('T', ' ') + ' UTC';
 }
 function featureLine(feature) {
-  const labels = { ready: '✅ Ready', waiting: '🕓 Waiting', attention: '⚠️ Needs attention', unavailable: '❔ Unavailable', disconnected: '🔗 Not connected' };
-  return `**${feature.label}** · ${labels[feature.phase] || labels.unavailable}\n`
+  const labels = { ready: '✅ Ready', configured: '✅ Setup completed', waiting: '🕓 Waiting', attention: '⚠️ Needs attention', unavailable: '❔ Unavailable', disconnected: '🔗 Not connected', stale: '🕓 Check overdue' };
+  const phase = feature.freshness === 'future' ? '🕓 Clock mismatch' : labels[feature.phase] || labels.unavailable;
+  return `**${feature.label}** · ${phase}\n`
     + (feature.help ? feature.help + '\n' : '')
-    + `-# Checked: ${date(feature.checkedAt)}`;
+    + `-# ${feature.phase === 'configured' ? 'Recorded' : 'Checked'}: ${date(feature.checkedAt)}`;
 }
 function controls(nonce, page, emojiIds) {
   return new ActionRowBuilder().addComponents(
@@ -80,10 +81,17 @@ function buildHealthDashboard({ snapshot, nonce, emojiIds = {}, page = 'overview
     + `-# Launcher report: ${date(snapshot.runner?.updatedAt)} · Snapshot: ${date(snapshot.checkedAt)}`;
   const first = snapshot.features.slice(0, 7).map(featureLine).join('\n\n');
   const second = snapshot.features.slice(7, 14).map(featureLine).join('\n\n');
+  const freshness = [
+    snapshot.features.some(feature => feature.freshness === 'overdue')
+      ? 'Overdue reports describe an earlier check, over 5 minutes ago. Current readiness is unverified; automatic checks continue.' : '',
+    snapshot.features.some(feature => feature.freshness === 'future')
+      ? 'Future report times cannot confirm readiness. Check the bot computer’s clock; wait for the next automatic check.' : '',
+  ].filter(Boolean).join('\n');
   return message([
     text(`## ${icon(emojiIds, 'pc_shield', '🛡️')} Server Health`), text(runtime),
     new SeparatorBuilder().setDivider(true), text('### Community setup\n' + first),
     new SeparatorBuilder().setDivider(true), text('### Live systems\n' + second),
+    ...(freshness ? [text(freshness)] : []),
     controls(nonce, 'overview', emojiIds),
     text('-# Administrator view · Only you can see this response. Feature checks are independent of the Discord connection. Refresh is available for 15 minutes; run /server-status for a new view.'),
   ]);

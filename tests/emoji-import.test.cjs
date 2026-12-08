@@ -6,9 +6,10 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { Collection, PermissionsBitField, PermissionFlagsBits: P } = require('../bot/node_modules/discord.js');
+const { Client, GuildEmoji, Collection, PermissionsBitField, PermissionFlagsBits: P } = require('../bot/node_modules/discord.js');
 const manifest = require('../bot/emoji-manifest.json');
 const { provisionEmojis, ASSET_ROOT } = require('../bot/emoji-import.cjs');
+const { LAYOUT, LAYOUT_VERSION } = require('../bot/server-layout.cjs');
 
 const GUILD_ID = '100000000000000001';
 const OTHER_GUILD_ID = '100000000000000002';
@@ -29,9 +30,17 @@ function makeGuild({ id = GUILD_ID, permissionBits = [P.CreateGuildExpressions] 
     roles: { cache: new Collection() },
     fetchCount: 0,
   };
+  const everyone = { id, guild, permissions: new PermissionsBitField() };
+  const botRole = { id: '310000000000000001', guild, permissions: new PermissionsBitField(permissionBits) };
+  me.guild = guild; me._roles = [botRole.id];
+  Object.defineProperty(me, 'permissions', { get: () => new PermissionsBitField(everyone.permissions.bitfield | botRole.permissions.bitfield),
+    set: value => { botRole.permissions = new PermissionsBitField(value); } });
+  guild.roles.everyone = everyone;
+  guild.roles.cache.set(id, everyone); guild.roles.cache.set(botRole.id, botRole);
+  guild.roles.fetch = async () => new Collection(guild.roles.cache);
   function addExisting({ id: emojiId, name, authorId = BOT_ID, animated = false, managed = false }) {
     const emoji = {
-      id: emojiId || (++nextId).toString(), name, animated, managed, available: true,
+      id: emojiId || (++nextId).toString(), guild, name, animated, managed, available: true,
       author: authorId ? { id: authorId } : null,
       roles: { cache: new Collection() },
       edit() { throw new Error('Emoji import must not edit existing emoji.'); },
@@ -108,6 +117,7 @@ async function environment(t, options = {}) {
     Object.defineProperty(response, 'url', { value: address });
     return response;
   };
+  if (options.withLayout !== false) await saveLayoutBinding(env, guild.id);
   return env;
 }
 
@@ -182,13 +192,15 @@ test('uses the saved layout guild even when the bot belongs to more than one gui
   assert.equal(other.mutations.length, 0);
 });
 
-test('multiple unbound guilds and Manage Expressions without Create Expressions make no mutations', async t => {
-  const env = await environment(t);
+test('missing layout binding and Manage Expressions without Create Expressions make no mutations', async t => {
+  const env = await environment(t, { withLayout: false });
   const other = makeGuild({ id: OTHER_GUILD_ID });
   env.client = makeClient([env.guild, other]);
-  assert.equal((await run(env)).code, 'GUILD_SELECTION_REQUIRED');
+  assert.equal((await run(env)).code, 'LAYOUT_PENDING');
   assert.equal(env.guild.mutations.length + other.mutations.length, 0);
+  await assert.rejects(fs.stat(path.join(env.dataDir, 'emoji-import.json')), { code: 'ENOENT' });
   env.client = makeClient([env.guild]);
+  await saveLayoutBinding(env, GUILD_ID);
   env.guild.members.me.permissions = new PermissionsBitField([P.ManageGuildExpressions]);
   assert.equal((await run(env)).code, 'MISSING_PERMISSIONS');
   assert.equal(env.guild.mutations.length, 0);
@@ -301,4 +313,218 @@ test('a rejected rate-limited create ends the attempt without a loop of further 
   assert.equal(result.code, 'EMOJI_RATE_LIMITED');
   assert.equal(env.guild.mutations.length, 1);
   assert.equal(env.guild.emojis.cache.size, 0);
+  assert.equal((await readState(env)).pendingCreate, null);
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal(env.guild.emojis.cache.size, 25);
+});
+
+test('an unknown absent emoji POST is never repeated and a late appearance resumes the remaining pack', async t => {
+  const env = await environment(t); const create = env.guild.emojis.create;
+  let attempts = 0; let requested;
+  env.guild.emojis.create = async options => {
+    if (++attempts === 1) { requested = options; throw Object.assign(new Error('Unknown outcome'), { code: 'ECONNRESET' }); }
+    return create(options);
+  };
+  assert.equal((await run(env)).status, 'pending');
+  assert.equal((await readState(env)).pendingCreate, manifest.emojis[0].name);
+  assert.equal((await run(env)).code, 'EMOJI_CREATE_UNCERTAIN');
+  assert.equal(attempts, 1);
+  const late = env.guild.addExisting({ name: requested.name });
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal((await readState(env)).items[requested.name].id, late.id);
+  assert.equal((await readState(env)).pendingCreate, null);
+  assert.equal(attempts, 25);
+  assert.equal(env.guild.emojis.cache.size, 25);
+});
+
+test('an emoji name collision introduced during asset download stops uploads without changing the foreign emoji', async t => {
+  const env = await environment(t); const download = env.fetchImpl; let added;
+  env.fetchImpl = async (...args) => {
+    const response = await download(...args);
+    added ||= env.guild.addExisting({ name: manifest.emojis[0].name, authorId: OTHER_USER_ID });
+    return response;
+  };
+  assert.equal((await run(env)).code, 'EMOJI_NAME_CONFLICT');
+  assert.equal(env.guild.mutations.length, 0);
+  assert.equal(env.guild.emojis.cache.size, 1);
+  assert.equal(env.guild.emojis.cache.get(added.id), added);
+});
+
+test('malformed emoji-create responses never bind unrelated IDs or allow another blind upload', async t => {
+  for (const invalid of ['wrong-name', 'foreign-guild', 'foreign-author', 'duplicate-id', 'missing-fields']) {
+    const env = await environment(t);
+    const existing = env.guild.addExisting({ name: 'unrelated', authorId: OTHER_USER_ID });
+    let attempts = 0;
+    env.guild.emojis.create = async options => {
+      attempts++;
+      const value = { id: '400000000000000099', guild: env.guild, name: options.name, author: { id: BOT_ID },
+        managed: false, animated: false, roles: { cache: new Collection() } };
+      if (invalid === 'wrong-name') value.name = 'other_name';
+      if (invalid === 'foreign-guild') value.guild = { id: OTHER_GUILD_ID };
+      if (invalid === 'foreign-author') value.author.id = OTHER_USER_ID;
+      if (invalid === 'duplicate-id') value.id = existing.id;
+      return invalid === 'missing-fields' ? { id: value.id } : value;
+    };
+    assert.equal((await run(env)).code, 'EMOJI_STATE_UNCERTAIN', invalid);
+    assert.equal(Object.keys((await readState(env)).items).length, 0, invalid);
+    assert.equal((await run(env)).code, 'EMOJI_CREATE_UNCERTAIN', invalid);
+    assert.equal(attempts, 1, invalid);
+  }
+});
+
+test('an emoji import waits for a real layout binding without blocking a fresh setup', async t => {
+  const env = await environment(t, { withLayout: false });
+  assert.equal((await run(env)).code, 'LAYOUT_PENDING');
+  await assert.rejects(fs.stat(path.join(env.dataDir, 'emoji-import.json')), { code: 'ENOENT' });
+  assert.equal(env.downloads.length, 0);
+  await saveLayoutBinding(env, GUILD_ID);
+  assert.equal((await run(env)).status, 'complete');
+});
+
+test('actual SDK emoji provenance and nullable optional fields remain compatible with pack creation', async t => {
+  const env = await environment(t); const client = new Client({ intents: [] });
+  client.user = client.users._add({ id: BOT_ID, bot: true, username: 'Pet Crackers', discriminator: '0', avatar: null });
+  client.guilds.cache.set(GUILD_ID, env.guild); env.client = client; env.guild.client = client;
+  const create = env.guild.emojis.create;
+  env.guild.emojis.create = async options => {
+    const original = await create(options);
+    const emoji = new GuildEmoji(client, { id: original.id, name: original.name,
+      user: { id: BOT_ID, bot: true, username: 'Pet Crackers', discriminator: '0', avatar: null }, roles: [] }, env.guild);
+    assert.equal(emoji.managed, null); assert.equal(emoji.available, null); assert.equal(emoji.animated, null);
+    env.guild.emojis.cache.set(emoji.id, emoji); return emoji;
+  };
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal(env.guild.emojis.cache.size, 25);
+  assert.ok([...env.guild.emojis.cache.values()].every(emoji => emoji instanceof GuildEmoji && emoji.author.id === BOT_ID));
+});
+
+test('malformed authoritative emoji lists cannot authorize uploads or partial false bindings', async t => {
+  for (const invalid of ['null', 'bad-entry', 'wrong-key', 'foreign-guild']) {
+    const env = await environment(t);
+    const emoji = env.guild.addExisting({ name: manifest.emojis[0].name });
+    if (invalid === 'foreign-guild') emoji.guild = { id: OTHER_GUILD_ID };
+    env.guild.emojis.fetch = async () => invalid === 'null' ? null
+      : new Collection([[invalid === 'wrong-key' ? '400000000000000099' : emoji.id, invalid === 'bad-entry' ? null : emoji]]);
+    assert.equal((await run(env)).code, 'EMOJI_STATE_UNCERTAIN', invalid);
+    assert.equal(env.guild.mutations.length, 0, invalid);
+    assert.equal(env.downloads.length, 0, invalid);
+    assert.deepEqual((await readState(env)).items, {}, invalid);
+  }
+});
+
+test('concurrent icon starts serialize and server failures retain their uncertain create intent', async t => {
+  const env = await environment(t);
+  const results = await Promise.all([run(env), run(env)]);
+  assert.ok(results.every(result => result.status === 'complete'));
+  assert.equal(env.guild.mutations.length, 25); assert.equal(env.downloads.length, 25);
+  const failed = await environment(t); let attempts = 0;
+  failed.guild.emojis.create = async () => { attempts++; throw Object.assign(new Error('Server failure'), { status: 503 }); };
+  assert.equal((await run(failed)).status, 'pending');
+  assert.equal((await run(failed)).code, 'EMOJI_CREATE_UNCERTAIN');
+  assert.equal(attempts, 1);
+});
+
+test('damaged pending emoji-create evidence is preserved without downloads or writes', async t => {
+  for (const invalid of ['unknown-name', 'already-bound', 'completed-pending']) {
+    const env = await environment(t);
+    const state = { schema: 1, guildId: GUILD_ID, version: manifest.version, items: {}, completedVersion: null,
+      pendingCreate: manifest.emojis[0].name };
+    if (invalid === 'unknown-name') state.pendingCreate = 'not_an_icon';
+    if (invalid === 'already-bound') state.items[manifest.emojis[0].name] = { id: '400000000000000001', sha256: manifest.emojis[0].sha256 };
+    if (invalid === 'completed-pending') {
+      state.completedVersion = manifest.version;
+      for (const [index, spec] of manifest.emojis.entries()) state.items[spec.name] = { id: (400000000000000001n + BigInt(index)).toString(), sha256: spec.sha256 };
+    }
+    const bytes = JSON.stringify(state); const file = path.join(env.dataDir, 'emoji-import.json');
+    await fs.writeFile(file, bytes);
+    assert.equal((await run(env)).code, 'STATE_INVALID', invalid);
+    assert.equal(await fs.readFile(file, 'utf8'), bytes, invalid);
+    assert.equal(env.downloads.length, 0, invalid); assert.equal(env.guild.mutations.length, 0, invalid);
+  }
+});
+
+test('invalid pending layout creation cannot authorize a new icon import', async t => {
+  for (const invalid of ['unknown-kind', 'unknown-category', 'category-parent', 'category-bound',
+    'unknown-channel', 'missing-parent', 'wrong-parent', 'channel-bound', 'completed-pending', 'array', 'string']) {
+    const env = await environment(t);
+    const layout = { schema: 1, guildId: GUILD_ID, categoryIds: {}, channelIds: {}, completedVersion: null,
+      pendingCreate: { kind: 'category', key: 'start', parentId: null } };
+    if (invalid === 'unknown-kind') layout.pendingCreate.kind = 'not-a-valid-kind';
+    if (invalid === 'unknown-category') layout.pendingCreate.key = 'unknown';
+    if (invalid === 'category-parent') layout.pendingCreate.parentId = '200000000000000001';
+    if (invalid === 'category-bound') layout.categoryIds.start = '200000000000000001';
+    if (['unknown-channel', 'missing-parent', 'wrong-parent', 'channel-bound'].includes(invalid)) {
+      layout.pendingCreate = { kind: 'channel', key: 'welcome', parentId: '200000000000000001' };
+      if (invalid !== 'missing-parent') layout.categoryIds.start = '200000000000000001';
+      if (invalid === 'unknown-channel') layout.pendingCreate.key = 'unknown';
+      if (invalid === 'wrong-parent') layout.pendingCreate.parentId = '200000000000000002';
+      if (invalid === 'channel-bound') layout.channelIds.welcome = '200000000000000002';
+    }
+    if (invalid === 'completed-pending') {
+      let id = 200000000000000000n;
+      for (const category of LAYOUT) {
+        layout.categoryIds[category.key] = (++id).toString();
+        for (const channel of category.channels) layout.channelIds[channel.key] = (++id).toString();
+      }
+      layout.completedVersion = LAYOUT_VERSION;
+    }
+    if (invalid === 'array') layout.pendingCreate = [];
+    if (invalid === 'string') layout.pendingCreate = 'start';
+    const filename = path.join(env.dataDir, 'server-layout.json'); const bytes = JSON.stringify(layout);
+    await fs.writeFile(filename, bytes);
+    assert.equal((await run(env)).code, 'STATE_INVALID', invalid);
+    assert.equal(await fs.readFile(filename, 'utf8'), bytes, invalid);
+    await assert.rejects(fs.stat(path.join(env.dataDir, 'emoji-import.json')), { code: 'ENOENT' });
+    assert.equal(env.guild.mutations.length, 0, invalid); assert.equal(env.downloads.length, 0, invalid);
+  }
+});
+
+test('valid pending layout creation retains its guild binding while independent icon setup proceeds', async t => {
+  for (const kind of ['category', 'channel']) {
+    const env = await environment(t);
+    const layout = { schema: 1, guildId: GUILD_ID, categoryIds: {}, channelIds: {}, completedVersion: null,
+      pendingCreate: { kind, key: kind === 'category' ? 'start' : 'welcome', parentId: kind === 'category' ? null : '200000000000000001' } };
+    if (kind === 'channel') layout.categoryIds.start = '200000000000000001';
+    const filename = path.join(env.dataDir, 'server-layout.json'); const bytes = JSON.stringify(layout);
+    await fs.writeFile(filename, bytes);
+    assert.equal((await run(env)).status, 'complete', kind);
+    assert.equal(await fs.readFile(filename, 'utf8'), bytes, kind);
+    assert.equal(env.guild.mutations.length, 25, kind);
+  }
+});
+
+test('actual SDK creator permission revocation during downloads stops the first upload after a fresh role read', async t => {
+  const env = await environment(t); const client = new Client({ intents: [] }); const botRoleId = '310000000000000001';
+  client.user = client.users._add({ id: BOT_ID, bot: true, username: 'Pet Crackers', discriminator: '0', avatar: null });
+  let allowed = true;
+  const roles = () => [{ id: GUILD_ID, name: '@everyone', permissions: '0', position: 0, managed: false },
+    { id: botRoleId, name: 'Bot', permissions: allowed ? String(P.CreateGuildExpressions) : '0', position: 1, managed: true }];
+  const guild = client.guilds._add({ id: GUILD_ID, name: 'Pet Crackers', owner_id: OTHER_USER_ID,
+    roles: roles(), channels: [], emojis: [], features: [], members: [], unavailable: false, premium_tier: 0,
+    verification_level: 0, explicit_content_filter: 0, default_message_notifications: 0 });
+  const requested = [];
+  client.rest.get = async route => {
+    requested.push(route);
+    if (route === '/guilds/' + GUILD_ID + '/roles') return roles();
+    if (route === '/guilds/' + GUILD_ID + '/members/' + BOT_ID) return {
+      user: { id: BOT_ID, bot: true, username: 'Pet Crackers', discriminator: '0', avatar: null },
+      roles: [botRoleId], joined_at: '2026-01-01T00:00:00Z', deaf: false, mute: false,
+    };
+    if (route === '/guilds/' + GUILD_ID + '/emojis') return [];
+    assert.fail('Unexpected read: ' + route);
+  };
+  client.rest.post = async () => assert.fail('Revoked creator permission must stop the upload.');
+  const fetchImpl = env.fetchImpl;
+  env.fetchImpl = async (...args) => {
+    const response = await fetchImpl(...args);
+    if (env.downloads.length === 25) allowed = false;
+    return response;
+  };
+  env.guild = guild; env.client = client;
+  assert.equal((await run(env)).code, 'MISSING_PERMISSIONS');
+  assert.equal(env.downloads.length, 25);
+  assert.equal(requested.filter(route => route.endsWith('/roles')).length, 2);
+  assert.equal(guild.roles.cache.get(botRoleId).permissions.has(P.CreateGuildExpressions), false);
+  assert.deepEqual((await readState(env)).items, {});
+  assert.equal((await readState(env)).pendingCreate, null);
 });

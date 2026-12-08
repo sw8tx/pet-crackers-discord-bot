@@ -26,8 +26,11 @@ const MAX_ACTIVE = 10;
 const MAX_RECORDS = 1000;
 const MAX_ENTRIES = 10000;
 const MAX_RECORD_BYTES = 2 * 1024 * 1024;
+const INTEGRITY_RECORDS = 25;
+const INTEGRITY_BYTES = 4 * 1024 * 1024;
 const EXTRA_CODES = ['FORM_INVALID', 'FORM_EXPIRED', 'ACTION_FORBIDDEN', 'GIVEAWAY_CLOSED',
-  'GIVEAWAY_LIMIT', 'GIVEAWAY_CAPACITY', 'GIVEAWAY_COOLDOWN', 'DRAW_INVALID', 'ADMIN_REQUIRED', 'ADMIN_STATE_UNCERTAIN'];
+  'GIVEAWAY_LIMIT', 'GIVEAWAY_CAPACITY', 'GIVEAWAY_COOLDOWN', 'DRAW_INVALID', 'ADMIN_REQUIRED', 'ADMIN_STATE_UNCERTAIN',
+  'INTEGRITY_CHECK_PENDING'];
 const indexPath = dir => path.join(dir, 'giveaways.json');
 const recordsPath = dir => path.join(dir, 'giveaways', 'items');
 const stateLock = dir => dir + ':giveaways-state';
@@ -70,9 +73,11 @@ function validateState(state) {
   if (!object(state) || state.schema !== 1 || state.version !== VERSION ||
       !snowflake(state.guildId) || !snowflake(state.channelId) || !object(state.records) || !object(state.active) ||
       Object.keys(state.records).length > MAX_RECORDS || Object.keys(state.active).length > MAX_ACTIVE ||
-      (state.scanAfter !== null && !nonce(state.scanAfter))) throw problem('STATE_INVALID');
+      (state.scanAfter !== null && !nonce(state.scanAfter)) ||
+      (state.integrityAfter !== undefined && state.integrityAfter !== null && !nonce(state.integrityAfter))) throw problem('STATE_INVALID');
   for (const [id, meta] of Object.entries(state.records)) {
     if (!nonce(id) || !object(meta) || !snowflake(meta.hostId) || !timestamp(meta.createdAt) || !timestamp(meta.endsAt)) throw problem('STATE_INVALID');
+    if (Object.hasOwn(meta, 'queued') && (typeof meta.queued !== 'boolean' || meta.queued !== (state.active[id] === true))) throw problem('STATE_INVALID');
   }
   for (const [id, value] of Object.entries(state.active)) if (value !== true || !Object.hasOwn(state.records, id)) throw problem('STATE_INVALID');
   return state;
@@ -109,6 +114,7 @@ function validateRecord(record, id, state) {
   if (record.status === 'cancelled' && (record.winners.length || !record.cancelReason.trim())) throw problem('STATE_INVALID');
   const meta = state.records[id];
   if (meta && (meta.hostId !== record.hostId || meta.createdAt !== record.createdAt || meta.endsAt !== record.endsAt)) throw problem('STATE_INVALID');
+  if (meta && !state.active[id] && record.status === 'open' && !record.unavailable) throw problem('STATE_INVALID');
   return record;
 }
 async function bound(client, dir, allowMissing = false) {
@@ -126,45 +132,100 @@ async function readRecord(dir, id, state) {
 }
 const saveRecord = (dir, record) => writeJson(recordPath(dir, record.nonce), record);
 async function recordNames(dir) {
-  let entries;
-  try { entries = await fs.readdir(recordsPath(dir), { withFileTypes: true }); }
+  let directory;
+  try { directory = await fs.opendir(recordsPath(dir)); }
   catch (error) { if (error.code === 'ENOENT') return []; throw error; }
-  const names = entries.filter(entry => entry.isFile() && /^[a-f0-9]{24}\.json$/.test(entry.name)).map(entry => entry.name.slice(0, -5));
-  if (names.length > MAX_RECORDS) throw problem('GIVEAWAY_CAPACITY');
-  return names;
-}
-async function reconcileRecords(dir, state) {
-  let changed = false;
-  for (const id of await recordNames(dir)) {
-    if (Object.hasOwn(state.records, id)) continue;
-    const record = await readRecord(dir, id, state);
-    if (Object.keys(state.records).length >= MAX_RECORDS) throw problem('GIVEAWAY_CAPACITY');
-    state.records[id] = { hostId: record.hostId, createdAt: record.createdAt, endsAt: record.endsAt };
-    if (!record.unavailable && (record.status === 'open' || needsRender(record))) {
-      if (Object.keys(state.active).length >= MAX_ACTIVE) throw problem('GIVEAWAY_LIMIT');
-      state.active[id] = true;
-    }
-    changed = true;
+  const names = []; let entries = 0;
+  for await (const entry of directory) {
+    if (++entries > MAX_RECORDS * 2) throw problem('STATE_INVALID');
+    if (entry.isFile() && /^[a-f0-9]{24}\.json$/.test(entry.name)) names.push(entry.name.slice(0, -5));
+    else if (!entry.isFile() || !/^[a-f0-9]{24}\.json\.[a-f0-9]{24}\.tmp$/.test(entry.name)) throw problem('STATE_INVALID');
+    if (names.length > MAX_RECORDS) throw problem('GIVEAWAY_CAPACITY');
   }
-  return changed;
+  return names.sort();
+}
+function indexRecord(state, record) {
+  if (Object.keys(state.records).length >= MAX_RECORDS) throw problem('GIVEAWAY_CAPACITY');
+  const queued = !record.unavailable && (record.status === 'open' || !!needsRender(record));
+  if (queued && Object.keys(state.active).length >= MAX_ACTIVE) throw problem('GIVEAWAY_LIMIT');
+  state.records[record.nonce] = { hostId: record.hostId, createdAt: record.createdAt, endsAt: record.endsAt, queued };
+  if (queued) state.active[record.nonce] = true;
+}
+const uncheckedRecords = state => Object.values(state.records).filter(meta => !Object.hasOwn(meta, 'queued')).length;
+async function assertCreationReady(dir, state) {
+  if (uncheckedRecords(state) || (await recordNames(dir)).some(id => !Object.hasOwn(state.records, id))) throw problem('INTEGRITY_CHECK_PENDING');
+}
+async function auditRecord(dir, id, state, budget) {
+  let file;
+  try {
+    // Keep the same opened file across stat/read: normal writers atomically
+    // replace the path, so a concurrent terminal transition stays coherent.
+    file = await fs.open(recordPath(dir, id), 'r');
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.size > MAX_RECORD_BYTES) throw problem('STATE_INVALID');
+    if (stat.size > budget.bytes) return null;
+    const source = await file.readFile('utf8');
+    const bytes = Buffer.byteLength(source);
+    if (bytes > MAX_RECORD_BYTES || bytes > budget.bytes) throw problem('STATE_INVALID');
+    const record = validateRecord(JSON.parse(source), id, state);
+    budget.bytes -= bytes; budget.records--;
+    return record;
+  } catch { throw problem('STATE_INVALID'); }
+  finally { if (file) await file.close(); }
+}
+async function auditRecords(dir, state) {
+  // The state queue is held, but this pass never acquires a record queue or
+  // calls Discord. Record-first terminal writes remain valid while their
+  // queue reservation waits for releaseActive. Legacy evidence goes first;
+  // subsequent passes keep checking archived files through the saved cursor.
+  const names = await recordNames(dir);
+  const orphans = names.filter(id => !Object.hasOwn(state.records, id));
+  const ids = Object.keys(state.records).sort();
+  const ordered = [...ids.filter(id => !state.integrityAfter || id > state.integrityAfter),
+    ...ids.filter(id => state.integrityAfter && id <= state.integrityAfter)];
+  const pending = ordered.filter(id => !Object.hasOwn(state.records[id], 'queued'));
+  const checked = ordered.filter(id => Object.hasOwn(state.records[id], 'queued'));
+  const budget = { records: INTEGRITY_RECORDS, bytes: INTEGRITY_BYTES };
+  let recovered = 0;
+  for (const id of [...orphans, ...pending, ...checked]) {
+    if (!budget.records) break;
+    const record = await auditRecord(dir, id, state, budget);
+    if (!record) break;
+    if (!Object.hasOwn(state.records, id)) { indexRecord(state, record); recovered++; }
+    else {
+      state.records[id].queued = state.active[id] === true;
+      state.integrityAfter = id === ids.at(-1) ? null : id;
+    }
+  }
+  // No write occurs until the entire selected batch passes. A contradictory
+  // existing index is never repaired by inventing an active reservation.
+  validateState(state);
+  return orphans.length - recovered + uncheckedRecords(state);
 }
 async function initialize(client, dir) {
   return lock(stateLock(dir), async () => {
     const context = await bound(client, dir, true);
     let { state } = context;
     if (!state) {
-      if ((await recordNames(dir)).length) throw problem('STATE_INVALID');
+      if ((await recordNames(dir)).length || await readJson(path.join(dir, 'giveaways-panel.json'), 32768)) throw problem('STATE_INVALID');
       state = { schema: 1, version: VERSION, guildId: context.guild.id, channelId: context.layout.channelIds.giveaways,
-        records: {}, active: {}, scanAfter: null };
+        records: {}, active: {}, scanAfter: null, integrityAfter: null };
       await writeJson(indexPath(dir), state);
-    } else if (await reconcileRecords(dir, state)) await writeJson(indexPath(dir), state);
-    return state;
+      return { state, integrityRemaining: 0 };
+    }
+    const integrityRemaining = await auditRecords(dir, state);
+    await writeJson(indexPath(dir), state);
+    return { state, integrityRemaining };
   });
 }
 async function releaseActive(dir, client, id) {
   await lock(stateLock(dir), async () => {
     const { state } = await bound(client, dir);
-    if (state.active[id]) { delete state.active[id]; await writeJson(indexPath(dir), state); }
+    if (!state.records[id]) throw problem('STATE_INVALID');
+    if (state.active[id] || state.records[id].queued !== false) {
+      delete state.active[id]; state.records[id].queued = false;
+      await writeJson(indexPath(dir), state);
+    }
   });
 }
 async function panelBinding(client, dir) {
@@ -260,7 +321,7 @@ async function createGiveaway(dir, interaction, formId, options) {
     const { state } = await panelSource(dir, interaction);
     const form = validateForm(await readJson(formPath(dir, interaction.user.id), 4096), interaction, formId, options);
     if (form.kind !== 'create') throw problem('FORM_INVALID');
-    await reconcileRecords(dir, state);
+    if (existing && !state.records[formId]) indexRecord(state, await readRecord(dir, formId, state));
     let record;
     if (state.records[formId]) {
       record = await readRecord(dir, formId, state);
@@ -269,6 +330,7 @@ async function createGiveaway(dir, interaction, formId, options) {
       if (existing) throw problem('STATE_INVALID');
       if (Object.keys(state.active).length >= MAX_ACTIVE) throw problem('GIVEAWAY_LIMIT');
       if (Object.keys(state.records).length >= MAX_RECORDS) throw problem('GIVEAWAY_CAPACITY');
+      await assertCreationReady(dir, state);
       if (Object.values(state.records).some(meta => meta.hostId === interaction.user.id && meta.createdAt + CREATE_COOLDOWN > now(options))) throw problem('GIVEAWAY_COOLDOWN');
       const createdAt = now(options);
       record = { schema: 1, version: VERSION, nonce: formId, guildId: state.guildId, channelId: state.channelId,
@@ -278,7 +340,7 @@ async function createGiveaway(dir, interaction, formId, options) {
         messageId: null, messageAttempted: false, unavailable: false, revision: 0, renderedRevision: null, renderHash: null, uiVersion: null };
       validateRecord(record, formId, state);
       await saveRecord(dir, record);
-      state.records[formId] = { hostId: record.hostId, createdAt, endsAt: record.endsAt };
+      state.records[formId] = { hostId: record.hostId, createdAt, endsAt: record.endsAt, queued: true };
       state.active[formId] = true;
     }
     await writeJson(indexPath(dir), state);
@@ -515,7 +577,8 @@ async function provisionGiveaways(client, options = {}) {
   return lock(dir + ':giveaways-provision', async () => {
     const result = { status: 'pending', version: VERSION, guildId: null, created: false, updated: false, completed: 0 };
     try {
-      const state = await initialize(client, dir);
+      const { state, integrityRemaining } = await initialize(client, dir);
+      result.integrityRemaining = integrityRemaining;
       options = { ...options, emojiIds: await readEmojiIds(dir, client.guilds.cache.get(state.guildId)) };
       result.guildId = state.guildId;
       try {
@@ -545,6 +608,7 @@ async function provisionGiveaways(client, options = {}) {
         current.scanAfter = last;
         await writeJson(indexPath(dir), current);
       });
+      if (integrityRemaining) result.code ||= 'INTEGRITY_CHECK_PENDING';
       result.status = result.code ? 'pending' : 'complete';
     } catch (error) { result.status = 'pending'; result.code ||= safeCode(error, EXTRA_CODES); }
     await writeJson(path.join(dir, 'giveaways-status.json'), { ...result, updatedAt: new Date(now(options)).toISOString() }).catch(() => {});
@@ -618,6 +682,7 @@ async function handleGiveawayInteraction(interaction, options = {}) {
       : code === 'GIVEAWAY_COOLDOWN' ? 'Please wait one minute between creating giveaways.'
       : code === 'GIVEAWAY_LIMIT' ? 'Ten giveaways are already open or finishing. Wait for one to complete before creating another.'
       : code === 'GIVEAWAY_CAPACITY' ? 'This giveaway system has reached its current capacity. Please ask the team for help.'
+      : code === 'INTEGRITY_CHECK_PENDING' ? 'Saved giveaways are being checked after an update. Existing entries and results are preserved. Try creating again shortly; /server-status shows the check progress.'
       : code === 'MESSAGE_UNAVAILABLE' ? 'The original giveaway message is unavailable. It will not be posted again automatically.'
       : 'This action could not finish yet. Saved entries and results are preserved and will be checked again automatically.';
     if (!interaction.replied) await answer(interaction, text).catch(() => {});
