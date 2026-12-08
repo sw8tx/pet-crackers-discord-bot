@@ -265,6 +265,39 @@ async function deliver(client, dir, row, context, receipt, save, emojiIds, asser
   }
   return true;
 }
+// A one-time announcements message has no general feature provisioner.
+// Refresh only the exact old bot-owned Coming Soon card created by this module;
+// never create another message or alter a staff-edited announcement.
+async function refreshAnnouncement(client, dir, context, row, item) {
+  if (!row.announcement || !item?.done || !snowflake(item.newId)) throw problem('STATE_INVALID');
+  const channel = await destination(client, dir, row, context);
+  const message = await channel.messages.fetch({ message: item.newId, force: true, cache: false });
+  if (!message || message.id !== item.newId || message.author?.id !== context.botId ||
+      message.webhookId || message.webhook_id) throw problem('MESSAGE_CONFLICT');
+  const components = (message.components || []).map(component =>
+    typeof component?.toJSON === 'function' ? component.toJSON() : component);
+  const payload = await content(row, { ...context, guild: { ...context.guild, client } }, dir, {});
+  const desired = payload.components;
+  if (components.length !== 3 || components[0]?.type !== 10 || components[1]?.type !== 12 ||
+      components[2]?.type !== 10 || components[0].content !== desired[0].content ||
+      components[2].content !== desired[2].content ||
+      components[1]?.items?.length !== 1 || typeof components[1].items[0]?.media?.url !== 'string') {
+    throw problem('MESSAGE_CONFLICT');
+  }
+  const oldUrl = components[1].items[0].media.url;
+  const newUrl = desired[1].items[0].media.url;
+  if (oldUrl === newUrl) return false;
+  const permitted = new Set([
+    'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-v3/game-status.webp',
+    'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-1/game-status.webp',
+  ]);
+  if (!permitted.has(oldUrl)) throw problem('MESSAGE_CONFLICT');
+  const sameChannel = await destination(client, dir, row, context);
+  if (sameChannel.id !== channel.id) throw problem('GUILD_BINDING_CONFLICT');
+  const updated = await message.edit(payload);
+  if (!updated || updated.id !== item.newId || updated.author?.id !== context.botId) throw problem('MESSAGE_CONFLICT');
+  return true;
+}
 async function repostPanels(client, options = {}) {
   const dir = dataDirectory(options);
   return lock(dir + ':repost-panels', async () => {
@@ -282,7 +315,13 @@ async function repostPanels(client, options = {}) {
     let newlySent = 0;
     let pending = 0;
     for (const row of LIST) {
-      if (receipt.items[row.name]?.done) continue;
+      if (receipt.items[row.name]?.done) {
+        if (row.announcement) {
+          try { await refreshAnnouncement(client, dir, context, row, receipt.items[row.name]); }
+          catch { pending++; }
+        }
+        continue;
+      }
       try {
         if (options.assertCanPost) options.assertCanPost();
         if (await deliver(client, dir, row, context, receipt, save, emojiIds, options.assertCanPost)) newlySent++;
