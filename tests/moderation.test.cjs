@@ -8,7 +8,7 @@ const ownerId='900000000000000004',trapId='900000000000000005';
 function fixture({administrator=false,dmFails=false,lostBan=false,existing=null}={}){
   let at=1800000000000,ban=existing,saved=[];
   const calls=[],r=makeRecord({author:{id:userId},id:'900000000000000006',channelId:trapId},at);
-  const guild={id:guildId,ownerId};
+  const guild={id:guildId,ownerId,roles:{fetch:async()=>new Map([[guildId,{}]])}};
   const m={id:userId,guild,user:{id:userId,bot:false},permissions:{has:()=>administrator},roles:{highest:{}},
     bannable:true,send:async()=>{calls.push('dm');if(dmFails)throw Error('DM blocked');}};
   guild.members={fetch:async()=>m,fetchMe:async()=>({id:botId,permissions:{has:bit=>bit===P.BanMembers},

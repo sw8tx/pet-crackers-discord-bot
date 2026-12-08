@@ -1006,3 +1006,69 @@ test('missing native-rule permissions do not block honeypot review and explicit 
   assert.equal((await run(env)).mentionProtection, 'active');
   assert.equal(env.mutations.filter(x => x.kind === 'automod.create').length, 2);
 });
+
+
+test('automatic honeypot uses durable state, private audit, DM and exact owned temporary ban; purge registers without overwriting existing commands', async t => {
+  const { provisionModeration, TEN_MINUTES } = require('../bot/moderation.cjs');
+  const env = await environment(t);
+  const guard = await read(env);
+  const log = env.guild.channels.cache.get(guard.channels.log);
+  const actions = [], bans = new Map(), commands = new Collection();
+  env.guild.commands = {
+    async fetch() { return new Collection(commands); },
+    async create(spec) {
+      const command = { ...spec, id: (++env.nextId).toString(), applicationId: BOT, guildId: GUILD,
+        defaultMemberPermissions: new PermissionsBitField(spec.defaultMemberPermissions) };
+      commands.set(command.id, command); return command;
+    },
+  };
+  const oldFetch = env.guild.members.fetch;
+  env.guild.members.fetch = async options => {
+    const member = await oldFetch(options);
+    member.bannable = true;
+    member.send = async payload => { assert.match(payload.content,/10 minutes/); actions.push('dm'); };
+    return member;
+  };
+  env.guild.bans = {
+    async fetch({user}) {
+      if(!bans.has(user))throw Object.assign(Error('Unknown ban'),{code:10026,status:404});
+      return bans.get(user);
+    },
+    async create(user,options) {
+      const saved = JSON.parse(await fs.readFile(path.join(env.dataDir,'moderation-state.json'),'utf8'));
+      assert.equal(saved.cases[user].stage,'attempted');
+      assert.equal(options.deleteMessageSeconds,0);
+      assert.equal(saved.cases[user].until,env.clock+TEN_MINUTES);
+      assert.equal(log.messages.cache.size,1,'Private audit intent must precede ban.');
+      bans.set(user,{user:{id:user},reason:options.reason});
+      actions.push('ban');
+    },
+    async remove(user) { bans.delete(user); actions.push('unban'); },
+  };
+  log.send = async payload => {
+    assert.equal(payload.enforceNonce,true);
+    assert.deepEqual(payload.allowedMentions.parse,[]);
+    const message = { id:(++env.nextId).toString(), author:{id:BOT}, guildId:GUILD, channelId:log.id,
+      content:payload.content, async edit(next){this.content=next.content;return this;} };
+    log.messages.cache.set(message.id,message);return message;
+  };
+  assert.equal((await provisionModeration(env.client,opt(env))).status,'complete');
+  assert.equal(commands.size,1);
+  assert.equal([...commands.values()][0].name,'purge');
+  const message = {id:(++env.nextId).toString(),client:env.client,guildId:GUILD,channelId:guard.channels.trap,
+    author:{id:USER,bot:false},type:MessageType.Default,createdTimestamp:env.clock};
+  Object.defineProperty(message,'content',{get(){assert.fail('Private message content must not be copied');}});
+  assert.equal((await handleGuardMessage(message,{...opt(env),autoModeration:true})).logged,true);
+  assert.deepEqual(actions,['dm','ban']);
+  assert.ok(bans.has(USER));
+  assert.match([...log.messages.cache.values()][0].content,/temporary ban confirmed/);
+  await handleGuardMessage(message,{...opt(env),autoModeration:true});
+  assert.deepEqual(actions,['dm','ban'],'A replay must not repeat the DM or ban.');
+  env.clock+=TEN_MINUTES;
+  assert.equal((await provisionModeration(env.client,opt(env))).status,'complete');
+  assert.deepEqual(actions,['dm','ban','unban']);
+  assert.equal(bans.has(USER),false);
+  assert.match([...log.messages.cache.values()][0].content,/rejoin permitted/);
+  assert.equal(log.messages.cache.size,1);
+  assert.equal(commands.size,1);
+});

@@ -36,7 +36,7 @@ function validateState(s, ctx) {
   for (const [id,r] of Object.entries(s.cases)) {
     if (!snowflake(id) || !object(r) || r.userId !== id || !nonce(r.nonce) || !snowflake(r.trapId) ||
         !snowflake(r.messageId) || !time(r.createdAt) || (!ACTIVE.has(r.stage) && !FINAL.has(r.stage)) ||
-        !DMS.has(r.dm) || (r.until !== null && (!time(r.until) || r.until < r.createdAt ||
+        !DMS.has(r.dm) || (r.checkedAt !== null && !time(r.checkedAt)) || (r.until !== null && (!time(r.until) || r.until < r.createdAt ||
           r.until > r.createdAt + STALE + TEN_MINUTES + 5000)) ||
         (['attempted','active','releasing','released'].includes(r.stage) && r.until === null) ||
         (r.stage === 'queued' && r.until !== null) || !nullableId(r.logId) ||
@@ -74,6 +74,9 @@ async function fetchHuman(guild,id) {
   return m;
 }
 async function eligibleMember(guild,botId,id) {
+  // Refresh role definitions before using the member's permission getter.
+  const roles=await guild.roles.fetch();
+  if(!roles||typeof roles.has!=='function'||!roles.has(guild.id))throw problem('ROLE_STATE_UNCERTAIN');
   const m=await fetchHuman(guild,id);
   if(id===guild.ownerId || id===botId || m.permissions.has(P.Administrator)) throw problem('MEMBER_EXEMPT');
   const bot=await guild.members.fetchMe({force:true});
@@ -85,7 +88,7 @@ async function eligibleMember(guild,botId,id) {
 function makeRecord(message,at) {
   return {nonce:crypto.randomBytes(12).toString('hex'),userId:message.author.id,messageId:message.id,
     trapId:message.channelId,createdAt:at,until:null,stage:'queued',dm:'pending',logId:null,
-    logAttempted:false,logKey:null,error:null};
+    logAttempted:false,logKey:null,error:null,checkedAt:null};
 }
 const logKey=r=>[r.stage,r.dm,r.until,r.error].join('|');
 function caseText(ctx,r) {
@@ -223,6 +226,9 @@ async function checkCase(client,dir,ctx,s,r,options){
        clock()>r.createdAt+STALE))r.stage='cancelled';
     r.error=c;await save();ok=false;
   }
+  // Save the last check before the optional audit edit. This also rotates
+  // cases that keep failing, so an unavailable log cannot starve expiry work.
+  r.checkedAt=clock();await save();
   try{await updateCaseLog(client,dir,ctx,r,save);}catch{ok=false;}
   return ok;
 }
@@ -261,7 +267,7 @@ function commandMatches(c,ctx){
   const o=c?.options?.[0];
   return snowflake(c?.id)&&c.applicationId===ctx.botId&&c.guildId===ctx.guild.id&&c.name===COMMAND.name&&
     c.type===COMMAND.type&&c.description===COMMAND.description&&c.defaultMemberPermissions?.bitfield===P.Administrator&&
-    c.nsfw===false&&c.options.length===1&&o?.name==='amount'&&o.type===ApplicationCommandOptionType.Integer&&
+    (c.nsfw??false)===false&&c.options.length===1&&o?.name==='amount'&&o.type===ApplicationCommandOptionType.Integer&&
     o.required===true&&o.minValue===1&&o.maxValue===100;
 }
 async function registerPurge(ctx,s,save){
@@ -280,9 +286,12 @@ async function provisionModeration(client,options={}){
     const result={status:'pending'};
     try{
       const ctx=await loadLayout(client,dir),s=await loadState(dir,ctx),at=now(options);
+      const priority=r=>r.stage==='releasing'||(['active','attempted'].includes(r.stage)&&r.until<=at)?0:
+        r.stage==='attempted'?1:r.stage==='queued'?2:3;
       const work=Object.values(s.cases).filter(r=>r.stage==='queued'||r.stage==='attempted'||r.stage==='releasing'||
         (r.stage==='active'&&r.until<=at)||r.logKey!==logKey(r))
-        .sort((a,b)=>(a.until||a.createdAt)-(b.until||b.createdAt)).slice(0,10);
+        .sort((a,b)=>priority(a)-priority(b)||(a.checkedAt??0)-(b.checkedAt??0)||
+          (a.until??a.createdAt)-(b.until??b.createdAt)).slice(0,10);
       // Recover expiry even when the log or trap is unavailable.
       for(const r of work)if(!await checkCase(client,dir,ctx,s,r,options))result.code||=r.error||'AUDIT_PENDING';
       try{await registerPurge(ctx,s,()=>writeJson(statePath(dir),s));}catch(e){result.code||=code(e);}
@@ -338,12 +347,18 @@ async function handlePurgeInteraction(interaction,options={}){
        audit.webhookId||audit.channelId===channel.id)throw problem('AUDIT_DELIVERY_UNCERTAIN');
     channel=await purgeChannel(interaction,dir,ctx);
     if(channel.id!==interaction.channelId)throw problem('GUILD_BINDING_CONFLICT');
-    authority.assertCurrent();dispatched=true;
-    let count;
-    if(candidates.length===1){await channel.messages.delete(candidates[0].id);count=1;}
-    else{
-      const deleted=await channel.bulkDelete(candidates.map(m=>m.id),true);count=deleted?.size;
-      if(!Number.isInteger(count)||count<0||count>candidates.length)throw problem('PURGE_RESULT_UNCERTAIN');
+    // A pin or manual deletion during the audit write must remain protected.
+    const selected=new Set(candidates.map(m=>m.id));
+    const fresh=await channel.messages.fetch({limit:100,cache:false});
+    const current=selectPurgeCandidates(fresh.values(),100,ctx.botId,now(options)).filter(m=>selected.has(m.id));
+    channel=await purgeChannel(interaction,dir,ctx);
+    if(channel.id!==interaction.channelId)throw problem('GUILD_BINDING_CONFLICT');
+    authority.assertCurrent();
+    let count=0;
+    if(current.length===1){dispatched=true;await channel.messages.delete(current[0].id);count=1;}
+    else if(current.length>1){
+      dispatched=true;const deleted=await channel.bulkDelete(current.map(m=>m.id),true);count=deleted?.size;
+      if(!Number.isInteger(count)||count<0||count>current.length)throw problem('PURGE_RESULT_UNCERTAIN');
     }
     completed=true;
     const g=await getGuardModerationContext(interaction.client,{dataDir:dir});
