@@ -54,6 +54,9 @@ def fitted(label,max_w,max_h,initial=135,outline=9):
 def write(d,text,x,y,face,stroke=0,align="center",fill=None,outline=None):
     if fill is None:fill=rgb("white")
     if outline is None:outline=rgb("red")
+    if stroke >= 7:
+        d.text((px(x+3),px(y+5)),text,font=face,anchor="mm",align=align,
+               fill=rgb("shadow"),stroke_width=px(stroke+2),stroke_fill=rgb("shadow"))
     d.text((px(x),px(y)),text,font=face,anchor="mm",align=align,fill=fill,stroke_width=px(stroke),stroke_fill=outline)
 def logo(im):
     d=ImageDraw.Draw(im)
@@ -222,11 +225,11 @@ def title(im,name):
     words=breaks.get(name,[text])
     if len(words)==1:
       f=fitted(text,720,192,initial=132)
-      write(d,text,808,325,f,8)
+      write(d,text,808,305,f,17)
     else:
       for i,w in enumerate(words):
-        f=fitted(w,725,114,initial=99,outline=7)
-        write(d,w,807,277+i*122,f,7)
+        f=fitted(w,725,105,initial=92,outline=13)
+        write(d,w,807,264+i*110,f,13)
 def render(name):
     im=canvas();logo(im)
     icon=icon_image(name)
