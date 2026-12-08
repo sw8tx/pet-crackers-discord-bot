@@ -87,7 +87,7 @@ function buildMemberProfile({ userId, progress = null, roles = null, rulesReadAt
   }
   const i = (name, fallback) => icon(emojiIds, name, fallback);
   const number = value => value.toLocaleString('en-US');
-  const parts = [text('## ' + i('pc_paw', '🐾') + ' Your Community Profile'), brandedBanner('member-hub'), text(`<@${userId}>`)];
+  const parts = [text('## ' + i('pc_paw', '🐾') + ' Your Community Profile'), brandedBanner('profile'), text(`<@${userId}>`)];
   if (progress === null) parts.push(text(`${i('pc_star', '⭐')} **Community XP**\nYour saved progress is unavailable right now. Try My Profile or **/rank** again shortly.`));
   else {
     const filled = Math.floor(progress.levelProgressPercent / 10);
