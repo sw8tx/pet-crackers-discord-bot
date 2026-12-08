@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
-const { ChannelType, Collection, ComponentType, MessageFlags, MessageFlagsBitField, PermissionsBitField,
+const { Client, Message, ChannelType, Collection, ComponentType, MessageFlags, MessageFlagsBitField, PermissionsBitField,
   PermissionFlagsBits: P, createComponentBuilder } = require('../bot/node_modules/discord.js');
 const { HUB_IDS: IDS, ROLE_SPECS, SELECTABLE, buildMemberHub, buildRolePicker, buildMemberStatus,
   buildMemberProfile, buildServerGuide, buildIconGuide } = require('../bot/member-hub-content.cjs');
@@ -133,6 +133,7 @@ async function environment(t) {
   };
   channel.messages.fetch = async query => {
     env.fetches++;
+    await env.beforeMessageFetch?.(query);
     if (query.message) {
       if (!messages.has(query.message)) throw Object.assign(new Error('Unknown Message'), { code: 10008, status: 404 });
       return messages.get(query.message);
@@ -610,6 +611,140 @@ test('a deleted public hub does not block a previously consented role-change ret
   assert.equal(env.sends, 1);
   assert.equal(env.channel.messages.cache.size, 0);
   assert.equal(env.creates.length, 8);
+});
+
+test('a deleted public hub cannot authorize a new picker, role preference or rules acknowledgement', async t => {
+  for (const kind of ['picker', 'preferences', 'rules']) {
+    const env = await environment(t); await run(env);
+    const form = kind === 'preferences' ? await picker(env) : null;
+    const event = interaction(env, form?.customId || (kind === 'rules' ? IDS.rules : IDS.roles),
+      form ? { message: form.message, values: ['pc'] } : {});
+    const before = await fs.readFile(statePath(env), 'utf8');
+    env.channel.messages.cache.clear();
+    await handle(env, event);
+    assert.equal(env.mutations.length, 0, kind);
+    assert.equal(await fs.readFile(statePath(env), 'utf8'), before, 'A stale source cannot save new consent.');
+    assert.equal(env.sends, 1, 'An interaction must not recreate the deleted panel.');
+    assert.equal(components(event.calls.at(-1).payload).some(item => item.type === ComponentType.StringSelect), false);
+    if (form) assert.equal(JSON.parse(await fs.readFile(path.join(env.dataDir, 'member-hub', 'forms', USER + '.json'), 'utf8')).usedAt, null);
+  }
+});
+
+test('new hub consent checks public visibility after the exact source message read', async t => {
+  for (const kind of ['preferences', 'rules']) {
+    const env = await environment(t); await run(env);
+    const form = kind === 'preferences' ? await picker(env) : null;
+    const before = await fs.readFile(statePath(env), 'utf8');
+    const event = interaction(env, form?.customId || IDS.rules, form ? { message: form.message, values: ['pc'] } : {});
+    let changed = false;
+    env.beforeMessageFetch = async query => {
+      if (!query.message) return;
+      changed = true; env.private = true;
+    };
+    await handle(env, event);
+    assert.equal(changed, true, 'New consent must check the actual saved source message.');
+    assert.equal(env.mutations.length, 0, kind);
+    assert.equal(await fs.readFile(statePath(env), 'utf8'), before, 'Source privacy changed before the consent commit.');
+  }
+});
+
+test('a role menu that expires during source verification cannot commit new preferences', async t => {
+  const env = await environment(t); await run(env);
+  const form = await picker(env);
+  const before = await fs.readFile(statePath(env), 'utf8');
+  let expired = false;
+  env.beforeMessageFetch = async query => {
+    if (!query.message) return;
+    expired = true; env.clock += 15 * 60_000;
+  };
+  const event = interaction(env, form.customId, { message: form.message, values: ['pc'] });
+  await handle(env, event);
+  assert.equal(expired, true);
+  assert.equal(env.mutations.length, 0);
+  assert.equal(await fs.readFile(statePath(env), 'utf8'), before);
+  assert.match(content(event.calls.at(-1).payload), /expired|fresh|again/i);
+});
+
+test('new role consent revalidates the persisted form and panel after remote checks', async t => {
+  for (const kind of ['nonce', 'userId', 'guildId', 'channelId', 'sourceMessageId', 'usedAt', 'panel']) {
+    const env = await environment(t); await run(env);
+    const form = await picker(env);
+    const before = await fs.readFile(statePath(env), 'utf8');
+    const filename = path.join(env.dataDir, kind === 'panel' ? 'member-hub-panel.json' : path.join('member-hub', 'forms', USER + '.json'));
+    let replaced;
+    env.beforeMessageFetch = async query => {
+      if (!query.message || replaced) return;
+      const current = JSON.parse(await fs.readFile(filename, 'utf8'));
+      if (kind === 'panel') current.messageId = '500000000000000099';
+      else if (kind === 'nonce') current.nonce = 'f'.repeat(24);
+      else if (kind === 'usedAt') current.usedAt = env.clock;
+      else current[kind] = '900000000000000099';
+      replaced = JSON.stringify(current);
+      await fs.writeFile(filename, replaced);
+    };
+    const event = interaction(env, form.customId, { message: form.message, values: ['pc'] });
+    await handle(env, event);
+    assert.ok(replaced, kind);
+    assert.equal(env.mutations.length, 0, kind);
+    assert.equal(await fs.readFile(statePath(env), 'utf8'), before, kind);
+    assert.equal(await fs.readFile(filename, 'utf8'), replaced, 'An invalidated form or binding is not overwritten.');
+  }
+});
+
+test('rules acknowledgement revalidates its saved source binding before accepting consent', async t => {
+  const env = await environment(t); await run(env);
+  const before = await fs.readFile(statePath(env), 'utf8');
+  const filename = path.join(env.dataDir, 'member-hub-panel.json');
+  let changed = false;
+  env.beforeMessageFetch = async query => {
+    if (!query.message || changed) return;
+    changed = true;
+    const panel = JSON.parse(await fs.readFile(filename, 'utf8'));
+    panel.messageId = '500000000000000099';
+    await fs.writeFile(filename, JSON.stringify(panel));
+  };
+  await handle(env, interaction(env, IDS.rules));
+  assert.equal(changed, true);
+  assert.equal(env.mutations.length, 0);
+  assert.equal(await fs.readFile(statePath(env), 'utf8'), before);
+});
+
+test('an uncertain source read leaves new consent unconsumed and a later explicit retry remains usable', async t => {
+  const env = await environment(t); await run(env);
+  const form = await picker(env);
+  const before = await fs.readFile(statePath(env), 'utf8');
+  const filename = path.join(env.dataDir, 'member-hub', 'forms', USER + '.json');
+  let reads = 0;
+  env.beforeMessageFetch = async query => {
+    if (!query.message) return;
+    reads++;
+    throw Object.assign(new Error('Lost read response'), { code: 'ECONNRESET' });
+  };
+  await handle(env, interaction(env, form.customId, { message: form.message, values: ['pc'] }));
+  assert.equal(reads, 1);
+  assert.equal(env.mutations.length, 0);
+  assert.equal(await fs.readFile(statePath(env), 'utf8'), before);
+  assert.equal(JSON.parse(await fs.readFile(filename, 'utf8')).usedAt, null);
+  env.beforeMessageFetch = null;
+  await handle(env, interaction(env, form.customId, { message: form.message, values: ['pc'] }));
+  assert.deepEqual((await readState(env)).members[USER].selection, ['pc']);
+  assert.equal(env.mutations.length, 1);
+});
+
+test('fresh source checks preserve real SDK private reply ownership and reject another application', async t => {
+  const sdk = new Client({ intents: [] });
+  for (const foreign of [false, true]) {
+    const env = await environment(t); await run(env);
+    const form = await picker(env);
+    const message = new Message(sdk, { id: form.message.id, channel_id: CHANNEL, guild_id: GUILD,
+      author: { id: BOT, bot: true, username: 'Pet Crackers', discriminator: '0' },
+      webhook_id: BOT, application_id: foreign ? OTHER : BOT,
+      flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral, components: form.message.components });
+    await handle(env, interaction(env, form.customId, { message, values: ['pc'] }));
+    assert.equal(env.mutations.length, foreign ? 0 : 1);
+    if (!foreign) assert.deepEqual((await readState(env)).members[USER].selection, ['pc']);
+    else assert.equal((await readState(env)).members[USER], undefined);
+  }
 });
 
 test('permission, hierarchy or channel-overwrite changes after opening a menu block member mutations', async t => {

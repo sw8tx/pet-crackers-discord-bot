@@ -15,7 +15,7 @@ const CODES = new Set(['INVALID_POINTER', 'INVALID_BUNDLE', 'RELEASE_ROOT_INVALI
   'RELEASE_SYMLINK', 'RELEASE_FILE_INVALID', 'RELEASE_TOO_LARGE', 'RELEASE_CHANGED_DURING_CHECK',
   'RELEASE_SIZE_MISMATCH', 'RELEASE_HASH_MISMATCH', 'RELEASE_VERSION_MISMATCH', 'RELEASE_BOOTSTRAP_MISMATCH',
   'RELEASE_SOURCE_SET_MISMATCH', 'RELEASE_SOURCE_MISMATCH', 'RELEASE_SOURCE_INVALID',
-  'RELEASE_DEPENDENCIES_MISMATCH', 'RELEASE_USAGE_INVALID']);
+  'RELEASE_DEPENDENCIES_MISMATCH', 'RELEASE_METADATA_INVALID', 'RELEASE_METADATA_MISMATCH', 'RELEASE_USAGE_INVALID']);
 function failure(code) { return Object.assign(new Error(code), { code }); }
 function object(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
 function sameFile(left, right) {
@@ -127,6 +127,22 @@ function dependencyConsistency(bundle) {
     }
   }
 }
+function metadataConsistency(bundle) {
+  const file = bundle.files.find(item => item.path === 'release-info.json');
+  // Historical packages predate both the loader and metadata. Once the loader
+  // is present, removing its identity from source and bundle is not compatible.
+  if (!file) {
+    if (bundle.files.some(item => item.path === 'release-info.cjs')) throw failure('RELEASE_METADATA_INVALID');
+    return;
+  }
+  if (Buffer.byteLength(file.content, 'utf8') > 1024) throw failure('RELEASE_METADATA_INVALID');
+  const value = json(Buffer.from(file.content, 'utf8'), 'RELEASE_METADATA_INVALID');
+  if (!object(value) || Object.keys(value).length !== 2 || value.schema !== 1 ||
+      typeof value.version !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value.version)) {
+    throw failure('RELEASE_METADATA_INVALID');
+  }
+  if (value.version !== bundle.version) throw failure('RELEASE_METADATA_MISMATCH');
+}
 async function verifyRelease(root = DEFAULT_ROOT) {
   try {
     if (typeof root !== 'string' || !root) throw failure('RELEASE_ROOT_INVALID');
@@ -140,6 +156,7 @@ async function verifyRelease(root = DEFAULT_ROOT) {
     if (sha256(bytes) !== pointer.sha256) throw failure('RELEASE_HASH_MISMATCH');
     const bundle = validateBundle(json(bytes, 'INVALID_BUNDLE'));
     if (bundle.version !== pointer.version) throw failure('RELEASE_VERSION_MISMATCH');
+    metadataConsistency(bundle);
     const bootstrap = await readBounded(path.join(root, 'bootstrap.json'), MAX_BUNDLE_BYTES, snapshots);
     if (!bootstrap.equals(bytes)) throw failure('RELEASE_BOOTSTRAP_MISMATCH');
     const sources = await sourceFiles(path.join(root, 'bot'), snapshots);

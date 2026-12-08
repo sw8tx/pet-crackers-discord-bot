@@ -4,6 +4,20 @@ Status: **🐾 Playing Pet Crackers**
 
 Dieses Projekt verbindet den Bot mit einem automatischen Updater. Der Discord-Token wird einmal auf deinem Windows-PC hinterlegt und bleibt bei Code-Updates erhalten. Für Updates ist kein GitHub-Token erforderlich.
 
+## Bewerbungen, laufende Version und sichere Bestätigungen · 2026.12.08.7
+
+- **Bewerbungen bearbeiten:** Das Team kann Tester- und Creator-Bewerbungen mit **Claim** übernehmen, die eigene Zuständigkeit freigeben und mit **Request Info** Rückfragen stellen. Bewerber können über **Add Details** antworten. **Application History** zeigt die ursprüngliche Bewerbung, gespeicherte Rückfragen, Antworten, Zuständigkeiten und die Entscheidung in einer privaten blätterbaren Ansicht. Bestehende Bewerbungsnachrichten werden im selben Kanal aktualisiert.
+- **Aktuelle Zugriffsrechte:** Neue Bewerbungsentscheidungen, Rückfragen und private Verlaufsanzeigen prüfen Administratorrechte und den privaten Kanal bis unmittelbar vor dem Speichern oder Anzeigen. Beobachtete Rollenentzüge, Mitgliedschaftsänderungen und Kanaländerungen während langsamer Abrufe stoppen die neue Aktion. Bereits angenommene Entscheidungen bleiben wiederherstellbar.
+- **Support-Verlauf:** Verlorene Antworten beim Blättern führen nicht mehr zum Überspringen einer Seite. Bestehende Verlaufsansichten bleiben nutzbar. Neue Support-Aktionen und private Ausgaben beachten außerdem zwischenzeitlich beobachtete Rechteentzüge; die eigene History bleibt mit reinen Leserechten erreichbar.
+- **Tatsächlich laufende Version:** `/server-status` liest die Versionsnummer aus dem gestarteten Bot-Paket. Sie bleibt auch während eines Launcher-Übergangs sichtbar; ein abweichender Launcher-Bericht wird verständlich gekennzeichnet. Ältere Pakete ohne eingebettete Versionsangabe bleiben unterstützt.
+- **Vorschläge:** Neue Stimmen und Team-Reviews prüfen ihre aktuelle Quelle bis zum Speichern. Verlorene Erfolgsantworten ersetzen einen bereits gespeicherten Vote oder Review nicht mehr durch eine irreführende Fehlermeldung.
+- **Giveaways und Spielcodes:** Neue Aktionen und öffentliche Aktualisierungen prüfen den Zielkanal nach späten Nachrichten- und Dateizugriffen erneut. Ein während der Veröffentlichung abgelaufener Vorgang erhält keine verspätete aktive Karte. Gespeicherte Auslosungen, exakte Code-Schreibweisen und unklare Versandversuche bleiben erhalten.
+- **Member Hub:** Neue Rollenwahlen und Regelbestätigungen benötigen die aktuelle ursprüngliche Hub-Nachricht. Alte oder während der Prüfung abgelaufene Formulare verändern keine Zustimmung. Bereits gespeicherte Rollenaufträge werden weiter bearbeitet.
+- **XP-Aufträge:** Fehlende oder manuell geänderte Rang-Befehle blockieren die Wiederaufnahme bereits verdienter Level-Rollen nicht mehr. Gespeicherte Level-Bindungen verwenden überall dieselbe strenge Prüfung; beschädigte Erstellmarkierungen lösen keine Rollenzuweisung aus.
+- **Spätere Spielverbindung:** Der Statistikbereich prüft seinen aktuellen öffentlichen Kanal auch nach dem letzten Nachrichtenabruf. Eine verlorene Bestätigungsantwort macht eine bereits erfolgreich gespeicherte Verbindung nicht nachträglich zu einem Fehler. Ohne echtes Spiel bleibt **Coming Soon** bestehen.
+
+Alle Bot-Funktionen kommen über das normale automatische Update. Tokens, manuelle Einstellungen, ursprüngliche Bewerbungen, bestehende Nachrichten und Anhänge bleiben erhalten.
+
 ## Setup-Diagnose und zuverlässige Rollenaufträge · 2026.12.08.5
 
 - **Setup Checks:** `/server-status` hat eine zusätzliche private Administrator-Ansicht für die vier Kategorien, zwölf Kanäle, sieben Level-Rollen und 25 Custom-Emojis. Sie unterscheidet gespeicherte, aktuell gefundene und erfolgreich geprüfte Ressourcen. Fehlende Belege bleiben als unbekannt erkennbar. Manuelle Namen, Berechtigungen und gelöschte Ressourcen werden nicht automatisch repariert.

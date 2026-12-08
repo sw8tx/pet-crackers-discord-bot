@@ -1,0 +1,278 @@
+diff --git a/bot/applications.cjs b/bot/applications.cjs
+--- a/bot/applications.cjs
++++ b/bot/applications.cjs
+@@ -9,7 +9,7 @@
+ const { ChannelType, MessageFlags, OverwriteType, PermissionFlagsBits: P } = require('discord.js');
+ const {
+   dataDirectory, readJson, writeJson, lock, problem, safeCode, snowflake, nonce, object, now,
+-  loadLayout, isOwnedMessage, isOwnedInteractionReply, ensurePublicPanel,
++  loadLayout, getPublicChannel, isOwnedMessage, isOwnedInteractionReply, ensurePublicPanel,
+ } = require('./community-core.cjs');
+ const {
+   APPLICATION_TICKET_UI_VERSION, APPLICATION_HISTORY_LIMIT, APPLICATION_RECORD_MAX_BYTES,
+@@ -35,7 +35,7 @@
+   'CHANNEL_CREATE_UNCERTAIN', 'CATEGORY_NAME_CONFLICT', 'CATEGORY_CREATE_UNCERTAIN', 'ROLE_STATE_UNCERTAIN',
+   'ROLE_NAME_CONFLICT', 'ROLE_CREATE_UNCERTAIN', 'SAVED_ROLE_UNAVAILABLE', 'ROLE_HIERARCHY', 'ROLE_ACCESS_CONFLICT', 'ROLE_GRANT_PENDING', 'MEMBER_UNAVAILABLE',
+   'ADMIN_REQUIRED', 'ADMIN_STATE_UNCERTAIN', 'APPLICATION_HISTORY_LIMIT', 'APPLICATION_RECORD_CAPACITY',
+-  'APPLICATION_CLAIM_CONFLICT', 'APPLICATION_VIEW_INVALID'];
++  'APPLICATION_CLAIM_CONFLICT', 'APPLICATION_VIEW_INVALID', 'APPLICATION_SOURCE_UNAVAILABLE'];
+ const finalStatus = status => ['approved', 'declined'].includes(status);
+ const recordPath = (dir, id) => {
+   if (!nonce(id)) throw problem('STATE_INVALID');
+@@ -639,16 +639,92 @@
+   }
+   return values;
+ }
++function publicSourceRoles(roles, guildId) {
++  if (!roles || typeof roles.entries !== 'function' || !Number.isSafeInteger(roles.size) || roles.size < 1 || roles.size > 1000 ||
++      !roles.has?.(guildId)) throw problem('APPLICATION_SOURCE_UNAVAILABLE');
++  const rows = [];
++  for (const [id, role] of roles) {
++    if (!snowflake(id) || role?.id !== id || role.guild?.id !== guildId || typeof role.permissions?.bitfield !== 'bigint' ||
++        role.permissions.bitfield < 0n) throw problem('APPLICATION_SOURCE_UNAVAILABLE');
++    rows.push([id, role.guild.id, String(role.permissions.bitfield)]);
++  }
++  return JSON.stringify(rows.sort(([left], [right]) => left.localeCompare(right)));
++}
++function publicSourceMember(member, guildId, botId) {
++  if (member?.id !== botId || (member.guild && member.guild.id !== guildId) ||
++      (member.user && (member.user.id !== botId || member.user.bot !== true)) ||
++      typeof member.permissions?.bitfield !== 'bigint' || member.permissions.bitfield < 0n || typeof member.permissions.has !== 'function') throw problem('APPLICATION_SOURCE_UNAVAILABLE');
++  return JSON.stringify([member.id, member.guild?.id, member.user?.id, member.user?.bot, String(member.permissions.bitfield),
++    member._roles === undefined ? null : [...member._roles].sort(),
++    member.roles?.cache?.keys ? [...member.roles.cache.keys()].sort() : null]);
++}
++async function verifyNewApplicationSource(dir, interaction, initial) {
++  const { state, guild, botId } = initial;
++  const channelCache = guild.channels.cache;
++  try {
++    // Permission getters use SDK role definitions. Refresh those and the bot's
++    // membership first, and reject definitions left in cache but absent from
++    // the complete response. Consent itself needs no management permissions.
++    const roles = await guild.roles.fetch();
++    const roleSignature = publicSourceRoles(roles, guild.id);
++    if (publicSourceRoles(guild.roles.cache, guild.id) !== roleSignature) throw problem('APPLICATION_SOURCE_UNAVAILABLE');
++    const me = await guild.members.fetchMe({ force: true });
++    const memberSignature = publicSourceMember(me, guild.id, botId);
++    const first = await getPublicChannel(interaction.client, dir, 'support');
++    if (first.guild !== guild || first.channel.id !== state.channelId || first.botId !== botId) throw problem('APPLICATION_SOURCE_UNAVAILABLE');
++    const messageCache = first.channel.messages?.cache;
++    // Cache this forced, fresh source read so a subsequent SDK MessageDelete
++    // can invalidate it while the final local form/record checks are awaited.
++    const message = await first.channel.messages.fetch({ message: state.messageId, force: true, cache: true });
++    const current = await getPublicChannel(interaction.client, dir, 'support');
++    const assertChannel = channel => {
++      if (!channel || channel.id !== state.channelId || channel.guildId !== state.guildId ||
++          ![ChannelType.GuildText, ChannelType.GuildAnnouncement].includes(channel.type) || channel.viewable === false ||
++          (BigInt(channel.flags?.bitfield || 0) & (1n << 17n)) ||
++          !channel.permissionsFor(guild.roles.everyone)?.has(P.ViewChannel) ||
++          ![P.ViewChannel, P.ReadMessageHistory, P.SendMessages].every(bit => channel.permissionsFor(current.me)?.has(bit))) throw problem('APPLICATION_SOURCE_UNAVAILABLE');
++    };
++    const assertMessage = value => {
++      if (value?.id !== state.messageId || value.guildId !== state.guildId || value.channelId !== state.channelId ||
++          !isOwnedMessage(value, botId, PANEL_IDS)) throw problem('APPLICATION_SOURCE_UNAVAILABLE');
++    };
++    const assertCurrent = () => {
++      try {
++        if (current.guild !== guild || current.botId !== botId || guild.available === false ||
++            interaction.client.guilds.cache.get(state.guildId) !== guild || interaction.client.user.id !== botId ||
++            current.me !== me || guild.members.me !== me || publicSourceMember(me, guild.id, botId) !== memberSignature ||
++            publicSourceRoles(roles, guild.id) !== roleSignature || publicSourceRoles(guild.roles.cache, guild.id) !== roleSignature ||
++            guild.channels.cache !== channelCache || !channelCache?.has?.(state.channelId) ||
++            current.channel.messages?.cache !== messageCache || !messageCache?.has?.(state.messageId)) throw problem('APPLICATION_SOURCE_UNAVAILABLE');
++        assertChannel(first.channel); assertChannel(current.channel); assertChannel(channelCache.get(state.channelId));
++        assertMessage(message); assertMessage(messageCache.get(state.messageId));
++      } catch { throw problem('APPLICATION_SOURCE_UNAVAILABLE'); }
++    };
++    assertCurrent();
++    return assertCurrent;
++  } catch (error) {
++    if (['STATE_INVALID', 'GUILD_BINDING_CONFLICT', 'LAYOUT_PENDING'].includes(error?.code)) throw error;
++    throw problem('APPLICATION_SOURCE_UNAVAILABLE');
++  }
++}
+ async function submitApplication(dir, interaction, id, options) {
++  const initial = await bound(dir, interaction.client);
++  const initialForm = formFor(initial.state, interaction, id, options);
++  if (!FIELDS[initialForm.kind]) throw problem('FORM_INVALID');
++  verifyPublic(interaction, initial.state, initial.botId);
++  const fields = formFields(interaction, initialForm.kind);
++  // Source REST stays outside the local modal/index queue. A second form can
++  // supersede this receipt while Discord is slow; acceptance rechecks it below.
++  const assertSource = await verifyNewApplicationSource(dir, interaction, initial);
+   await updateState(dir, interaction.client, async (state, { botId }) => {
+     const form = formFor(state, interaction, id, options);
+-    if (!FIELDS[form.kind]) throw problem('FORM_INVALID');
++    if (form.kind !== initialForm.kind) throw problem('FORM_INVALID');
+     verifyPublic(interaction, state, botId);
+     const key = slot(form.userId, form.kind);
+     if (state.active[key]) throw problem('APPLICATION_ALREADY_PENDING');
+     if (Object.keys(state.active).length >= 500 || (!state.latest[key] && Object.keys(state.latest).length >= 10000)) throw problem('APPLICATION_LIMIT');
+-    const fields = formFields(interaction, form.kind);
+     const prior = await readJson(recordPath(dir, id), APPLICATION_RECORD_MAX_BYTES);
++    assertSource();
+     if (prior) {
+       const saved = validateRecord(prior, id, state);
+       if (saved.userId !== form.userId || saved.kind !== form.kind || saved.status !== 'preparing' ||
+@@ -657,6 +733,11 @@
+       userId: form.userId, kind: form.kind, fields, createdAt: now(options), status: 'preparing', channelId: null,
+       messageId: null, channelAttempted: false, messageAttempted: false, decision: null, roleGrantedAt: null,
+       workflow: newApplicationWorkflow(now(options)) });
++    // Record persistence alone is not consent. If a known source change or
++    // expiration arrives during that write, keep the unaccepted record/form
++    // intact and make no active reservation or Discord mutation.
++    formFor(state, interaction, id, options);
++    assertSource();
+     // The form consumption and active-slot reservation are one atomic write.
+     // No Discord mutation happens before both the form and index are durable.
+     state.active[key] = id;
+@@ -1072,6 +1153,7 @@
+       APPLICATION_HISTORY_LIMIT: 'This application’s recorded activity is full. Its history remains available and an administrator can still approve or decline.',
+       APPLICATION_RECORD_CAPACITY: 'This application’s saved data needs administrator attention before another update. Its original form, notes and decision have been preserved.',
+       APPLICATION_VIEW_INVALID: 'This history view has expired or no longer matches your private application. Open Application History again from the original application.',
++      APPLICATION_SOURCE_UNAVAILABLE: 'Your application was not submitted because the original Applications panel or channel could not be verified. This submission did not open a new application. Ask an administrator to check the original panel, then try again or open a fresh form.',
+     }[code] || 'This action could not finish yet. Saved applications and decisions will be retried automatically. Use My Applications to check the status. (' + code + ')';
+     if (!interaction.replied) await answer(interaction, wording).catch(() => {});
+   }
+diff --git a/tests/applications.test.cjs b/tests/applications.test.cjs
+--- a/tests/applications.test.cjs
++++ b/tests/applications.test.cjs
+@@ -1587,6 +1587,138 @@
+   assert.equal((await readRecord(env, id)).status, 'preparing');
+ });
+ 
++test('new application submissions require the original public source after a form opens and preserve rejected consent', async t => {
++  for (const change of ['channel-deleted', 'message-deleted', 'private', 'type', 'message-owner', 'message-id', 'unavailable']) {
++    const env = await prepared(t); const id = await openForm(env); const event = submit(env, id); const state = await readState(env);
++    const source = env.guild.source; const original = source.messages.cache.get(state.messageId);
++    // The modal submission may still carry the original message payload even
++    // after the channel or live bot-owned panel is changed independently.
++    event.message = { ...original, components: clone(original.components) };
++    if (change === 'channel-deleted') env.guild.channels.cache.delete(SOURCE_ID);
++    if (change === 'message-deleted') source.messages.cache.delete(state.messageId);
++    if (change === 'private') source.permissionOverwrites.cache.set(GUILD_ID,
++      { id: GUILD_ID, type: OverwriteType.Role, allow: new PermissionsBitField(), deny: new PermissionsBitField(P.ViewChannel) });
++    if (change === 'type') source.type = ChannelType.GuildVoice;
++    if (change === 'message-owner') original.author = { id: OTHER_USER_ID, bot: true };
++    if (change === 'message-id') original.id = '400000000000009999';
++    if (change === 'unavailable') source.historyError = Object.assign(new Error('Source read unavailable'), { code: 'ECONNRESET' });
++    const before = env.guild.mutations.length; await handle(env, event);
++    assert.equal((await readState(env)).active[USER_ID + ':tester'], undefined, change);
++    assert.equal((await readState(env)).forms[USER_ID]?.nonce, id, change);
++    await assert.rejects(fs.access(path.join(env.dataDir, 'applications', 'records', id + '.json')), { code: 'ENOENT' }, change);
++    assert.equal(env.guild.mutations.length, before, change); assert.match(allText(event), /not submitted|not been submitted/, change);
++  }
++});
++
++test('new application consent refreshes role definitions and bot membership and rejects contradictory source permission evidence', async t => {
++  for (const change of ['everyone-view', 'stale-cache', 'foreign-role', 'foreign-bot']) {
++    const env = await prepared(t); const id = await openForm(env); let roleReads = 0; let memberReads = 0;
++    const roles = env.guild.roles.fetch; const fetchMe = env.guild.members.fetchMe;
++    const stale = change === 'stale-cache' ? env.guild.addRole('Stale cached role', P.Administrator) : null;
++    env.guild.roles.fetch = async (...args) => {
++      roleReads++;
++      if (change === 'everyone-view') env.guild.roles.everyone.permissions.remove(P.ViewChannel);
++      const current = await roles(...args);
++      if (stale) current.delete(stale.id);
++      if (change === 'foreign-role') current.set(GUILD_ID, { ...current.get(GUILD_ID), guild: { id: OTHER_GUILD_ID } });
++      return current;
++    };
++    env.guild.members.fetchMe = async settings => {
++      assert.equal(settings.force, true); assert.ok(roleReads > 0, 'Bot membership must follow fresh role definitions.'); memberReads++;
++      const member = await fetchMe(settings);
++      return change === 'foreign-bot' ? { ...member, guild: { id: OTHER_GUILD_ID } } : member;
++    };
++    const event = submit(env, id); await handle(env, event);
++    assert.ok(roleReads > 0, change);
++    if (['everyone-view', 'foreign-bot'].includes(change)) assert.ok(memberReads > 0, change);
++    assert.equal((await readState(env)).active[USER_ID + ':tester'], undefined, change);
++    assert.equal((await readState(env)).forms[USER_ID].nonce, id, change);
++    assert.match(allText(event), /not submitted/, change); assert.equal(creates(env).length, 0, change);
++  }
++});
++
++test('new application source consent requires only source access while missing management rights leave accepted setup recoverable', async t => {
++  const env = await prepared(t); const id = await openForm(env);
++  env.guild.members.me.permissions.remove(P.ManageRoles); env.guild.members.me.permissions.remove(P.ManageChannels);
++  const event = submit(env, id); await handle(env, event);
++  assert.equal((await readState(env)).active[USER_ID + ':tester'], id);
++  assert.equal((await readRecord(env, id)).status, 'preparing'); assert.doesNotMatch(allText(event), /not submitted/);
++  assert.equal(creates(env).length, 0);
++  env.guild.members.me.permissions.add(P.ManageRoles); env.guild.members.me.permissions.add(P.ManageChannels);
++  assert.equal((await run(env)).status, 'complete'); assert.equal((await readRecord(env, id)).status, 'pending');
++  assert.equal(creates(env).length, 1);
++});
++
++test('slow application source verification leaves native forms responsive and rechecks replaced or expired consent', { timeout: 5000 }, async t => {
++  const env = await prepared(t); const id = await openForm(env); const event = submit(env, id);
++  const state = await readState(env); const reached = latch(); const release = latch(); t.after(release.release);
++  const fetch = env.guild.source.messages.fetch; let blocked = false;
++  env.guild.source.messages.fetch = async (...args) => {
++    const result = await fetch(...args);
++    if (!blocked && args[0]?.message === state.messageId) { blocked = true; reached.release(); await release.promise; }
++    return result;
++  };
++  const operation = handle(env, event); await reached.promise; assert.equal(event.deferred, true);
++  const unrelated = await openForm(env, 'creator', OTHER_USER_ID); assert.ok(unrelated);
++  const replacement = await openForm(env); assert.notEqual(replacement, id);
++  release.release(); await operation;
++  assert.equal((await readState(env)).active[USER_ID + ':tester'], undefined);
++  assert.equal((await readState(env)).forms[USER_ID].nonce, replacement);
++  await assert.rejects(fs.access(path.join(env.dataDir, 'applications', 'records', id + '.json')), { code: 'ENOENT' });
++  env.guild.source.messages.fetch = async (...args) => { const result = await fetch(...args); env.time += 16 * 60_000; return result; };
++  const expired = submit(env, replacement); await handle(env, expired);
++  assert.match(allText(expired), /expired/); assert.equal((await readState(env)).active[USER_ID + ':tester'], undefined);
++  assert.equal(creates(env).length, 0);
++});
++
++test('application acceptance stops a known public-source change or expiry during record persistence without consuming its slot', async t => {
++  for (const change of ['channel', 'message', 'privacy', 'expiry']) {
++    const env = await prepared(t); const id = await openForm(env); const state = await readState(env);
++    const source = env.guild.source; const message = source.messages.cache.get(state.messageId);
++    const filename = path.join(env.dataDir, 'applications', 'records', id + '.json'); const rename = fs.rename; let changed = false;
++    const stub = t.mock.method(fs, 'rename', async (from, to) => {
++      await rename(from, to);
++      if (!changed && to === filename) {
++        changed = true;
++        if (change === 'channel') env.guild.channels.cache.delete(SOURCE_ID);
++        if (change === 'message') source.messages.cache.delete(state.messageId);
++        if (change === 'privacy') source.permissionOverwrites.cache.set(GUILD_ID,
++          { id: GUILD_ID, type: OverwriteType.Role, allow: new PermissionsBitField(), deny: new PermissionsBitField(P.ViewChannel) });
++        if (change === 'expiry') env.time += 16 * 60_000;
++      }
++    });
++    const event = submit(env, id); await handle(env, event); stub.mock.restore();
++    assert.equal(changed, true, change); assert.equal((await readState(env)).active[USER_ID + ':tester'], undefined, change);
++    assert.equal((await readState(env)).forms[USER_ID].nonce, id, change);
++    const unaccepted = await readRecord(env, id); assert.equal(unaccepted.status, 'preparing', change);
++    assert.equal(unaccepted.channelAttempted, false, change); assert.equal(creates(env).length, 0, change);
++    env.guild.channels.cache.set(SOURCE_ID, source); source.messages.cache.set(state.messageId, message); source.permissionOverwrites.cache.delete(GUILD_ID);
++    if (change === 'expiry') {
++      const replacement = await application(env); assert.notEqual(replacement.nonce, id);
++      assert.deepEqual(await readRecord(env, id), unaccepted);
++    } else {
++      await handle(env, submit(env, id)); const accepted = await readRecord(env, id);
++      assert.equal(accepted.status, 'pending', change); assert.equal(accepted.createdAt, unaccepted.createdAt, change);
++    }
++    assert.equal(creates(env).length, 1, change);
++  }
++});
++
++test('a public application message removed after durable acceptance does not strand its accepted private recovery', async t => {
++  const env = await prepared(t); const id = await openForm(env); const event = submit(env, id);
++  const state = await readState(env); const rename = fs.rename; let removed = false;
++  const stub = t.mock.method(fs, 'rename', async (from, to) => {
++    await rename(from, to);
++    if (!removed && to === path.join(env.dataDir, 'applications.json') && (await readState(env)).active[USER_ID + ':tester'] === id) {
++      removed = true; env.guild.source.messages.cache.delete(state.messageId);
++    }
++  });
++  await handle(env, event); stub.mock.restore();
++  assert.equal(removed, true); assert.equal((await readRecord(env, id)).status, 'pending');
++  assert.equal((await readState(env)).active[USER_ID + ':tester'], id); assert.equal(creates(env).length, 1);
++  assert.equal(env.guild.source.messages.cache.size, 0, 'Accepted private recovery must not recreate its deleted public source.');
++});
++
+ test('new application decisions reject administrator revocation during source reads, unknown members and uncertain authority', async t => {
+   for (const action of ['approve', 'decline']) for (const failure of ['revoked', 'unknown-member', 'uncertain']) {
+     const env = await prepared(t);

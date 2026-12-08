@@ -223,3 +223,25 @@ Giveaway and Code index metadata optionally carries `queued`, which must exactly
 Application declines revalidate the exact form, expiry, record, active slot and latest pointer after remote authority/source checks, under the short local state queue. Save the decision before consuming its form. Bug Report writes respect the 4 MiB reader limit. Project the full close/reopen transition before new intents or permission writes; reopening and new notes/assignment changes must also reserve a subsequent close. Preserve already durable notes and intents rather than rejecting their recovery retroactively or truncating data.
 
 Health distinguishes recurring reports older than five minutes and timestamps more than one minute in the future. Preserve fixed prior diagnoses without claiming current readiness. Successful layout, emoji and level-role setup are historical `Setup completed` evidence, because those provisioners intentionally stop after completion. Pending setup reports still become overdue. Accept only canonical UTC calendar dates. Entry-check progress may expose only the known bounded integer count, not record details or raw error text.
+
+
+### Embedded running release identity
+
+The release builder embeds canonical `release-info.json` with the actual immutable package version and includes it in source, bundle hashes and bootstrap. Prepare metadata in memory and reject invalid sources or a reused different release ID before writing it. `release-info.cjs` reads a bounded regular UTF-8 file and returns only a valid version or null. Health prioritizes this running package identity, while keeping matching-process launcher fallback for historical packages. A package containing the loader must also contain matching metadata; historical packages with neither remain valid.
+
+### New consent and administrator continuity
+
+`assertCurrentAdministrator` establishes authority with fresh guild, role and exact-member reads. Its non-enumerable synchronous `assertCurrent()` invalidates the prepared result on observed SDK owner, member, role or guild changes. Call it after later source/filesystem waits immediately before a new protected decision or private output. Caches only invalidate fresh evidence; they never grant authority. Do not retry an already committed decision as new or add REST loops to native modal opening queues.
+
+New Member Hub selections and rules acknowledgements require the current exact public source after remote reads, with final local form expiry/binding validation. Already accepted pending consent does not depend on the hub still existing. XP role recovery proceeds independently of command reconciliation errors, except invalid or unwritable state; use the shared Level Role state validator.
+
+### Application follow-ups and history
+
+Application workflow metadata is additive and validated. Preserve old records and both original and new summary controls; migrate existing open/decided summaries in bounded batches without replacing their channels or messages. Claims belong to one administrator and only that reviewer releases them. Request Info is administrator-only; applicants and current administrators may add details and read the private history. Keep forms actor/source/nonce-bound and reserve final-decision capacity within the 100-event and bounded-record limits. Persist events before consuming forms or rendering. History views bind the actor, exact reply and immutable snapshot; confirm a page only after a successful edit so lost responses do not skip entries. Existing full histories must remain decidable. Recheck prepared authority and private source immediately before all new writes and disclosures.
+
+
+Fresh Administrator evidence must match the pinned SDK role definitions semantically. The SDK complete-role fetch does not remove cached roles absent from its response; those stale definitions must never supply Administrator through a member getter. Preserve concurrent unchanged refreshes and avoid extra REST rounds or cache mutation.
+
+Private source guards capture the channel-cache manager before awaiting source reads and require successfully fetched bound category/channel IDs to remain present. SDK deletion can leave old returned objects unchanged. All complete REST binding/privacy checks remain required.
+
+Public community actions (Giveaways, Suggestions, Codes) recheck the exact saved source after final message reads and synchronously before new commits after local reads. Rendering accepted state and first sends recheck the destination immediately before API dispatch. Track whether POST actually began; retire only a proven unsent attempt, preserve unknown started sends. Check absolute Giveaway/Code expiry after the durable first-send marker. Persist draws/closure once and never redraw or repost accepted work because a reply was lost.

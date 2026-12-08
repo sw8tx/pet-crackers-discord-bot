@@ -13,6 +13,7 @@ const { provisionServerHealth, handleServerHealthInteraction, readHealthSnapshot
 const { HEALTH_PREFIX: PREFIX, HEALTH_PERMISSIONS_PREFIX: PERMISSIONS_PREFIX,
   HEALTH_OVERVIEW_PREFIX: OVERVIEW_PREFIX, HEALTH_SETUP_PREFIX: SETUP_PREFIX, buildHealthDashboard } = require('../bot/server-health-content.cjs');
 const { SETUP_ISSUE_TEXT } = require('../bot/setup-diagnostics.cjs');
+const { readReleaseVersion } = require('../bot/release-info.cjs');
 
 const GUILD = '100000000000000001';
 const OTHER_GUILD = '100000000000000002';
@@ -155,6 +156,9 @@ async function permissionEnvironment(t) {
     env.permissionReads.push('roles');
     await env.permissionGuard?.('roles');
     if (env.rolesError) throw env.rolesError;
+    // The pinned SDK refreshes fetched definitions in its cache; authority
+    // must not be tested against an impossible empty-cache success response.
+    for (const [id, role] of env.freshRoles) env.guild.roles.cache.set(id, role);
     return env.freshRoles;
   } };
   env.guild.members = { ...env.guild.members, me: { id: BOT, permissions: new PermissionsBitField() }, fetchMe: async options => {
@@ -448,6 +452,7 @@ test('status projection reads only the explicit allowlist and omits secrets, rec
   for (const marker of ['SECRET', 'PRIVATE_TOKEN_STRING', 'FORM_PRIVATE', '/private/', '987654', 'botPid', 'lastError']) assert.equal(serialized.includes(marker), false, marker);
   assert.deepEqual(Object.keys(snapshot.runner).sort(), ['state', 'updatedAt', 'version']);
   assert.equal(snapshot.runner.version, '2026.12.07.13');
+  assert.equal(snapshot.buildVersion, readReleaseVersion(), 'The current code directory supplies its own build identity.');
   assert.deepEqual(snapshot.features.find(row => row.label === 'Support Desk'), {
     label: 'Support Desk', phase: 'attention', checkedAt: new Date(env.time).toISOString(),
     help: 'Review Support Desk channel privacy and the saved setup.',
@@ -662,7 +667,7 @@ test('a matching child PID during update startup never labels the previous relea
   await fs.writeFile(filename, JSON.stringify(transition));
   const snapshot = await readHealthSnapshot(env.client, env.dir, { guild: env.guild }, opts(env));
   assert.deepEqual(snapshot.runner, { version: null, state: 'starting', updatedAt: transition.updatedAt });
-  const payload = buildHealthDashboard({ snapshot, nonce: 'a'.repeat(24) });
+  const payload = buildHealthDashboard({ snapshot: { ...snapshot, buildVersion: null }, nonce: 'a'.repeat(24) });
   validateV2(payload);
   assert.match(payloadText(payload), /\*\*Running release:\*\* Not reported for this instance/);
   assert.match(payloadText(payload), /\*\*Launcher:\*\* Starting/);
@@ -673,6 +678,31 @@ test('a matching child PID during update startup never labels the previous relea
     const runner = (await readHealthSnapshot(env.client, env.dir, { guild: env.guild }, opts(env))).runner;
     assert.equal(runner.version, changes.version);
     assert.equal(runner.state, 'starting');
+  }
+});
+
+test('the installed package identifies the running release even while launcher metadata is absent or transitioning', () => {
+  for (const runner of [null, { state: 'starting', version: null }, { state: 'online', version: '2026.12.08.older' },
+    { state: 'rollback', version: '2026.12.08.current' }]) {
+    const snapshot = { features: [], buildVersion: '2026.12.08.current', runner, checkedAt: new Date(TIME).toISOString() };
+    const payload = buildHealthDashboard({ snapshot, nonce: 'a'.repeat(24) });
+    validateV2(payload);
+    assert.match(payloadText(payload), /\*\*Running release:\*\* `2026\.12\.08\.current`/);
+    assert.match(payloadText(payload), /Version from this bot package/);
+    assert.doesNotMatch(payloadText(payload), /2026\.12\.08\.older/);
+    if (runner?.version === '2026.12.08.older') assert.match(payloadText(payload), /launcher reports a different release/);
+    if (runner?.state === 'rollback') assert.match(payloadText(payload), /Restoring the previous release/);
+  }
+});
+
+test('absent or malformed build identity retains a verified legacy launcher fallback without rendering arbitrary metadata', () => {
+  for (const buildVersion of [null, undefined, {}, '<@everyone>', 'x'.repeat(65)]) {
+    const snapshot = { features: [], buildVersion, runner: { state: 'online', version: '2026.12.08.legacy' } };
+    const payload = buildHealthDashboard({ snapshot, nonce: 'a'.repeat(24) });
+    validateV2(payload);
+    assert.match(payloadText(payload), /\*\*Running release:\*\* `2026\.12\.08\.legacy`/);
+    assert.match(payloadText(payload), /Version from the matching launcher report/);
+    assert.doesNotMatch(payloadText(payload), /@everyone|\[object Object\]|xxxxx/);
   }
 });
 

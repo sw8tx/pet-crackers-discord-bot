@@ -87,6 +87,19 @@ test('real SDK channel creation invalidates a prepared role check before later d
   assert.equal(env.requested.length, 3, 'Invalidation must not add another network round trip.');
 });
 
+test('real SDK channels added during the final REST read cannot hide target-role access or restrictions', async () => {
+  for (const kind of ['allow', 'deny']) {
+    const env = environment(); const id = '200000000000000003';
+    env.duringChannels = () => env.client.actions.ChannelCreate.handle({
+      id, guild_id: GUILD, type: ChannelType.GuildText, name: 'new-private-area', parent_id: null, position: 1,
+      permission_overwrites: [{ id: TARGET, type: 0, allow: '0', deny: '0', [kind]: String(P.ViewChannel) }],
+    });
+    await assert.rejects(check(env), { code: 'ROLE_ACCESS_CONFLICT' }, kind);
+    assert.equal(env.guild.channels.cache.has(id), true, kind);
+    assert.equal(env.requested.length, 3, 'Known unsafe cache evidence invalidates REST without another request.');
+  }
+});
+
 test('real SDK channel replacement and later overwrites invalidate the older collected channel object', async () => {
   const env = environment(); const checked = await check(env);
   const data = { id: CHANNEL, guild_id: GUILD, type: ChannelType.GuildAnnouncement,

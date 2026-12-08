@@ -110,13 +110,19 @@ function buildHealthDashboard({ snapshot, nonce, emojiIds = {}, page = 'overview
   if (typeof nonce !== 'string' || !/^[a-f0-9]{24}$/.test(nonce) || !snapshot || !Array.isArray(snapshot.features)) throw new TypeError('Invalid health dashboard.');
   if (page === 'permissions') return buildPermissionDashboard({ snapshot, nonce, emojiIds });
   if (page === 'setup') return buildSetupDashboard({ snapshot, nonce, emojiIds });
-  const version = typeof snapshot.runner?.version === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(snapshot.runner.version)
-    ? '`' + snapshot.runner.version + '`' : 'Not reported for this instance';
+  const validVersion = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value);
+  const buildVersion = validVersion(snapshot.buildVersion) ? snapshot.buildVersion : null;
+  const runnerVersion = validVersion(snapshot.runner?.version) ? snapshot.runner.version : null;
+  const runningVersion = buildVersion || runnerVersion;
+  const version = runningVersion ? '`' + runningVersion + '`' : 'Not reported for this instance';
+  const versionSource = buildVersion ? 'Version from this bot package.' : runnerVersion ? 'Version from the matching launcher report.' : 'Version evidence unavailable.';
+  const versionMismatch = buildVersion && runnerVersion && buildVersion !== runnerVersion
+    ? ' The launcher reports a different release; the package version above identifies this running code.' : '';
   const runnerLabels = { online: 'Online', offline: 'Reconnecting', starting: 'Starting', preparing: 'Preparing an update',
-    recovering: 'Recovering', restarting: 'Restarting', stopping: 'Stopping', stopped: 'Stopped', error: 'Needs attention' };
+    recovering: 'Recovering', restarting: 'Restarting', rollback: 'Restoring the previous release', stopping: 'Stopping', stopped: 'Stopped', error: 'Needs attention' };
   const runtime = `**Discord:** ${snapshot.connected ? 'Connected' : 'Reconnecting'} · **Uptime:** ${duration(snapshot.uptime)}\n`
     + `**Gateway ping:** ${Number.isFinite(snapshot.ping) && snapshot.ping >= 0 ? Math.round(snapshot.ping) + ' ms' : 'Unavailable'}\n`
-    + `**Running release:** ${version}\n**Launcher:** ${runnerLabels[snapshot.runner?.state] || 'No matching report'}\n`
+    + `**Running release:** ${version}\n-# ${versionSource}${versionMismatch}\n**Launcher:** ${runnerLabels[snapshot.runner?.state] || 'No matching report'}\n`
     + `-# Launcher report: ${date(snapshot.runner?.updatedAt)} · Snapshot: ${date(snapshot.checkedAt)}`;
   const first = snapshot.features.slice(0, 7).map(featureLine).join('\n\n');
   const second = snapshot.features.slice(7, 14).map(featureLine).join('\n\n');

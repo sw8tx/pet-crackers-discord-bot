@@ -9,12 +9,17 @@ const fs = require('node:fs/promises');
 const { ChannelType, MessageFlags, OverwriteType, PermissionFlagsBits: P } = require('discord.js');
 const {
   dataDirectory, readJson, writeJson, lock, problem, safeCode, snowflake, nonce, object, now,
-  loadLayout, isOwnedMessage, fetchOwnedMessage, findOwnedMessage, ensurePublicPanel,
+  loadLayout, isOwnedMessage, isOwnedInteractionReply, ensurePublicPanel,
 } = require('./community-core.cjs');
+const {
+  APPLICATION_TICKET_UI_VERSION, APPLICATION_HISTORY_LIMIT, APPLICATION_RECORD_MAX_BYTES,
+  newApplicationWorkflow, validateApplicationWorkflow, ensureApplicationWorkflow,
+  normalizeApplicationNote, appendApplicationEvent, assertApplicationRecordBudget, assertApplicationDecisionBudget,
+} = require('./application-workflow.cjs');
 const {
   APPLICATION_VERSION: VERSION, APPLICATION_IDS: IDS, APPLICATION_LIMITS: LIMITS,
   APPLICATION_FIELDS: FIELDS, ROLE_NAMES, buildApplicationPanel, buildApplicationModal,
-  buildApplicationSummary, buildApplicationStatus, privateIds,
+  buildApplicationSummary, buildApplicationStatus, buildApplicationHistory, privateIds, applicationHistoryIds,
 } = require('./application-content.cjs');
 
 const PANEL_IDS = [IDS.tester, IDS.creator, IDS.mine];
@@ -29,7 +34,8 @@ const EXTRA_CODES = ['APPLICATIONS_PENDING', 'FORM_INVALID', 'FORM_EXPIRED', 'AP
   'APPLICATION_ALREADY_PENDING', 'ACTION_FORBIDDEN', 'APPLICATION_BUSY', 'CHANNEL_STATE_UNCERTAIN',
   'CHANNEL_CREATE_UNCERTAIN', 'CATEGORY_NAME_CONFLICT', 'CATEGORY_CREATE_UNCERTAIN', 'ROLE_STATE_UNCERTAIN',
   'ROLE_NAME_CONFLICT', 'ROLE_CREATE_UNCERTAIN', 'SAVED_ROLE_UNAVAILABLE', 'ROLE_HIERARCHY', 'ROLE_ACCESS_CONFLICT', 'ROLE_GRANT_PENDING', 'MEMBER_UNAVAILABLE',
-  'ADMIN_REQUIRED', 'ADMIN_STATE_UNCERTAIN'];
+  'ADMIN_REQUIRED', 'ADMIN_STATE_UNCERTAIN', 'APPLICATION_HISTORY_LIMIT', 'APPLICATION_RECORD_CAPACITY',
+  'APPLICATION_CLAIM_CONFLICT', 'APPLICATION_VIEW_INVALID'];
 const finalStatus = status => ['approved', 'declined'].includes(status);
 const recordPath = (dir, id) => {
   if (!nonce(id)) throw problem('STATE_INVALID');
@@ -39,7 +45,7 @@ const indexPath = dir => path.join(dir, 'applications.json');
 const slot = (userId, kind) => userId + ':' + kind;
 const validSlot = value => typeof value === 'string' && /^[0-9]{16,22}:(tester|creator)$/.test(value);
 const nullableId = value => value === null || snowflake(value);
-const timestamp = value => Number.isSafeInteger(value) && value >= 0;
+const timestamp = value => Number.isSafeInteger(value) && value >= 0 && value <= 8640000000000000;
 const randomNonce = () => crypto.randomBytes(12).toString('hex');
 const definitelyRejected = error => [400, 401, 403, 404, 405, 413, 415, 422, 429].includes(error?.status);
 
@@ -47,14 +53,32 @@ function validForm(form) {
   return object(form) && nonce(form.nonce) && snowflake(form.userId) && snowflake(form.guildId) &&
     snowflake(form.channelId) && snowflake(form.messageId) && timestamp(form.expiresAt) &&
     (['tester', 'creator'].includes(form.kind) ? form.applicationNonce === null
-      : form.kind === 'decline' && nonce(form.applicationNonce));
+      : ['decline', 'request_info', 'add_details'].includes(form.kind) && nonce(form.applicationNonce));
+}
+function decisionKey(record) {
+  const decision = record.decision;
+  return decision ? decision.action + ':' + decision.actorId + ':' + decision.at : null;
+}
+function validHistoryView(view) {
+  return object(view) && nonce(view.nonce) && nonce(view.applicationNonce) && snowflake(view.userId) &&
+    snowflake(view.guildId) && snowflake(view.channelId) && snowflake(view.sourceMessageId) && nullableId(view.messageId) &&
+    timestamp(view.createdAt) && timestamp(view.expiresAt) && view.expiresAt === view.createdAt + FORM_TTL &&
+    Number.isSafeInteger(view.entryCount) && view.entryCount >= 0 && view.entryCount <= APPLICATION_HISTORY_LIMIT &&
+    typeof view.includeDecision === 'boolean' && (view.includeDecision
+      ? typeof view.decisionKey === 'string' && /^(approve|decline):[0-9]{16,22}:[0-9]{1,16}$/.test(view.decisionKey)
+      : view.decisionKey === null) &&
+    Number.isSafeInteger(view.page) && view.page >= 0 && view.page <= view.entryCount + (view.includeDecision ? 1 : 0) &&
+    (view.messageId === null ? view.renderedPage === null : Number.isSafeInteger(view.renderedPage) && view.renderedPage >= 0 &&
+      view.renderedPage <= view.entryCount + (view.includeDecision ? 1 : 0)) &&
+    nullableId(view.lastActionId);
 }
 function validateState(state) {
   if (!object(state) || state.schema !== 1 || state.version !== VERSION || !snowflake(state.guildId) ||
       !snowflake(state.channelId) || !snowflake(state.messageId) || !nullableId(state.categoryId) ||
       typeof state.categoryAttempted !== 'boolean' || (state.categoryId && !state.categoryAttempted) ||
       !object(state.roleIds) || !object(state.roleAttempted) || !object(state.active) || !object(state.latest) || !object(state.forms) ||
-      (state.scanAfter !== null && !nonce(state.scanAfter))) throw problem('STATE_INVALID');
+      (state.scanAfter !== null && !nonce(state.scanAfter)) ||
+      (state.migrationAfter !== undefined && state.migrationAfter !== null && !nonce(state.migrationAfter))) throw problem('STATE_INVALID');
   if (Object.keys(state.roleIds).length !== 2 || Object.keys(state.roleAttempted).length !== 2 ||
       !['tester', 'creator'].every(kind => nullableId(state.roleIds[kind]) && typeof state.roleAttempted[kind] === 'boolean')) throw problem('STATE_INVALID');
   if (Object.keys(state.active).length > 500 || Object.keys(state.latest).length > 10000 || Object.keys(state.forms).length > 500) throw problem('STATE_INVALID');
@@ -66,6 +90,12 @@ function validateState(state) {
   for (const [key, id] of Object.entries(state.latest)) if (!validSlot(key) || !nonce(id)) throw problem('STATE_INVALID');
   for (const [userId, form] of Object.entries(state.forms)) {
     if (!snowflake(userId) || !validForm(form) || form.userId !== userId || form.guildId !== state.guildId) throw problem('STATE_INVALID');
+  }
+  if (state.historyViews !== undefined) {
+    if (!object(state.historyViews) || Object.keys(state.historyViews).length > 500) throw problem('STATE_INVALID');
+    for (const [userId, view] of Object.entries(state.historyViews)) {
+      if (!validHistoryView(view) || view.userId !== userId || view.guildId !== state.guildId) throw problem('STATE_INVALID');
+    }
   }
   return state;
 }
@@ -106,13 +136,19 @@ function validateRecord(record, id, state) {
   if (['approving', 'approved'].includes(record.status) && record.decision?.action !== 'approve') throw problem('STATE_INVALID');
   if (['declining', 'declined'].includes(record.status) && (record.decision?.action !== 'decline' || !record.decision.reason.trim())) throw problem('STATE_INVALID');
   if (record.status === 'approved' && record.roleGrantedAt === null) throw problem('STATE_INVALID');
+  if (['preparing', 'pending'].includes(record.status) && (record.decision !== null || record.roleGrantedAt !== null)) throw problem('STATE_INVALID');
+  if (['declining', 'declined'].includes(record.status) && record.roleGrantedAt !== null) throw problem('STATE_INVALID');
+  if (record.workflow !== undefined) validateApplicationWorkflow(record.workflow, record.userId);
   return record;
 }
 async function readRecord(dir, id, state) {
-  const record = await readJson(recordPath(dir, id), 32768);
+  const record = await readJson(recordPath(dir, id), APPLICATION_RECORD_MAX_BYTES);
   return validateRecord(record, id, state);
 }
-async function saveRecord(dir, record) { await writeJson(recordPath(dir, record.nonce), record); }
+async function saveRecord(dir, record) {
+  assertApplicationRecordBudget(record);
+  await writeJson(recordPath(dir, record.nonce), record);
+}
 async function assertNoOrphanRecords(dir) {
   let directory;
   try {
@@ -133,7 +169,10 @@ function verifyPublic(interaction, state, botId) {
 }
 function verifyPrivate(interaction, record, botId) {
   if (interaction.guildId !== record.guildId || interaction.channelId !== record.channelId ||
-      interaction.message?.id !== record.messageId || !isOwnedMessage(interaction.message, botId, privateIds(record.nonce))) throw problem('FORM_INVALID');
+      interaction.message?.id !== record.messageId || !ownedApplication(interaction.message, botId, record.nonce)) throw problem('FORM_INVALID');
+}
+function ownedApplication(message, botId, id) {
+  return isOwnedMessage(message, botId, privateIds(id)) || isOwnedMessage(message, botId, privateIds(id, { legacy: true }));
 }
 async function botPermissions(guild) {
   const me = guild.members.me || await guild.members.fetchMe();
@@ -233,11 +272,40 @@ async function ensureChannel(dir, client, record) {
   return channel;
 }
 async function summaryMessage(channel, record, botId) {
-  return record.messageId ? fetchOwnedMessage(channel, record.messageId, botId, privateIds(record.nonce))
-    : findOwnedMessage(channel, botId, privateIds(record.nonce));
+  if (record.messageId) {
+    let message;
+    try { message = await channel.messages.fetch({ message: record.messageId, force: true, cache: false }); }
+    catch (error) {
+      if (Number(error?.code) === 10008 && (error.status === undefined || error.status === 404)) throw problem('MESSAGE_UNAVAILABLE');
+      throw error;
+    }
+    if (!message) throw problem('HISTORY_UNCERTAIN');
+    if (message.id !== record.messageId || !ownedApplication(message, botId, record.nonce)) throw problem('MESSAGE_CONFLICT');
+    return message;
+  }
+  // One bounded authoritative scan recognizes both the original two controls
+  // and the new review controls. An uncertain old send must not be duplicated.
+  const found = new Map(); const seen = new Set(); let before;
+  for (let page = 0; page < 10; page++) {
+    const batch = await channel.messages.fetch({ limit: 100, cache: false, ...(before ? { before } : {}) });
+    if (!batch || typeof batch.values !== 'function') throw problem('HISTORY_UNCERTAIN');
+    const rows = [...batch.values()];
+    if (rows.length > 100 || rows.some(item => !snowflake(item?.id) || seen.has(item.id))) throw problem('HISTORY_UNCERTAIN');
+    for (const item of rows) { seen.add(item.id); if (ownedApplication(item, botId, record.nonce)) found.set(item.id, item); }
+    if (found.size > 1) throw problem('AMBIGUOUS_EXISTING_MESSAGE');
+    if (rows.length < 100) return found.values().next().value || null;
+    const oldest = rows.reduce((id, item) => BigInt(item.id) < BigInt(id) ? item.id : id, rows[0].id);
+    if (before && BigInt(oldest) >= BigInt(before)) throw problem('HISTORY_UNCERTAIN');
+    before = oldest;
+  }
+  throw problem('HISTORY_UNCERTAIN');
 }
-async function createSummary(dir, client, record, channel) {
+async function createSummary(dir, client, record, channel, options) {
+  const legacy = record.workflow === undefined;
+  const workflow = ensureApplicationWorkflow(record, now(options));
+  if (legacy) await saveRecord(dir, record);
   let message = await summaryMessage(channel, record, client.user.id);
+  let sent = false;
   if (!message) {
     if (record.messageAttempted) throw problem('MESSAGE_CREATE_UNCERTAIN');
     record.messageAttempted = true;
@@ -250,32 +318,77 @@ async function createSummary(dir, client, record, channel) {
       throw error;
     }
     try {
-      message = await channel.send({ ...buildApplicationSummary({ ...record, status: 'pending' }), nonce: record.nonce, enforceNonce: true });
+      message = await channel.send({ ...buildApplicationSummary({ ...record, status: 'pending' }, options), nonce: record.nonce, enforceNonce: true });
     } catch (error) {
       if (definitelyRejected(error)) { record.messageAttempted = false; await saveRecord(dir, record); }
       throw error;
     }
+    sent = true;
   }
-  if (!isOwnedMessage(message, client.user.id, privateIds(record.nonce))) throw problem('MESSAGE_CONFLICT');
+  if (!ownedApplication(message, client.user.id, record.nonce)) throw problem('MESSAGE_CONFLICT');
   record.messageId = message.id;
   record.status = 'pending';
+  if (sent) { workflow.uiVersion = APPLICATION_TICKET_UI_VERSION; workflow.renderedRevision = workflow.revision; }
   await saveRecord(dir, record);
+  if (!sent) await renderSummary(dir, client, record, options);
 }
-async function loadPrivateChannel(dir, client, record, mayBeArchived = false) {
+async function loadPrivateChannel(dir, client, record, mayBeArchived = false, readOnly = false) {
   const { state, guild, botId } = await bound(dir, client);
-  await botPermissions(guild);
+  const cache = guild.channels.cache;
+  if (!readOnly) await botPermissions(guild);
   const all = await freshChannels(guild, state.channelId, false);
   if (!all.has(state.categoryId) || !all.has(record.channelId)) throw problem('SAVED_CHANNEL_UNAVAILABLE');
-  privateChannel(all.get(state.categoryId), guild, botId);
+  const category = all.get(state.categoryId);
+  if (category?.id !== state.categoryId) throw problem('PRIVATE_CHANNEL_CONFLICT');
+  privateChannel(category, guild, botId, undefined, false, readOnly);
   const channel = all.get(record.channelId);
   let closed = false;
-  try { applicationChannel(channel, record, state, guild, botId); }
+  try { applicationChannel(channel, record, state, guild, botId, false, readOnly); }
   catch (error) {
     if (!mayBeArchived || error.code !== 'PRIVATE_CHANNEL_CONFLICT') throw error;
-    applicationChannel(channel, record, state, guild, botId, true);
+    applicationChannel(channel, record, state, guild, botId, true, readOnly);
     closed = true;
   }
-  return { channel, closed, guild };
+  // The full REST response establishes the source. Later SDK cache events may
+  // only invalidate that evidence, never establish a previously missing source.
+  const assertCurrent = () => {
+    if (category?.id !== state.categoryId) throw problem('PRIVATE_CHANNEL_CONFLICT');
+    privateChannel(category, guild, botId, undefined, false, readOnly);
+    applicationChannel(channel, record, state, guild, botId, closed, readOnly);
+    if (cache && guild.channels.cache !== cache) throw problem('PRIVATE_CHANNEL_CONFLICT');
+    // These SDK reads use cache:true. Missing entries after a successful read
+    // invalidate it even when a ChannelDelete arrived before this continuation.
+    if (cache && (!cache.has(state.categoryId) || !cache.has(record.channelId))) throw problem('SAVED_CHANNEL_UNAVAILABLE');
+    const currentCategory = cache?.get?.(state.categoryId); const currentChannel = cache?.get?.(record.channelId);
+    if (currentCategory) {
+      if (currentCategory.id !== state.categoryId) throw problem('PRIVATE_CHANNEL_CONFLICT');
+      privateChannel(currentCategory, guild, botId, undefined, false, readOnly);
+    }
+    if (currentChannel) applicationChannel(currentChannel, record, state, guild, botId, closed, readOnly);
+  };
+  assertCurrent();
+  return { channel, closed, guild, assertCurrent };
+}
+function renderPending(record) {
+  return !record.workflow || record.workflow.uiVersion !== APPLICATION_TICKET_UI_VERSION ||
+    record.workflow.renderedRevision !== record.workflow.revision;
+}
+async function renderSummary(dir, client, record, options, status = record.status) {
+  const legacy = record.workflow === undefined;
+  const workflow = ensureApplicationWorkflow(record, now(options));
+  if (legacy) await saveRecord(dir, record);
+  const expectedClosed = finalStatus(status);
+  const initial = await loadPrivateChannel(dir, client, record, true);
+  if (initial.closed !== expectedClosed) throw problem('PRIVATE_CHANNEL_CONFLICT');
+  const message = await summaryMessage(initial.channel, record, client.user.id);
+  if (!message) throw problem('MESSAGE_UNAVAILABLE');
+  const payload = buildApplicationSummary({ ...record, status }, options);
+  const current = await loadPrivateChannel(dir, client, record, true);
+  if (current.closed !== expectedClosed) throw problem('PRIVATE_CHANNEL_CONFLICT');
+  const edited = await message.edit(payload);
+  if (edited?.id !== record.messageId || !isOwnedMessage(edited, client.user.id, privateIds(record.nonce))) throw problem('MESSAGE_CONFLICT');
+  workflow.uiVersion = APPLICATION_TICKET_UI_VERSION; workflow.renderedRevision = workflow.revision;
+  await saveRecord(dir, record);
 }
 async function applicationRole(dir, client, kind, privateChannelId) {
   return lock(dir + ':applications-roles', async () => {
@@ -353,7 +466,7 @@ async function grantRole(dir, client, record, options) {
   record.roleGrantedAt = now(options);
   await saveRecord(dir, record);
 }
-async function archiveDecision(dir, client, record) {
+async function archiveDecision(dir, client, record, options) {
   const targetStatus = record.status === 'approving' ? 'approved' : 'declined';
   let context = await loadPrivateChannel(dir, client, record, true);
   const message = await summaryMessage(context.channel, record, client.user.id);
@@ -364,8 +477,7 @@ async function archiveDecision(dir, client, record) {
     SendMessages: false, AttachFiles: false, CreatePublicThreads: false, CreatePrivateThreads: false, SendMessagesInThreads: false,
   }, { type: OverwriteType.Member, reason: 'Archive a reviewed Pet Crackers application' });
   if (!(await loadPrivateChannel(dir, client, record, true)).closed) throw problem('PRIVATE_CHANNEL_CONFLICT');
-  const edited = await message.edit(buildApplicationSummary({ ...record, status: targetStatus }));
-  if (edited.id !== record.messageId || !isOwnedMessage(edited, client.user.id, privateIds(record.nonce))) throw problem('MESSAGE_CONFLICT');
+  await renderSummary(dir, client, record, options, targetStatus);
   record.status = targetStatus;
   await saveRecord(dir, record);
 }
@@ -377,23 +489,49 @@ async function releaseSlot(dir, client, record) {
 }
 async function resumeRecord(dir, client, id, options = {}) {
   return lock(dir + ':application:' + id, async () => {
-    const { state } = await bound(dir, client);
+    const { state, guild } = await bound(dir, client);
+    options = { ...options, emojiIds: options.emojiIds ?? await readEmojiIds(dir, guild) };
     const record = await readRecord(dir, id, state);
     if (!finalStatus(record.status) && state.active[slot(record.userId, record.kind)] !== id) throw problem('STATE_INVALID');
     if (record.status === 'preparing') {
       const channel = await ensureChannel(dir, client, record);
-      await createSummary(dir, client, record, channel);
+      await createSummary(dir, client, record, channel, options);
     } else if (record.status === 'approving') {
       // Check privacy and the original summary before making any member change.
       const { channel } = await loadPrivateChannel(dir, client, record, true);
       await summaryMessage(channel, record, client.user.id);
       await loadPrivateChannel(dir, client, record, true);
       await grantRole(dir, client, record, options);
-      await archiveDecision(dir, client, record);
-    } else if (record.status === 'declining') await archiveDecision(dir, client, record);
+      await archiveDecision(dir, client, record, options);
+    } else if (record.status === 'declining') await archiveDecision(dir, client, record, options);
+    else if (renderPending(record)) await renderSummary(dir, client, record, options);
     if (finalStatus(record.status)) await releaseSlot(dir, client, record);
     return record;
   });
+}
+async function migrateApplications(dir, client, options) {
+  const { state } = await bound(dir, client);
+  let names;
+  try { names = await fs.readdir(path.join(dir, 'applications', 'records')); }
+  catch (error) { if (error.code === 'ENOENT') return; throw problem('STATE_INVALID'); }
+  const ids = names.filter(name => /^[a-f0-9]{24}\.json$/.test(name)).map(name => name.slice(0, -5)).sort();
+  const ordered = [...ids.filter(id => !state.migrationAfter || id > state.migrationAfter), ...ids.filter(id => state.migrationAfter && id <= state.migrationAfter)];
+  let attempts = 0; let firstError;
+  for (const id of ordered.slice(0, 30)) {
+    if (attempts >= 3) break;
+    try {
+      await lock(dir + ':application:' + id, async () => {
+        const context = await bound(dir, client); const record = await readRecord(dir, id, context.state);
+        // Active records already have their independent recovery budget above.
+        // This small migration pass gives older closed decisions the new UI.
+        if (!finalStatus(record.status) || !renderPending(record)) return;
+        attempts++;
+        await renderSummary(dir, client, record, { ...options, emojiIds: options.emojiIds ?? await readEmojiIds(dir, context.guild) });
+      });
+    } catch (error) { firstError ||= error; }
+    await updateState(dir, client, current => { current.migrationAfter = id; });
+  }
+  if (firstError) throw firstError;
 }
 async function provisionApplications(client, options = {}) {
   const dir = dataDirectory(options);
@@ -433,8 +571,11 @@ async function provisionApplications(client, options = {}) {
         catch (error) { result.code ||= safeCode(error, EXTRA_CODES); }
         await updateState(dir, client, current => { current.scanAfter = id; });
       }
+      try { await migrateApplications(dir, client, options); }
+      catch (error) { result.code ||= safeCode(error, EXTRA_CODES); }
       await updateState(dir, client, current => {
         for (const [userId, form] of Object.entries(current.forms)) if (form.expiresAt <= now(options)) delete current.forms[userId];
+        for (const [userId, view] of Object.entries(current.historyViews || {})) if (view.expiresAt <= now(options)) delete current.historyViews[userId];
       });
       if (!result.code) result.status = 'complete';
     } catch (error) { result.code ||= safeCode(error, EXTRA_CODES); }
@@ -448,7 +589,7 @@ async function answer(interaction, content) {
   else await interaction.reply(payload);
 }
 function description(record) {
-  const status = ({ preparing: 'Preparing your private channel', pending: 'Pending review', approving: 'Approval in progress',
+  const status = ({ preparing: 'Preparing your private channel', pending: record.workflow?.stage === 'waiting_on_applicant' ? 'Waiting for your reply' : 'Pending review', approving: 'Approval in progress',
     declining: 'Decision in progress', approved: 'Approved', declined: 'Declined' })[record.status];
   return '**' + ROLE_NAMES[record.kind] + ':** ' + status + (record.channelId ? '\n<#' + record.channelId + '>' : ' — check again shortly.');
 }
@@ -457,11 +598,14 @@ async function openForm(dir, interaction, kind, options, applicationNonce = null
   let current;
   await updateState(dir, interaction.client, async (state, { guild, botId }) => {
     if (!snowflake(interaction.user?.id) || interaction.user.id === botId) throw problem('FORM_INVALID');
-    if (kind === 'decline') {
+    if (['decline', 'request_info', 'add_details'].includes(kind)) {
       const record = await readRecord(dir, applicationNonce, state);
       verifyPrivate(interaction, record, botId);
-      if (!isAdmin(interaction, guild)) throw problem('ACTION_FORBIDDEN');
+      if ((kind !== 'add_details' || interaction.user.id !== record.userId) && !isAdmin(interaction, guild)) throw problem('ACTION_FORBIDDEN');
       if (record.status !== 'pending') throw problem('APPLICATION_BUSY');
+      const key = slot(record.userId, record.kind);
+      if (state.active[key] !== record.nonce || state.latest[key] !== record.nonce) throw problem('STATE_INVALID');
+      if (kind !== 'decline' && (record.workflow?.history.length || 0) >= APPLICATION_HISTORY_LIMIT) throw problem('APPLICATION_HISTORY_LIMIT');
     } else {
       verifyPublic(interaction, state, botId);
       const active = state.active[slot(interaction.user.id, kind)];
@@ -504,14 +648,15 @@ async function submitApplication(dir, interaction, id, options) {
     if (state.active[key]) throw problem('APPLICATION_ALREADY_PENDING');
     if (Object.keys(state.active).length >= 500 || (!state.latest[key] && Object.keys(state.latest).length >= 10000)) throw problem('APPLICATION_LIMIT');
     const fields = formFields(interaction, form.kind);
-    const prior = await readJson(recordPath(dir, id), 32768);
+    const prior = await readJson(recordPath(dir, id), APPLICATION_RECORD_MAX_BYTES);
     if (prior) {
       const saved = validateRecord(prior, id, state);
       if (saved.userId !== form.userId || saved.kind !== form.kind || saved.status !== 'preparing' ||
         JSON.stringify(saved.fields) !== JSON.stringify(fields)) throw problem('FORM_INVALID');
     } else await saveRecord(dir, { schema: 1, version: VERSION, nonce: id, guildId: state.guildId, sourceChannelId: state.channelId,
       userId: form.userId, kind: form.kind, fields, createdAt: now(options), status: 'preparing', channelId: null,
-      messageId: null, channelAttempted: false, messageAttempted: false, decision: null, roleGrantedAt: null });
+      messageId: null, channelAttempted: false, messageAttempted: false, decision: null, roleGrantedAt: null,
+      workflow: newApplicationWorkflow(now(options)) });
     // The form consumption and active-slot reservation are one atomic write.
     // No Discord mutation happens before both the form and index are durable.
     state.active[key] = id;
@@ -521,9 +666,10 @@ async function submitApplication(dir, interaction, id, options) {
   const record = await resumeRecord(dir, interaction.client, id, options);
   await answer(interaction, 'Your application has been submitted privately.\n\n' + description(record));
 }
-async function approveApplication(dir, interaction, id, options) {
+async function approveApplication(dir, interaction, id, options, acknowledgement = Promise.resolve(null)) {
   let existing;
   await lock(dir + ':application:' + id, async () => {
+    const ack = await acknowledgement; if (ack) throw ack;
     const { state, guild, botId } = await bound(dir, interaction.client);
     const record = await readRecord(dir, id, state);
     verifyPrivate(interaction, record, botId);
@@ -532,24 +678,37 @@ async function approveApplication(dir, interaction, id, options) {
     if (state.active[slot(record.userId, record.kind)] !== id) throw problem('STATE_INVALID');
     const { channel } = await loadPrivateChannel(dir, interaction.client, record);
     await summaryMessage(channel, record, botId);
-    await authorizeNewDecision(dir, interaction, record, guild, botId);
-    record.status = 'approving';
-    record.decision = { action: 'approve', actorId: interaction.user.id, at: now(options), reason: '' };
-    await saveRecord(dir, record);
+    const assertAccess = await authorizeNewDecision(dir, interaction, record, guild, botId);
+    await updateState(dir, interaction.client, async current => {
+      const latest = await readRecord(dir, record.nonce, current);
+      const key = slot(record.userId, record.kind);
+      if (latest.userId !== record.userId || latest.kind !== record.kind || current.active[key] !== record.nonce ||
+          current.latest[key] !== record.nonce) throw problem('STATE_INVALID');
+      if (latest.status !== 'pending') throw problem('APPLICATION_BUSY');
+      verifyPrivate(interaction, latest, botId);
+      assertAccess();
+      ensureApplicationWorkflow(latest, now(options)); assertApplicationDecisionBudget(latest);
+      latest.status = 'approving';
+      latest.decision = { action: 'approve', actorId: interaction.user.id, at: now(options), reason: '' };
+      await saveRecord(dir, latest);
+    });
   });
   if (existing && existing.status !== 'approving') return answer(interaction, 'This application already has a decision in progress or is archived.\n\n' + description(existing));
   const record = await resumeRecord(dir, interaction.client, id, options);
   await answer(interaction, 'Application approved. The matching Discord role has been confirmed and the channel is archived.\n\n' + description(record));
 }
 async function authorizeNewDecision(dir, interaction, record, guild, botId) {
-  await assertCurrentAdministrator(guild, interaction.user.id);
+  const authority = await assertCurrentAdministrator(guild, interaction.user.id);
   // The member lookup is another network wait. Verify the exact private
   // surface again before saving a new decision based on its content.
   const { channel } = await loadPrivateChannel(dir, interaction.client, record);
   await summaryMessage(channel, record, botId);
   // A final summary read can itself outlive a privacy or destination change.
   // Do not save a new approval/decline against that earlier channel snapshot.
-  await loadPrivateChannel(dir, interaction.client, record);
+  const surface = await loadPrivateChannel(dir, interaction.client, record);
+  const assertAccess = () => { authority.assertCurrent(); surface.assertCurrent(); };
+  assertAccess();
+  return assertAccess;
 }
 async function declineApplication(dir, interaction, id, options) {
   const initial = await bound(dir, interaction.client);
@@ -570,7 +729,7 @@ async function declineApplication(dir, interaction, id, options) {
     if (typeof reason !== 'string' || !reason.trim() || reason.length > LIMITS.reason) throw problem('FORM_INVALID');
     const { channel } = await loadPrivateChannel(dir, interaction.client, record);
     await summaryMessage(channel, record, botId);
-    await authorizeNewDecision(dir, interaction, record, guild, botId);
+    const assertAccess = await authorizeNewDecision(dir, interaction, record, guild, botId);
     // Remote reads must not hold the native modal's local state queue. A new
     // form or an expired nonce can supersede this decline while they wait.
     await updateState(dir, interaction.client, async (current, context) => {
@@ -581,6 +740,8 @@ async function declineApplication(dir, interaction, id, options) {
           current.active[key] !== record.nonce || current.latest[key] !== record.nonce) throw problem('STATE_INVALID');
       verifyPrivate(interaction, latest, context.botId);
       if (latest.status !== 'pending') throw problem('APPLICATION_BUSY');
+      assertAccess();
+      ensureApplicationWorkflow(latest, now(options)); assertApplicationDecisionBudget(latest);
       latest.status = 'declining';
       latest.decision = { action: 'decline', actorId: interaction.user.id, at: now(options), reason: reason.trim() };
       // Persist the decision first. If consuming the form fails, recovery keeps
@@ -592,6 +753,192 @@ async function declineApplication(dir, interaction, id, options) {
   });
   const record = await resumeRecord(dir, interaction.client, applicationNonce, options);
   await answer(interaction, 'The decision and reason have been saved. The private application is archived.\n\n' + description(record));
+}
+async function authorizeApplicationAccess(dir, interaction, record, administratorOnly = false, readOnly = false) {
+  const { guild, botId } = await bound(dir, interaction.client);
+  const staff = administratorOnly || interaction.user.id !== record.userId;
+  const expectedClosed = finalStatus(record.status);
+  const initial = await loadPrivateChannel(dir, interaction.client, record, true, readOnly);
+  if (initial.closed !== expectedClosed) throw problem('PRIVATE_CHANNEL_CONFLICT');
+  await summaryMessage(initial.channel, record, botId);
+  let authority;
+  if (staff) {
+    authority = await assertCurrentAdministrator(guild, interaction.user.id);
+    const refreshed = await loadPrivateChannel(dir, interaction.client, record, true, readOnly);
+    if (refreshed.closed !== expectedClosed) throw problem('PRIVATE_CHANNEL_CONFLICT');
+    await summaryMessage(refreshed.channel, record, botId);
+  }
+  const current = await loadPrivateChannel(dir, interaction.client, record, true, readOnly);
+  if (current.closed !== expectedClosed) throw problem('PRIVATE_CHANNEL_CONFLICT');
+  const assertAccess = () => { authority?.assertCurrent(); current.assertCurrent(); };
+  assertAccess();
+  return assertAccess;
+}
+async function submitFollowup(dir, interaction, id, options) {
+  const initial = await bound(dir, interaction.client);
+  const initialForm = formFor(initial.state, interaction, id, options);
+  if (!['request_info', 'add_details'].includes(initialForm.kind)) throw problem('FORM_INVALID');
+  const text = normalizeApplicationNote(interaction.fields.getTextInputValue('note'));
+  await lock(dir + ':application:' + initialForm.applicationNonce, async () => {
+    const { state, botId } = await bound(dir, interaction.client);
+    const form = formFor(state, interaction, id, options);
+    if (form.kind !== initialForm.kind || form.applicationNonce !== initialForm.applicationNonce) throw problem('FORM_INVALID');
+    const record = await readRecord(dir, form.applicationNonce, state);
+    verifyPrivate(interaction, record, botId);
+    if (record.status !== 'pending') throw problem('APPLICATION_BUSY');
+    const key = slot(record.userId, record.kind);
+    if (state.active[key] !== record.nonce || state.latest[key] !== record.nonce) throw problem('STATE_INVALID');
+    const assertAccess = await authorizeApplicationAccess(dir, interaction, record, form.kind === 'request_info');
+    let updated;
+    await updateState(dir, interaction.client, async (current, context) => {
+      const currentForm = formFor(current, interaction, id, options);
+      if (currentForm.kind !== form.kind || currentForm.applicationNonce !== record.nonce) throw problem('FORM_INVALID');
+      updated = await readRecord(dir, record.nonce, current);
+      verifyPrivate(interaction, updated, context.botId);
+      if (updated.userId !== record.userId || updated.kind !== record.kind || current.active[key] !== record.nonce ||
+          current.latest[key] !== record.nonce) throw problem('STATE_INVALID');
+      if (updated.status !== 'pending') throw problem('APPLICATION_BUSY');
+      assertAccess();
+      appendApplicationEvent(updated, { id: 'f:' + id, kind: form.kind, actorId: interaction.user.id, at: now(options), text });
+      // The immutable event is durable before consuming its form. A failed
+      // second write cannot create another question or replace the saved text.
+      await saveRecord(dir, updated);
+      delete current.forms[interaction.user.id];
+    });
+    const { guild } = await bound(dir, interaction.client);
+    await renderSummary(dir, interaction.client, updated, { ...options, emojiIds: options.emojiIds ?? await readEmojiIds(dir, guild) });
+    await answer(interaction, form.kind === 'request_info'
+      ? 'Your question is saved. The applicant can answer with Add Details; the full exchange appears in Application History.'
+      : 'Your details are saved in Application History. You can upload screenshots or examples directly in this private channel.');
+  });
+}
+async function changeAssignment(dir, interaction, id, action, options, acknowledgement) {
+  return lock(dir + ':application:' + id, async () => {
+    const ack = await acknowledgement; if (ack) throw ack;
+    const { state, guild, botId } = await bound(dir, interaction.client);
+    const record = await readRecord(dir, id, state);
+    verifyPrivate(interaction, record, botId);
+    if (!isAdmin(interaction, guild)) throw problem('ACTION_FORBIDDEN');
+    if (record.status !== 'pending') throw problem('APPLICATION_BUSY');
+    const key = slot(record.userId, record.kind);
+    if (state.active[key] !== id || state.latest[key] !== id) throw problem('STATE_INVALID');
+    const assertAccess = await authorizeApplicationAccess(dir, interaction, record, true);
+    let updated; let alreadyHandled = false;
+    await updateState(dir, interaction.client, async (current, context) => {
+      updated = await readRecord(dir, id, current);
+      verifyPrivate(interaction, updated, context.botId);
+      if (updated.userId !== record.userId || updated.kind !== record.kind || current.active[key] !== id || current.latest[key] !== id) throw problem('STATE_INVALID');
+      if (updated.status !== 'pending') throw problem('APPLICATION_BUSY');
+      assertAccess();
+      const workflow = ensureApplicationWorkflow(updated, now(options));
+      if (workflow.lastActionId && BigInt(interaction.id) <= BigInt(workflow.lastActionId)) { alreadyHandled = true; return; }
+      if (workflow.assigneeId && workflow.assigneeId !== interaction.user.id) throw problem('APPLICATION_CLAIM_CONFLICT');
+      if (action === 'claim' ? !workflow.assigneeId : !!workflow.assigneeId) {
+        appendApplicationEvent(updated, { id: 'i:' + interaction.id, kind: action === 'claim' ? 'claimed' : 'released',
+          actorId: interaction.user.id, at: now(options), text: '' });
+      }
+      updated.workflow.lastActionId = interaction.id;
+      assertApplicationDecisionBudget(updated);
+      await saveRecord(dir, updated);
+    });
+    if (alreadyHandled) return answer(interaction, 'That assignment action was already handled. Please use the application’s current buttons.');
+    if (renderPending(updated)) await renderSummary(dir, interaction.client, updated,
+      { ...options, emojiIds: options.emojiIds ?? await readEmojiIds(dir, guild) });
+    await answer(interaction, action === 'claim'
+      ? 'You are assigned to review this application. Use Request Info if anything is missing.'
+      : 'Your review assignment has been released. The application remains available to the team.');
+  });
+}
+function historyView(state, interaction, id, options) {
+  const view = state.historyViews?.[interaction.user.id];
+  if (!view || view.nonce !== id || view.userId !== interaction.user.id || view.guildId !== interaction.guildId ||
+      view.channelId !== interaction.channelId || !view.messageId || view.messageId !== interaction.message?.id ||
+      view.expiresAt <= now(options) || !isOwnedInteractionReply(interaction.message, interaction.client.user.id, applicationHistoryIds(id))) throw problem('APPLICATION_VIEW_INVALID');
+  return view;
+}
+function verifyHistorySnapshot(view, record, original = view) {
+  if (view.applicationNonce !== record.nonce || record.guildId !== view.guildId || record.channelId !== view.channelId ||
+      record.messageId !== view.sourceMessageId || view.entryCount > (record.workflow?.history.length || 0) ||
+      (view.includeDecision && (!finalStatus(record.status) || view.decisionKey !== decisionKey(record))) ||
+      ['applicationNonce', 'guildId', 'channelId', 'sourceMessageId', 'messageId', 'createdAt', 'expiresAt',
+        'entryCount', 'includeDecision', 'decisionKey'].some(key => view[key] !== original[key])) throw problem('APPLICATION_VIEW_INVALID');
+}
+async function openHistory(dir, interaction, id, options, acknowledgement) {
+  return lock(dir + ':application:' + id, async () => {
+    const ack = await acknowledgement; if (ack) throw ack;
+    const { state, guild, botId } = await bound(dir, interaction.client);
+    const record = await readRecord(dir, id, state);
+    verifyPrivate(interaction, record, botId);
+    if (record.status !== 'pending' && !finalStatus(record.status)) throw problem('APPLICATION_BUSY');
+    const assertAccess = await authorizeApplicationAccess(dir, interaction, record, false, true);
+    const view = await updateState(dir, interaction.client, current => {
+      assertAccess();
+      current.historyViews ||= {};
+      for (const [userId, saved] of Object.entries(current.historyViews)) if (saved.expiresAt <= now(options)) delete current.historyViews[userId];
+      if (Object.keys(current.historyViews).length >= 500 && !current.historyViews[interaction.user.id]) throw problem('APPLICATION_LIMIT');
+      const createdAt = now(options); const includeDecision = finalStatus(record.status);
+      const value = { nonce: randomNonce(), applicationNonce: id, userId: interaction.user.id, guildId: record.guildId,
+        channelId: record.channelId, sourceMessageId: record.messageId, messageId: null, createdAt, expiresAt: createdAt + FORM_TTL,
+        page: 0, renderedPage: null, entryCount: record.workflow?.history.length || 0, includeDecision,
+        decisionKey: includeDecision ? decisionKey(record) : null, lastActionId: null };
+      current.historyViews[interaction.user.id] = value;
+      return value;
+    });
+    const payload = buildApplicationHistory(record, view, { emojiIds: options.emojiIds ?? await readEmojiIds(dir, guild) });
+    payload.flags = MessageFlags.IsComponentsV2;
+    assertAccess();
+    options.onHistoryEdit?.();
+    const reply = await interaction.editReply(payload);
+    if (!isOwnedInteractionReply(reply, botId, applicationHistoryIds(view.nonce)) || reply.channelId !== record.channelId ||
+        (reply.guildId != null && reply.guildId !== record.guildId)) throw problem('APPLICATION_VIEW_INVALID');
+    await updateState(dir, interaction.client, current => {
+      const saved = current.historyViews?.[interaction.user.id];
+      if (saved?.nonce !== view.nonce) throw problem('APPLICATION_VIEW_INVALID');
+      saved.messageId = reply.id; saved.renderedPage = view.page;
+    });
+  });
+}
+async function navigateHistory(dir, interaction, id, action, options, acknowledgement) {
+  return lock(dir + ':application-history:' + id, async () => {
+    const ack = await acknowledgement; if (ack) throw ack;
+    const initial = await bound(dir, interaction.client);
+    const initialView = historyView(initial.state, interaction, id, options);
+    return lock(dir + ':application:' + initialView.applicationNonce, async () => {
+      const { state, guild } = await bound(dir, interaction.client);
+      let view = historyView(state, interaction, id, options);
+      if (view.applicationNonce !== initialView.applicationNonce) throw problem('APPLICATION_VIEW_INVALID');
+      const record = await readRecord(dir, view.applicationNonce, state);
+      verifyHistorySnapshot(view, record, initialView);
+      if (record.status !== 'pending' && !finalStatus(record.status)) throw problem('APPLICATION_BUSY');
+      const assertAccess = await authorizeApplicationAccess(dir, interaction, record, false, true);
+      view = await updateState(dir, interaction.client, current => {
+        const saved = historyView(current, interaction, id, options);
+        verifyHistorySnapshot(saved, record, view);
+        assertAccess();
+        if (!saved.lastActionId || BigInt(interaction.id) > BigInt(saved.lastActionId)) {
+          // A lost edit response leaves a saved page awaiting confirmation.
+          // The next click repairs that page in place rather than skipping it.
+          if (saved.page === saved.renderedPage) {
+            const lastPage = saved.entryCount + (saved.includeDecision ? 1 : 0);
+            saved.page = action === 'first' ? 0 : action === 'last' ? lastPage
+              : action === 'next' ? Math.min(saved.page + 1, lastPage) : Math.max(saved.page - 1, 0);
+          }
+          saved.lastActionId = interaction.id;
+        }
+        return saved;
+      });
+      const payload = buildApplicationHistory(record, view, { emojiIds: options.emojiIds ?? await readEmojiIds(dir, guild) });
+      payload.flags = MessageFlags.IsComponentsV2;
+      assertAccess();
+      options.onHistoryEdit?.();
+      await interaction.editReply(payload);
+      await updateState(dir, interaction.client, current => {
+        const saved = historyView(current, interaction, id, options);
+        if (saved.applicationNonce !== record.nonce || saved.page !== view.page || saved.lastActionId !== view.lastActionId) throw problem('APPLICATION_VIEW_INVALID');
+        saved.renderedPage = view.page;
+      });
+    });
+  });
 }
 async function discoverApplication(dir, interaction, id, kind, alreadyActive = false) {
   return lock(dir + ':application:' + id, async () => {
@@ -617,7 +964,7 @@ async function discoverApplication(dir, interaction, id, kind, alreadyActive = f
         }
       };
       validate(initial);
-      await fetchOwnedMessage(initial, record.messageId, botId, privateIds(record.nonce));
+      await summaryMessage(initial, record, botId);
       validate(await guild.channels.fetch(record.channelId, { force: true }));
       return (alreadyActive && !finalStatus(record.status) ? 'You already have an application of this type in progress.\n\n' : '') + description(record);
     } catch (error) {
@@ -648,16 +995,24 @@ async function handleApplicationInteraction(interaction, options = {}) {
   if (typeof id !== 'string' || !id.startsWith('pc:apply:')) return false;
   const button = interaction.isButton?.() === true;
   const modal = interaction.isModalSubmit?.() === true;
-  if ((!button && !modal) || interaction.deferred || interaction.replied) return false;
+  if ((!button && !modal) || interaction.deferred || interaction.replied || interaction.user?.bot) return false;
+  const privateRoute = button && ['approve', 'decline', 'claim', 'release', 'info', 'details', 'history']
+    .find(action => id.startsWith(IDS[action]) && nonce(id.slice(IDS[action].length)));
+  const viewRoute = button && ['first', 'previous', 'next', 'last']
+    .find(action => id.startsWith(IDS[action]) && nonce(id.slice(IDS[action].length)));
+  if ((privateRoute || viewRoute) && !snowflake(interaction.id)) return false;
+  if (viewRoute && !isOwnedInteractionReply(interaction.message, interaction.client?.user?.id,
+    applicationHistoryIds(id.slice(IDS[viewRoute].length)))) return false;
   let acknowledgementStarted = false;
   let acknowledgementConfirmed = false;
+  let historyEditStarted = false;
   try {
     const dir = dataDirectory(options);
     const formKind = button && [IDS.tester, IDS.creator].includes(id) ? (id === IDS.tester ? 'tester' : 'creator')
-      : button && id.startsWith(IDS.decline) && nonce(id.slice(IDS.decline.length)) ? 'decline' : null;
+      : ({ decline: 'decline', info: 'request_info', details: 'add_details' })[privateRoute] || null;
     if (formKind) {
       const { form, current } = await openForm(dir, interaction, formKind, options,
-        formKind === 'decline' ? id.slice(IDS.decline.length) : null);
+        privateRoute ? id.slice(IDS[privateRoute].length) : null);
       // Only bounded local state precedes this one initial response.
       acknowledgementStarted = true;
       if (current) {
@@ -668,34 +1023,55 @@ async function handleApplicationInteraction(interaction, options = {}) {
       acknowledgementConfirmed = true;
     } else {
       acknowledgementStarted = true;
-      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-      acknowledgementConfirmed = true;
+      const acknowledgement = (viewRoute ? interaction.deferUpdate() : interaction.deferReply({ flags: MessageFlags.Ephemeral })).then(() => {
+        acknowledgementConfirmed = true; return null;
+      }, error => error);
+      // These queues are reserved before the independent ACK resolves. A slow
+      // first response must not let a later assignment undo a newer action.
+      if (viewRoute) {
+        await navigateHistory(dir, interaction, id.slice(IDS[viewRoute].length), viewRoute,
+          { ...options, onHistoryEdit: () => { historyEditStarted = true; } }, acknowledgement); return true;
+      }
+      if (privateRoute === 'history') {
+        await openHistory(dir, interaction, id.slice(IDS.history.length),
+          { ...options, onHistoryEdit: () => { historyEditStarted = true; } }, acknowledgement); return true;
+      }
+      if (['claim', 'release'].includes(privateRoute)) {
+        await changeAssignment(dir, interaction, id.slice(IDS[privateRoute].length), privateRoute, options, acknowledgement); return true;
+      }
+      if (privateRoute === 'approve') {
+        await approveApplication(dir, interaction, id.slice(IDS.approve.length), options, acknowledgement); return true;
+      }
+      const ack = await acknowledgement; if (ack) throw ack;
       if (button && id === IDS.mine) await mine(dir, interaction);
-      else if (button && id.startsWith(IDS.approve) && nonce(id.slice(IDS.approve.length))) {
-        await approveApplication(dir, interaction, id.slice(IDS.approve.length), options);
-      } else if (modal && id.startsWith(IDS.submit) && nonce(id.slice(IDS.submit.length))) {
+      else if (modal && id.startsWith(IDS.submit) && nonce(id.slice(IDS.submit.length))) {
         const formId = id.slice(IDS.submit.length);
         const { state } = await bound(dir, interaction.client);
         const form = formFor(state, interaction, formId, options);
         if (form.kind === 'decline') await declineApplication(dir, interaction, formId, options);
+        else if (['request_info', 'add_details'].includes(form.kind)) await submitFollowup(dir, interaction, formId, options);
         else await submitApplication(dir, interaction, formId, options);
       } else throw problem('FORM_INVALID');
     }
   } catch (error) {
     // Transport failure does not prove that Discord rejected the initial ACK.
     // Never retry it or start a decision without confirmed acknowledgement.
-    if ((acknowledgementStarted && !acknowledgementConfirmed) || interaction.replied) return true;
+    if ((acknowledgementStarted && !acknowledgementConfirmed) || historyEditStarted || interaction.replied) return true;
     const code = safeCode(error, EXTRA_CODES);
     const wording = code === 'STATE_INVALID' && [IDS.mine, IDS.tester, IDS.creator].includes(id)
       ? 'Your saved application reference could not be verified. No application was replaced or reset. Ask a server administrator to check it.'
       : {
-      ACTION_FORBIDDEN: 'Only server administrators can review applications.',
-      ADMIN_REQUIRED: 'You no longer have current server administrator access. No new application decision was saved.',
-      ADMIN_STATE_UNCERTAIN: 'Current administrator access could not be verified. No new application decision was saved. Try again from the original application.',
-      FORM_INVALID: 'This form or button no longer matches an active application. Open a fresh form from the application panel.',
-      FORM_EXPIRED: 'This form expired. Open a fresh form from the application panel.',
+      ACTION_FORBIDDEN: 'Only server administrators can review, claim or request information. Applicants can add details and read their own application history.',
+      ADMIN_REQUIRED: 'You no longer have current server administrator access. No new review action was saved or private history released.',
+      ADMIN_STATE_UNCERTAIN: 'Current administrator access could not be verified. No new review action was saved or private history released. Try again from the original application.',
+      FORM_INVALID: 'This form or button no longer matches an active application. Open a fresh form using the original panel or your private application’s current buttons.',
+      FORM_EXPIRED: 'This form expired. Open a fresh form using the original panel or your private application’s current buttons.',
       APPLICATION_ALREADY_PENDING: 'You already have a pending application of this type. Use My Applications to return to it.',
       APPLICATION_BUSY: 'This application already has a decision in progress or is archived.',
+      APPLICATION_CLAIM_CONFLICT: 'Another administrator is assigned to this application. Only that reviewer can release their claim.',
+      APPLICATION_HISTORY_LIMIT: 'This application’s recorded activity is full. Its history remains available and an administrator can still approve or decline.',
+      APPLICATION_RECORD_CAPACITY: 'This application’s saved data needs administrator attention before another update. Its original form, notes and decision have been preserved.',
+      APPLICATION_VIEW_INVALID: 'This history view has expired or no longer matches your private application. Open Application History again from the original application.',
     }[code] || 'This action could not finish yet. Saved applications and decisions will be retried automatically. Use My Applications to check the status. (' + code + ')';
     if (!interaction.replied) await answer(interaction, wording).catch(() => {});
   }

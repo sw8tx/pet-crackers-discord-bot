@@ -84,14 +84,18 @@ function canUseTicket(interaction, report, guild) {
   return interaction.user.id === report.openerId || staff(interaction, guild);
 }
 async function authorizeTicket(dir, interaction, report, guild, administratorOnly = false) {
+  let authority;
   if (administratorOnly || interaction.user.id !== report.openerId) {
-    await assertCurrentAdministrator(guild, interaction.user.id);
+    authority = await assertCurrentAdministrator(guild, interaction.user.id);
     const channel = await ticketChannel(dir, interaction.client, report, report.status === 'closed');
     await existingMessage(channel, report.messageId, interaction.client.user.id, report.nonce);
   }
   // Both member and staff actions must use privacy evidence newer than the
   // final summary read, including the read following a staff-authority check.
-  await ticketChannel(dir, interaction.client, report, report.status === 'closed');
+  const surface = await ticketSurface(dir, interaction.client, report, report.status === 'closed');
+  const assertAccess = () => { authority?.assertCurrent(); surface.assertCurrent(); };
+  assertAccess();
+  return assertAccess;
 }
 function freshWorkflow() {
   return { schema: 1, stage: 'open', assigneeId: null, lastNote: null, history: [],
@@ -668,14 +672,36 @@ async function existingMessage(channel, messageId, botId, id) {
   if (message.id !== messageId || !owned(message, botId, id)) throw problem('MESSAGE_CONFLICT');
   return message;
 }
-async function ticketChannel(dir, client, report, closed) {
+async function ticketSurface(dir, client, report, closed) {
   const { state, guild } = await bound(dir, client);
+  const cache = guild.channels.cache;
   await permissions(guild);
   const category = await guild.channels.fetch(state.categoryId, { force: true });
   if (!category || category.id !== state.categoryId) throw problem('PRIVATE_CHANNEL_CONFLICT');
   privateChannel(category, guild, client.user.id);
   const channel = await guild.channels.fetch(report.channelId, { force: true });
-  return validateTicketChannel(channel, report, state, guild, client.user.id, closed);
+  const assertCurrent = () => {
+    if (category?.id !== state.categoryId) throw problem('PRIVATE_CHANNEL_CONFLICT');
+    privateChannel(category, guild, client.user.id);
+    validateTicketChannel(channel, report, state, guild, client.user.id, closed);
+    if (cache && guild.channels.cache !== cache) throw problem('PRIVATE_CHANNEL_CONFLICT');
+    // Forced SDK reads populate this cache. A ChannelDelete during the later
+    // channel lookup invalidates the earlier category response as well.
+    if (cache && (!cache.has(state.categoryId) || !cache.has(report.channelId))) throw problem('SAVED_CHANNEL_UNAVAILABLE');
+    const currentCategory = cache?.get?.(state.categoryId); const currentChannel = cache?.get?.(report.channelId);
+    if (currentCategory) {
+      if (currentCategory.id !== state.categoryId) throw problem('PRIVATE_CHANNEL_CONFLICT');
+      privateChannel(currentCategory, guild, client.user.id);
+    }
+    if (currentChannel) validateTicketChannel(currentChannel, report, state, guild, client.user.id, closed);
+  };
+  // Both exact REST bindings must still be private after the last channel
+  // read. Later known SDK changes only invalidate this captured evidence.
+  assertCurrent();
+  return { channel, assertCurrent };
+}
+async function ticketChannel(dir, client, report, closed) {
+  return (await ticketSurface(dir, client, report, closed)).channel;
 }
 function renderPending(report) {
   return !report.workflow || report.workflow.uiVersion !== TICKET_UI_VERSION ||
@@ -1169,7 +1195,8 @@ async function closeReport(dir, interaction, id, options, acknowledgement) {
     if (!['open', 'closed'].includes(report.status)) throw problem('REPORT_BUSY');
     const channel = await ticketChannel(dir, interaction.client, report, report.status === 'closed');
     await existingMessage(channel, report.messageId, interaction.client.user.id, id);
-    await authorizeTicket(dir, interaction, report, guild);
+    const assertAccess = await authorizeTicket(dir, interaction, report, guild);
+    assertAccess();
     if (report.status === 'closed') {
       workflow(report).lastActionId = interaction.id; await saveReport(dir, report);
       return answer(interaction, 'This report is already closed.');
@@ -1234,9 +1261,8 @@ async function submitActionForm(dir, interaction, id, options) {
     await existingMessage(channel, report.messageId, interaction.client.user.id, report.nonce);
     // A prior durable note can finish its summary/consumed-form recovery.
     // Only a new staff note needs fresh authority for another mutation.
-    if (!workflow(report).history.some(entry => entry.id === id)) {
-      await authorizeTicket(dir, interaction, report, guild, initial.action === 'request_info');
-    }
+    const assertAccess = !workflow(report).history.some(entry => entry.id === id)
+      ? await authorizeTicket(dir, interaction, report, guild, initial.action === 'request_info') : null;
     await lock(dir + ':action:' + interaction.user.id, async () => {
       const form = checkActionForm(await readJson(actionPath(dir, interaction.user.id), 4096), interaction, id, options);
       if (form.reportNonce !== report.nonce || form.action !== initial.action) throw problem('FORM_INVALID');
@@ -1245,6 +1271,7 @@ async function submitActionForm(dir, interaction, id, options) {
       if (recorded) {
         if (recorded.actorId !== interaction.user.id || recorded.kind !== form.action) throw problem('STATE_INVALID');
       } else {
+        assertAccess();
         appendHistory(report, form.action, interaction.user.id, options, text.trim(), id);
         if (form.action === 'request_info') value.stage = 'waiting_on_member';
         else if (interaction.user.id === report.openerId) value.stage = value.assigneeId ? 'in_review' : 'open';
@@ -1270,7 +1297,8 @@ async function claimReport(dir, interaction, id, options, release = false, ackno
     if (report.status !== 'open' || state.active[report.openerId] !== id) throw problem('REPORT_BUSY');
     const channel = await ticketChannel(dir, interaction.client, report, false);
     await existingMessage(channel, report.messageId, interaction.client.user.id, id);
-    await authorizeTicket(dir, interaction, report, guild, true);
+    const assertAccess = await authorizeTicket(dir, interaction, report, guild, true);
+    assertAccess();
     const value = workflow(report);
     if (value.assigneeId && value.assigneeId !== interaction.user.id) throw problem('CLAIM_CONFLICT');
     // Claim and release are directional. A repeated/stale Claim click cannot
@@ -1299,7 +1327,8 @@ async function reopenReport(dir, interaction, id, options, acknowledgement) {
     if (report.status === 'open') {
       const channel = await ticketChannel(dir, interaction.client, report, false);
       await existingMessage(channel, report.messageId, interaction.client.user.id, id);
-      await authorizeTicket(dir, interaction, report, guild);
+      const assertAccess = await authorizeTicket(dir, interaction, report, guild);
+      assertAccess();
       workflow(report).lastActionId = interaction.id; await saveReport(dir, report);
       return answer(interaction, 'This report is already open.', report.channelId);
     }
@@ -1308,8 +1337,9 @@ async function reopenReport(dir, interaction, id, options, acknowledgement) {
       if (workflow(report).history.length >= MAX_HISTORY - 1) throw problem('HISTORY_LIMIT');
       const channel = await ticketChannel(dir, interaction.client, report, true);
       await existingMessage(channel, report.messageId, interaction.client.user.id, id);
-      await authorizeTicket(dir, interaction, report, guild);
+      const assertAccess = await authorizeTicket(dir, interaction, report, guild);
       const intent = await updateState(dir, interaction.client, current => {
+        assertAccess();
         if (current.active[report.openerId] && current.active[report.openerId] !== id) throw problem('REPORT_LIMIT');
         if (!current.active[report.openerId] && Object.keys(current.active).length >= 500) throw problem('REPORT_LIMIT');
         current.pendingReopens ||= {};
@@ -1338,12 +1368,13 @@ async function downloadReport(dir, interaction, id, options) {
     if (!['open', 'closed'].includes(report.status)) throw problem('REPORT_BUSY');
     const channel = await ticketChannel(dir, interaction.client, report, report.status === 'closed');
     await existingMessage(channel, report.messageId, interaction.client.user.id, id);
-    await authorizeTicket(dir, interaction, report, guild);
+    const assertAccess = await authorizeTicket(dir, interaction, report, guild);
     const file = buildBugReportExport(report, { exportedAt: new Date(now(options)) });
     const payload = buildBugReportStatus({ message: 'Your report export includes the form, attachment details and actions recorded with the report buttons. Messages typed directly in the channel are not included.' });
     payload.flags = MessageFlags.IsComponentsV2;
     payload.components.push(new FileBuilder().setURL('attachment://' + file.name).toJSON());
     payload.files = [file];
+    assertAccess();
     await interaction.editReply(payload);
   });
 }

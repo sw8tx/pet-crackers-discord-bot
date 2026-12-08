@@ -3,7 +3,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { MessageFlags, PermissionFlagsBits: P } = require('discord.js');
+const { ChannelType, MessageFlags, PermissionFlagsBits: P } = require('discord.js');
 const {
   dataDirectory, readJson, writeJson, lock, problem, safeCode, snowflake, nonce, object, now,
   loadLayout, getPublicChannel, isOwnedMessage, componentIds, findOwnedMessage, fetchOwnedMessage, ensurePublicPanel,
@@ -30,7 +30,7 @@ const INTEGRITY_RECORDS = 25;
 const INTEGRITY_BYTES = 4 * 1024 * 1024;
 const EXTRA_CODES = ['FORM_INVALID', 'FORM_EXPIRED', 'ACTION_FORBIDDEN', 'GIVEAWAY_CLOSED',
   'GIVEAWAY_LIMIT', 'GIVEAWAY_CAPACITY', 'GIVEAWAY_COOLDOWN', 'DRAW_INVALID', 'ADMIN_REQUIRED', 'ADMIN_STATE_UNCERTAIN',
-  'INTEGRITY_CHECK_PENDING'];
+  'INTEGRITY_CHECK_PENDING', 'CHANNEL_STATE_UNCERTAIN'];
 const indexPath = dir => path.join(dir, 'giveaways.json');
 const recordsPath = dir => path.join(dir, 'giveaways', 'items');
 const stateLock = dir => dir + ':giveaways-state';
@@ -246,6 +246,27 @@ function recordSource(record, interaction, botId) {
   if (!record.messageId || record.messageId !== interaction.message?.id || record.guildId !== interaction.guildId ||
       record.channelId !== interaction.channelId || !isOwnedMessage(interaction.message, botId, giveawayCardIds(record.nonce))) throw problem('FORM_INVALID');
 }
+function assertSurface(surface, binding, botId) {
+  const { channel, guild, me } = surface;
+  if (guild.id !== binding.guildId || channel.guildId !== binding.guildId || channel.id !== binding.channelId ||
+      surface.botId !== botId) throw problem('GUILD_BINDING_CONFLICT');
+  // The preceding REST read establishes the source. Gateway removal or SDK
+  // instance replacement can only invalidate it, never authorize a new one.
+  if (typeof guild.channels?.cache?.get !== 'function' || guild.channels.cache.get(binding.channelId) !== channel) {
+    throw problem('CHANNEL_STATE_UNCERTAIN');
+  }
+  if (![ChannelType.GuildText, ChannelType.GuildAnnouncement].includes(channel.type)) throw problem('CHANNEL_TYPE_CONFLICT');
+  if (guild.available === false || channel.viewable === false || (BigInt(channel.flags?.bitfield || 0) & (1n << 17n)) ||
+      channel.permissionsFor(guild.roles.everyone)?.has(P.ViewChannel) !== true) throw problem('PRIVATE_CHANNEL_CONFLICT');
+  if (![P.ViewChannel, P.SendMessages, P.ReadMessageHistory].every(bit => channel.permissionsFor(me)?.has(bit) === true)) {
+    throw problem('MISSING_PERMISSIONS');
+  }
+}
+async function freshSurface(client, dir, binding, botId) {
+  const surface = await getPublicChannel(client, dir, 'giveaways');
+  assertSurface(surface, binding, botId);
+  return surface;
+}
 function cancellationRecord(interaction) {
   // The legacy modal ID contains only its form nonce. Its exact original bot
   // card also carries the record nonce, so reserve that record's queue before
@@ -307,20 +328,26 @@ async function createGiveaway(dir, interaction, formId, options) {
     validateRecord(existing, formId, source.state);
     if (existing.hostId !== interaction.user.id || existing.sourceMessageId !== initialForm.sourceMessageId) throw problem('FORM_INVALID');
   }
-  const { channel, botId } = await getPublicChannel(interaction.client, dir, 'giveaways');
+  const { botId } = source;
+  const { channel } = await freshSurface(interaction.client, dir, source.state, botId);
   await fetchOwnedMessage(channel, interaction.message.id, botId, PANEL_IDS);
+  let authority;
   if (!existing) {
     if (!administrator(interaction, source.guild)) throw problem('ACTION_FORBIDDEN');
     // Keep remote authority reads outside form/state locks. Opening a new
     // native modal must not wait behind a previous submission's network call.
-    await assertCurrentAdministrator(source.guild, interaction.user.id);
-    const refreshed = await getPublicChannel(interaction.client, dir, 'giveaways');
+    authority = await assertCurrentAdministrator(source.guild, interaction.user.id);
+    const refreshed = await freshSurface(interaction.client, dir, source.state, botId);
     await fetchOwnedMessage(refreshed.channel, interaction.message.id, botId, PANEL_IDS);
   }
+  const surface = await freshSurface(interaction.client, dir, source.state, botId);
   const record = await lock(formLock(dir, interaction.user.id), () => lock(stateLock(dir), async () => {
     const { state } = await panelSource(dir, interaction);
     const form = validateForm(await readJson(formPath(dir, interaction.user.id), 4096), interaction, formId, options);
     if (form.kind !== 'create') throw problem('FORM_INVALID');
+    // Keep the native-modal queue local. Notice known gateway permission
+    // changes during its filesystem reads without adding a network wait here.
+    assertSurface(surface, state, botId);
     if (existing && !state.records[formId]) indexRecord(state, await readRecord(dir, formId, state));
     let record;
     if (state.records[formId]) {
@@ -331,6 +358,7 @@ async function createGiveaway(dir, interaction, formId, options) {
       if (Object.keys(state.active).length >= MAX_ACTIVE) throw problem('GIVEAWAY_LIMIT');
       if (Object.keys(state.records).length >= MAX_RECORDS) throw problem('GIVEAWAY_CAPACITY');
       await assertCreationReady(dir, state);
+      assertSurface(surface, state, botId);
       if (Object.values(state.records).some(meta => meta.hostId === interaction.user.id && meta.createdAt + CREATE_COOLDOWN > now(options))) throw problem('GIVEAWAY_COOLDOWN');
       const createdAt = now(options);
       record = { schema: 1, version: VERSION, nonce: formId, guildId: state.guildId, channelId: state.channelId,
@@ -339,6 +367,7 @@ async function createGiveaway(dir, interaction, formId, options) {
         status: 'open', entries: {}, winners: [], finalizedAt: null, finalizedBy: null, finalInteractionId: null, cancelReason: '',
         messageId: null, messageAttempted: false, unavailable: false, revision: 0, renderedRevision: null, renderHash: null, uiVersion: null };
       validateRecord(record, formId, state);
+      authority.assertCurrent();
       await saveRecord(dir, record);
       state.records[formId] = { hostId: record.hostId, createdAt, endsAt: record.endsAt, queued: true };
       state.active[formId] = true;
@@ -350,7 +379,10 @@ async function createGiveaway(dir, interaction, formId, options) {
   }));
   try {
     const posted = await resumeRecord(dir, interaction.client, record.nonce, options);
-    await answer(interaction, posted.unavailable ? 'The saved giveaway’s original message is no longer available.' : 'Your giveaway is ready. Members can enter from its public card.', posted);
+    const text = posted.unavailable ? 'The saved giveaway’s original message is no longer available.'
+      : posted.status !== 'open' ? 'This saved giveaway is already closed. Its outcome is preserved.'
+        : 'Your giveaway is ready. Members can enter from its public card.';
+    await answer(interaction, text, posted);
   } catch { await answer(interaction, 'The giveaway is saved. Publishing is still being checked; use Active Giveaways before creating another one.'); }
 }
 function needsRender(record, hash) {
@@ -382,9 +414,13 @@ async function finishRecord(dir, record, actorId, interactionId, options, cancel
   await saveRecord(dir, record);
   return true;
 }
-async function renderRecord(dir, record, message, botId, options) {
+async function renderRecord(dir, client, record, message, botId, options) {
   const { payload, hash } = payloadFor(record, options);
   if (!needsRender(record, hash)) return false;
+  // Entry/result persistence can outlive the source check. Keep its saved
+  // outcome, but do not edit a destination whose current binding changed.
+  await freshSurface(client, dir, record, botId);
+  if (message.id !== record.messageId || !isOwnedMessage(message, botId, giveawayCardIds(record.nonce))) throw problem('MESSAGE_CONFLICT');
   const edited = await message.edit(payload);
   if (edited.id !== record.messageId || !isOwnedMessage(edited, botId, giveawayCardIds(record.nonce))) throw problem('MESSAGE_CONFLICT');
   record.renderedRevision = record.revision;
@@ -395,12 +431,12 @@ async function renderRecord(dir, record, message, botId, options) {
 }
 async function resumeRecord(dir, client, id, options) {
   return lock(recordLock(dir, id), async () => {
-    const { state, guild } = await bound(client, dir);
+    const { state, guild, botId } = await bound(client, dir);
     options = { ...options, emojiIds: await readEmojiIds(dir, guild) };
     if (!state.records[id]) throw problem('STATE_INVALID');
     const record = await readRecord(dir, id, state);
     if (record.unavailable) { await releaseActive(dir, client, id); return record; }
-    const { channel, botId } = await getPublicChannel(client, dir, 'giveaways');
+    const { channel } = await freshSurface(client, dir, record, botId);
     let message;
     try {
       message = record.messageId ? await fetchOwnedMessage(channel, record.messageId, botId, giveawayCardIds(id))
@@ -421,9 +457,22 @@ async function resumeRecord(dir, client, id, options) {
       record.messageAttempted = true;
       await saveRecord(dir, record);
       const { payload, hash } = payloadFor(record, options);
-      try { message = await channel.send({ ...payload, nonce: id, enforceNonce: true }); }
+      let sendStarted = false;
+      try {
+        const current = await freshSurface(client, dir, record, botId);
+        if (record.endsAt <= now(options)) {
+          record.messageAttempted = false;
+          await finishRecord(dir, record, botId, null, options, 'Publishing did not complete before the entry deadline.');
+          await releaseActive(dir, client, id);
+          return record;
+        }
+        sendStarted = true;
+        message = await current.channel.send({ ...payload, nonce: id, enforceNonce: true });
+      }
       catch (error) {
-        if ([400, 401, 403, 404, 405, 413, 415, 422, 429].includes(error?.status)) {
+        // A failed preflight proves this attempt never reached POST. An
+        // uncertain send stays pending even if the channel later changes.
+        if (!sendStarted || [400, 401, 403, 404, 405, 413, 415, 422, 429].includes(error?.status)) {
           record.messageAttempted = false;
           await saveRecord(dir, record);
         }
@@ -437,7 +486,7 @@ async function resumeRecord(dir, client, id, options) {
       await saveRecord(dir, record);
     }
     if (record.status === 'open' && record.endsAt <= now(options)) await finishRecord(dir, record, botId, null, options);
-    await renderRecord(dir, record, message, botId, options);
+    await renderRecord(dir, client, record, message, botId, options);
     if (record.status !== 'open') await releaseActive(dir, client, id);
     return record;
   });
@@ -451,21 +500,28 @@ async function changeEntry(dir, interaction, id, action, options, acknowledgemen
     if (!state.records[id]) throw problem('FORM_INVALID');
     const record = await readRecord(dir, id, state);
     recordSource(record, interaction, botId);
-    const { channel } = await getPublicChannel(interaction.client, dir, 'giveaways');
+    const { channel } = await freshSurface(interaction.client, dir, record, botId);
     let message;
     try { message = await fetchOwnedMessage(channel, record.messageId, botId, giveawayCardIds(id)); }
     catch (error) { return markUnavailable(dir, interaction.client, record, error); }
+    await freshSurface(interaction.client, dir, record, botId);
     let response;
     if (record.status !== 'open') response = 'This giveaway is closed. Its saved result will not be drawn again.';
     else if (record.endsAt <= now(options) || action === 'end') {
+      let authority;
       if (action === 'end' && record.endsAt > now(options)) {
         if (!administrator(interaction, guild)) throw problem('ACTION_FORBIDDEN');
-        await assertCurrentAdministrator(guild, interaction.user.id);
-        const refreshed = await getPublicChannel(interaction.client, dir, 'giveaways');
+        authority = await assertCurrentAdministrator(guild, interaction.user.id);
+        const refreshed = await freshSurface(interaction.client, dir, record, botId);
         try { message = await fetchOwnedMessage(refreshed.channel, record.messageId, botId, giveawayCardIds(id)); }
         catch (error) { return markUnavailable(dir, interaction.client, record, error); }
+        await freshSurface(interaction.client, dir, record, botId);
       }
       const manual = action === 'end' && record.endsAt > now(options);
+      if (manual) {
+        if (!authority) throw problem('ADMIN_STATE_UNCERTAIN');
+        authority.assertCurrent();
+      }
       await finishRecord(dir, record, manual ? interaction.user.id : botId, manual ? interaction.id : null, options);
       response = manual ? 'The giveaway has ended. Its winners are saved.' : 'The entry deadline has passed. The draw has now been completed.';
     } else {
@@ -481,7 +537,7 @@ async function changeEntry(dir, interaction, id, action, options, acknowledgemen
         response = entered ? 'You are entered! One entry is saved for you.' : 'You have left this giveaway.';
       }
     }
-    try { await renderRecord(dir, record, message, botId, options); }
+    try { await renderRecord(dir, interaction.client, record, message, botId, options); }
     catch { await answer(interaction, response + ' The public card is still refreshing.', record); return; }
     if (record.status !== 'open') await releaseActive(dir, interaction.client, id);
     await answer(interaction, response, record);
@@ -499,30 +555,38 @@ async function cancelGiveaway(dir, interaction, recordId, formId, options, ackno
     if (record.status !== 'open') throw problem('GIVEAWAY_CLOSED');
     const reason = interaction.fields.getTextInputValue('reason');
     if (typeof reason !== 'string' || !reason.trim() || reason.length > LIMITS.reason) throw problem('FORM_INVALID');
-    const { channel } = await getPublicChannel(interaction.client, dir, 'giveaways');
+    const { channel } = await freshSurface(interaction.client, dir, record, botId);
     let message;
     try { message = await fetchOwnedMessage(channel, record.messageId, botId, giveawayCardIds(record.nonce)); }
     catch (error) { return markUnavailable(dir, interaction.client, record, error); }
+    let surface = await freshSurface(interaction.client, dir, record, botId);
+    let authority;
     if (record.endsAt > now(options)) {
       if (!administrator(interaction, guild)) throw problem('ACTION_FORBIDDEN');
-      await assertCurrentAdministrator(guild, interaction.user.id);
-      const refreshed = await getPublicChannel(interaction.client, dir, 'giveaways');
+      authority = await assertCurrentAdministrator(guild, interaction.user.id);
+      const refreshed = await freshSurface(interaction.client, dir, record, botId);
       try { message = await fetchOwnedMessage(refreshed.channel, record.messageId, botId, giveawayCardIds(record.nonce)); }
       catch (error) { return markUnavailable(dir, interaction.client, record, error); }
+      surface = await freshSurface(interaction.client, dir, record, botId);
     }
     await lock(formLock(dir, interaction.user.id), async () => {
       // Recheck the form after remote reads. A new modal supersedes the old
       // one, and a cancellation must never replace a now-due natural draw.
       const current = validateForm(await readJson(formPath(dir, interaction.user.id), 4096), interaction, formId, options);
       if (current.kind !== 'cancel' || current.recordNonce !== recordId) throw problem('FORM_INVALID');
+      assertSurface(surface, record, botId);
       if (record.endsAt <= now(options)) await finishRecord(dir, record, botId, null, options);
-      else await finishRecord(dir, record, interaction.user.id, interaction.id, options, reason.trim());
+      else {
+        if (!authority) throw problem('ADMIN_STATE_UNCERTAIN');
+        authority.assertCurrent();
+        await finishRecord(dir, record, interaction.user.id, interaction.id, options, reason.trim());
+      }
       current.usedAt = now(options);
       await writeJson(formPath(dir, interaction.user.id), current);
     });
     const response = record.status === 'cancelled' ? 'The giveaway was cancelled with your public reason. Nobody was drawn.'
       : 'The entry deadline has passed. The draw has now been completed; it was not cancelled.';
-    try { await renderRecord(dir, record, message, botId, options); }
+    try { await renderRecord(dir, interaction.client, record, message, botId, options); }
     catch { await answer(interaction, response + ' The public card is still refreshing.', record); return; }
     await releaseActive(dir, interaction.client, record.nonce);
     await answer(interaction, response, record);

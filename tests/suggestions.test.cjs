@@ -1030,3 +1030,94 @@ test('a suggestion privatized or deleted during the administrator lookup cannot 
     if (change === 'private') assert.deepEqual(saved, idea);
   }
 });
+
+test('new suggestion reviews reject administrator revocation during final message or local form reads', async t => {
+  for (const boundary of ['message', 'local']) await t.test(boundary, async () => {
+    const env = await prepared(t); const idea = await publish(env);
+    const id = await openReview(env, idea, 'planned');
+    const revoke = () => { env.guild.ownerId = USER_ID; env.guild.administrators.delete(ADMIN_ID); };
+    if (boundary === 'message') {
+      const original = env.guild.channel.messages.fetch;
+      env.guild.channel.messages.fetch = async input => {
+        const result = await original(input); if (env.guild.authorityReads.length === 3) revoke(); return result;
+      };
+    } else {
+      const original = fs.readFile; t.after(() => { fs.readFile = original; });
+      fs.readFile = async (...args) => {
+        const result = await original(...args);
+        if (env.guild.authorityReads.length === 3 && String(args[0]).endsWith('/review-forms/' + ADMIN_ID + '.json')) revoke();
+        return result;
+      };
+    }
+    await handle(env, reviewSubmission(env, idea, id));
+    assert.equal((await readIdea(env, idea.nonce)).reviewCount, 0);
+  });
+});
+
+test('suggestion decisions reject privacy changes during their last original-message read', async t => {
+  for (const action of ['review', 'vote']) await t.test(action, async () => {
+    const env = await prepared(t); const idea = await publish(env);
+    const id = action === 'review' ? await openReview(env, idea, 'planned') : null;
+    const original = env.guild.channel.messages.fetch;
+    env.guild.channel.messages.fetch = async input => {
+      const result = await original(input);
+      if (action === 'vote' || env.guild.authorityReads.length === 3) env.guild.roles.everyone.permissions = new PermissionsBitField();
+      return result;
+    };
+    await handle(env, action === 'vote' ? cardAction(env, idea, 'up') : reviewSubmission(env, idea, id));
+    const saved = await readIdea(env, idea.nonce);
+    assert.equal(saved.reviewCount, 0); assert.deepEqual(saved.votes, {});
+  });
+});
+
+test('a suggestion first POST rechecks privacy after its durable marker and can recover a definitely unsent attempt', async t => {
+  const env = await prepared(t); const id = await openForm(env); const before = sends(env).length;
+  const original = fs.rename; let hit = false;
+  t.after(() => { fs.rename = original; });
+  fs.rename = async (from, to) => {
+    const result = await original(from, to);
+    if (!hit && String(to) === path.join(env.dataDir, 'suggestions', 'items', id + '.json')) {
+      const record = JSON.parse(await fs.readFile(to, 'utf8'));
+      if (record.messageAttempted && !record.messageId) { hit = true; env.guild.roles.everyone.permissions = new PermissionsBitField(); }
+    }
+    return result;
+  };
+  await handle(env, submit(env, id)); assert.equal(hit, true);
+  assert.equal(sends(env).length, before);
+  assert.equal((await readIdea(env, id)).messageAttempted, false);
+  env.guild.roles.everyone.permissions = new PermissionsBitField([P.ViewChannel, P.SendMessages, P.ReadMessageHistory]);
+  await run(env); assert.equal(sends(env).length, before + 1);
+});
+
+test('a committed vote waits to render when privacy changes after its durable save and recovers the same vote', async t => {
+  const env = await prepared(t); const idea = await publish(env); const before = edits(env).length;
+  const original = fs.rename; let hit = false;
+  t.after(() => { fs.rename = original; });
+  fs.rename = async (from, to) => {
+    const result = await original(from, to);
+    if (!hit && String(to) === path.join(env.dataDir, 'suggestions', 'items', idea.nonce + '.json')) {
+      const record = JSON.parse(await fs.readFile(to, 'utf8'));
+      if (record.revision === 1 && record.renderedRevision === 0) { hit = true; env.guild.roles.everyone.permissions = new PermissionsBitField(); }
+    }
+    return result;
+  };
+  await handle(env, cardAction(env, idea, 'up')); assert.equal(hit, true);
+  assert.equal(edits(env).length, before);
+  const saved = await readIdea(env, idea.nonce); assert.equal(saved.votes[USER_ID].choice, 'up');
+  env.guild.roles.everyone.permissions = new PermissionsBitField([P.ViewChannel, P.SendMessages, P.ReadMessageHistory]);
+  await run(env); assert.deepEqual((await readIdea(env, idea.nonce)).votes, saved.votes);
+  assert.equal((await readIdea(env, idea.nonce)).renderedRevision, saved.revision);
+});
+
+test('a lost saved-vote success reply is not overwritten by a generic failure', async t => {
+  const env = await prepared(t); const idea = await publish(env);
+  const event = cardAction(env, idea, 'up');
+  event.editReply = async function (payload) {
+    this.calls.push({ action: 'reply', payload });
+    throw Object.assign(new Error('Lost success response'), { code: 'ECONNRESET' });
+  };
+  await handle(env, event);
+  assert.equal((await readIdea(env, idea.nonce)).votes[USER_ID].choice, 'up');
+  assert.equal(event.calls.filter(call => call.action === 'reply').length, 1);
+  assert.match(responseText(event), /Your upvote was saved/);
+});

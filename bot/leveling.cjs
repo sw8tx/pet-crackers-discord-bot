@@ -6,7 +6,7 @@ const {
   ApplicationCommandManager, ApplicationCommandType, ApplicationCommandOptionType,
   MessageFlags, MessageType, PermissionFlagsBits: P, SeparatorBuilder, SeparatorSpacingSize, TextDisplayBuilder,
 } = require('discord.js');
-const { LEVEL_ROLES_VERSION, LEVEL_ROLES } = require('./level-roles.cjs');
+const { LEVEL_ROLES, validateLevelRoleState } = require('./level-roles.cjs');
 const { assertRoleChannelSafety, assertRoleMutationSafety } = require('./role-safety.cjs');
 const {
   dataDirectory, readJson, writeJson, lock, problem, snowflake, object, now, loadLayout,
@@ -228,13 +228,9 @@ async function reconcileCommands(dir, state, context) {
 async function readRoleBindings(dir, context) {
   const state = await readJson(path.join(dir, 'level-roles.json'), 32768);
   if (!state) throw problem('LEVEL_ROLES_PENDING');
-  if (state.schema !== 1 || state.version !== LEVEL_ROLES_VERSION || !snowflake(state.guildId) || !object(state.roleIds) ||
-      Object.keys(state.roleIds).some(key => !MILESTONES.map(String).includes(key)) ||
-      (state.completedVersion !== null && state.completedVersion !== LEVEL_ROLES_VERSION)) throw problem('STATE_INVALID');
+  validateLevelRoleState(state);
   if (state.guildId !== context.guild.id) throw problem('GUILD_BINDING_CONFLICT');
   if (Object.keys(state.roleIds).length !== MILESTONES.length) throw problem('LEVEL_ROLES_PENDING');
-  const ids = Object.values(state.roleIds);
-  if (ids.some(id => !snowflake(id) || id === context.guild.id) || new Set(ids).size !== ids.length) throw problem('STATE_INVALID');
   return state.roleIds;
 }
 function validatePendingRoleAttempt(record, roleIds) {
@@ -378,7 +374,15 @@ async function provisionLeveling(client, options = {}) {
       result.guildId = context.guild.id;
       const state = await getState(dir, context, timestamp, true);
       await validateSavedRoleAttempts(dir, context, state);
-      await reconcileCommands(dir, state, context);
+      try { await reconcileCommands(dir, state, context); }
+      catch (error) {
+        // A missing/manually changed command is not permission to repair it,
+        // but it must not strand already earned and durably queued roles.
+        // Storage failures still stop all further work before another write.
+        const code = safeCode(error);
+        if (['STATE_INVALID', 'STATE_WRITE_FAILED'].includes(code)) throw error;
+        result.code = code;
+      }
       const pending = Object.entries(state.members).filter(([, member]) => member.roleWork);
       const due = pending.filter(([, member]) => member.nextRoleRetryAt <= timestamp)
         .sort((a, b) => a[1].nextRoleRetryAt - b[1].nextRoleRetryAt || a[0].localeCompare(b[0])).slice(0, MAX_ROLE_RECONCILES);
@@ -386,12 +390,12 @@ async function provisionLeveling(client, options = {}) {
         const roles = await roleContext(dir, context);
         for (const [id] of due) {
           const code = await retryMember(dir, state, roles, id, timestamp);
-          if (code) result.code = code;
+          if (code) result.code ||= code;
           else result.reconciled++;
         }
       }
       result.pendingRoles = Object.values(state.members).filter(member => member.roleWork).length;
-      result.status = result.pendingRoles ? 'pending' : 'complete';
+      result.status = result.code || result.pendingRoles ? 'pending' : 'complete';
       if (result.pendingRoles && !result.code) result.code = 'LEVELING_RETRY_PENDING';
     });
   } catch (error) { result.code = safeCode(error); }

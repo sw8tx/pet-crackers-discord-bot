@@ -192,6 +192,21 @@ async function provisionLevelRoles(client, options = {}) {
       if (!next) break;
       state.pendingCreate = String(next.level);
       await save();
+      try {
+        // The durable marker can outlive a known role or permission change.
+        // Cache evidence only invalidates the earlier complete REST preflight;
+        // a new matching role must be adopted by a later authoritative read.
+        if (!me?.permissions?.has(P.ManageRoles)) throw problem('MISSING_PERMISSIONS');
+        const current = guild.roles.cache;
+        if (!current || typeof current.values !== 'function') throw problem('ROLE_STATE_UNCERTAIN');
+        if (preflight(current, state).has(next.level)) throw problem('ROLE_STATE_UNCERTAIN');
+      } catch (error) {
+        // No POST has started. Retire only this new, definitely unsent marker;
+        // a failed retirement write leaves its durable uncertainty untouched.
+        state.pendingCreate = null;
+        await save();
+        throw error;
+      }
       let role;
       try {
         role = await guild.roles.create({

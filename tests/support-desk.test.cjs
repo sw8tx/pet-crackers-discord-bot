@@ -893,6 +893,80 @@ test('an administrator lookup cannot leave support mutations using an outdated p
   assert.match(allText(claim), /SUPPORT_CHANNEL_CONFLICT/); assert.equal(env.guild.mutations.length, before);
 });
 
+test('support actions and history reject known administrator revocation during the final private summary read', async t => {
+  for (const action of ['claim', 'close', 'reopen', 'info', 'details', 'history', 'next']) {
+    const env = await prepared(t); let record = await ticket(env);
+    record = await addDetails(env, record, 'PRIVATE_SUPPORT_EVIDENCE');
+    if (action === 'reopen') record = await close(env, record);
+    const opened = action === 'next' ? await openHistory(env, record, secondAdmin) : null;
+    const modal = ['info', 'details'].includes(action) ? await followupModal(env, record, action, secondAdmin) : null;
+    const before = await readRecord(env, record.nonce); const beforeState = await readState(env);
+    const fetchMember = env.guild.members.fetch; let freshMember;
+    env.guild.members.fetch = async (...args) => { freshMember = await fetchMember(...args); return freshMember; };
+    const channel = env.guild.channels.cache.get(record.channelId); const fetch = channel.messages.fetch; let reads = 0;
+    channel.messages.fetch = async (...args) => {
+      const result = await fetch(...args);
+      if (++reads === 2) { env.guild.staff.delete(OTHER_USER_ID); freshMember.permissions.remove(P.Administrator); }
+      return result;
+    };
+    const event = modal ? noteSubmission(env, record, modal, 'This revoked staff update must not be accepted.', secondAdmin)
+      : opened ? historyNavigation(env, opened, 'next') : privateInteraction(env, record, action, secondAdmin);
+    await handle(env, event);
+    assert.ok(reads >= 2, action); assert.deepEqual(await readRecord(env, record.nonce), before, action);
+    assert.deepEqual((await readState(env)).historyViews, beforeState.historyViews, action);
+    assert.deepEqual((await readState(env)).pendingReopens, beforeState.pendingReopens, action);
+    assert.doesNotMatch(allText(event), /PRIVATE_SUPPORT_EVIDENCE/, action);
+    assert.match(allText(event), /administrator access/, action);
+  }
+});
+
+test('support history preserves privacy when known authority or source changes while its view is being saved', async t => {
+  for (const change of ['authority', 'privacy', 'replacement', 'category-removed']) {
+    const env = await prepared(t); let record = await ticket(env); record = await addDetails(env, record, 'PRIVATE_SUPPORT_EVIDENCE');
+    const channel = env.guild.channels.cache.get(record.channelId); const state = await readState(env);
+    const fetchMember = env.guild.members.fetch; let freshMember;
+    env.guild.members.fetch = async (...args) => { freshMember = await fetchMember(...args); return freshMember; };
+    const rename = fs.rename; let changed = false;
+    const stub = t.mock.method(fs, 'rename', async (from, to) => {
+      await rename(from, to);
+      if (!changed && to === path.join(env.dataDir, 'support-desk.json') && (await readState(env)).historyViews?.[OTHER_USER_ID]) {
+        changed = true;
+        if (change === 'authority') { env.guild.staff.delete(OTHER_USER_ID); freshMember.permissions.remove(P.Administrator); }
+        else if (change === 'privacy') channel.permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel);
+        else if (change === 'replacement') env.guild.channels.cache.set(record.channelId, { ...channel, topic: 'Changed by an administrator.' });
+        else env.guild.channels.cache.delete(state.categoryId);
+      }
+    });
+    const event = privateInteraction(env, record, 'history', secondAdmin); await handle(env, event); stub.mock.restore();
+    assert.equal(changed, true, change); assert.doesNotMatch(allText(event), /PRIVATE_SUPPORT_EVIDENCE|Please help me/, change);
+    const view = (await readState(env)).historyViews[OTHER_USER_ID];
+    assert.equal(view.messageId, null, change); assert.equal(view.renderedPage, null, change);
+  }
+});
+
+test('support history remains a read-only operation with bot read access and no administrator service for the opener', async t => {
+  const env = await prepared(t); let record = await ticket(env); record = await addDetails(env, record, 'Read-only support detail.');
+  const original = await readRecord(env, record.nonce); const before = env.guild.mutations.length;
+  env.guild.members.me.permissions = new PermissionsBitField([P.ViewChannel, P.ReadMessageHistory]);
+  env.guild.fetch = async () => { throw new Error('The opener should not depend on administrator role lookups.'); };
+  const opened = await openHistory(env, record); const next = historyNavigation(env, opened, 'next'); await handle(env, next);
+  assert.match(allText(next), /support detail/);
+  assert.deepEqual(await readRecord(env, record.nonce), original); assert.equal(env.guild.mutations.length, before);
+});
+
+test('support history rejects a category removed after its parallel category read while the ticket lookup returns', async t => {
+  const env = await prepared(t); const record = await ticket(env); const state = await readState(env);
+  const fetch = env.guild.channels.fetch; let removed = false;
+  env.guild.channels.fetch = async (...args) => {
+    const value = await fetch(...args);
+    if (args[0] === record.channelId) { env.guild.channels.cache.delete(state.categoryId); removed = true; }
+    return value;
+  };
+  const event = privateInteraction(env, record, 'history'); await handle(env, event);
+  assert.equal(removed, true); assert.equal((await readState(env)).historyViews?.[USER_ID], undefined);
+  assert.doesNotMatch(allText(event), /Please help me/);
+});
+
 test('private history rejects a different viewer, guild, channel, response, application or expired view', async t => {
   const env = await prepared(t); let record = await ticket(env); record = await addDetails(env, record, 'PRIVATEEVIDENCETOKEN');
   const saved = await openHistory(env, record);
@@ -964,12 +1038,43 @@ test('an uncertain first history response never guesses its ephemeral message ID
   const env = await prepared(t); let record = await ticket(env); record = await addDetails(env, record, 'PRIVATEEVIDENCETOKEN');
   env.loseReplyEditResponseOnce = true;
   const click = privateInteraction(env, record, 'history'); await handle(env, click);
+  assert.equal(click.calls.filter(call => call.method === 'edit').length, 1, 'An unknown delivered history edit must not cause another blind edit.');
   const view = (await readState(env)).historyViews[USER_ID]; assert.equal(view.messageId, null);
   const delivered = { ...click.responseMessage, components: clone(click.calls.find(call => call.method === 'edit').payload.components) };
   const navigation = historyNavigation(env, { view, message: delivered }, 'last'); await handle(env, navigation);
   assert.match(allText(navigation), /expired or could not be verified/); assert.doesNotMatch(allText(navigation), /PRIVATEEVIDENCETOKEN/);
   const fresh = await openHistory(env, record); assert.notEqual(fresh.view.nonce, view.nonce);
   assert.ok(fresh.view.messageId); assert.equal(sends(env).filter(item => item.channelId === record.channelId).length, 1);
+});
+
+test('support history repairs a saved page after an uncertain edit without skipping a note or replacing its reply', async t => {
+  const env = await prepared(t); let record = await ticket(env);
+  record = await addDetails(env, record, 'First recorded support detail.');
+  record = await addDetails(env, record, 'Second recorded support detail.');
+  const opened = await openHistory(env, record); env.loseReplyEditResponseOnce = true;
+  const next = historyNavigation(env, opened, 'next'); await handle(env, next);
+  let view = (await readState(env)).historyViews[USER_ID];
+  assert.equal(next.calls.filter(call => call.method === 'edit').length, 1);
+  assert.equal(view.page, 1); assert.equal(view.renderedPage, 0); assert.equal(view.messageId, opened.message.id);
+  env.client = makeClient([env.guild]);
+  const repair = historyNavigation(env, opened, 'next'); await handle(env, repair);
+  view = (await readState(env)).historyViews[USER_ID];
+  assert.equal(view.page, 1); assert.equal(view.renderedPage, 1); assert.equal(repair.responseMessage.id, opened.message.id);
+  assert.match(allText(repair), /First recorded support detail/); assert.doesNotMatch(allText(repair), /Second recorded support detail/);
+  const advance = historyNavigation(env, opened, 'next'); await handle(env, advance);
+  assert.equal((await readState(env)).historyViews[USER_ID].page, 2); assert.match(allText(advance), /Second recorded support detail/);
+});
+
+test('legacy support history views repair their current page once before navigating and keep their original response', async t => {
+  const env = await prepared(t); let record = await ticket(env);
+  record = await addDetails(env, record, 'First legacy support note.'); record = await addDetails(env, record, 'Second legacy support note.');
+  const opened = await openHistory(env, record); const first = historyNavigation(env, opened, 'next'); await handle(env, first);
+  const state = await readState(env); delete state.historyViews[USER_ID].renderedPage; await saveState(env, state);
+  const repair = historyNavigation(env, opened, 'next'); await handle(env, repair);
+  let view = (await readState(env)).historyViews[USER_ID]; assert.equal(view.page, 1); assert.equal(view.renderedPage, 1);
+  assert.equal(repair.responseMessage.id, opened.message.id); assert.match(allText(repair), /First legacy support note/);
+  const next = historyNavigation(env, opened, 'next'); await handle(env, next);
+  view = (await readState(env)).historyViews[USER_ID]; assert.equal(view.page, 2); assert.equal(view.renderedPage, 2);
 });
 
 test('inconsistent support ownership never returns another member’s private channel through My Ticket or the area menu', async t => {

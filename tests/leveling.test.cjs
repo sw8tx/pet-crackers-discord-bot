@@ -252,6 +252,34 @@ test('command-name conflicts fail closed before any create; known manual edits a
   assert.equal(env.commandMutations.length, 2);
 });
 
+test('a deleted, changed or unavailable rank command does not block already earned level-role recovery', async t => {
+  for (const kind of ['deleted', 'changed', 'unavailable']) {
+    const env = await environment(t);
+    await seedXp(env, 105, { roleWork: true });
+    const before = await readState(env);
+    const command = env.commands.get(before.commands.rank.id);
+    if (kind === 'deleted') env.commands.delete(command.id);
+    if (kind === 'changed') command.description = 'A deliberate manual command change.';
+    if (kind === 'unavailable') env.commandFetchError = Object.assign(new Error('Command service unavailable'), { code: 'ECONNRESET' });
+    const result = await run(env);
+    assert.equal(result.status, 'pending', 'An unresolved command problem must remain visible.');
+    assert.equal(result.code, { deleted: 'SAVED_COMMAND_UNAVAILABLE', changed: 'COMMAND_NAME_CONFLICT', unavailable: 'LEVELING_RETRY_PENDING' }[kind]);
+    assert.equal(result.reconciled, 1, kind);
+    assert.equal(result.pendingRoles, 0, kind);
+    const saved = await readState(env);
+    assert.equal(saved.members[USER_ID].xp, 105);
+    assert.equal(saved.members[USER_ID].roleWork, false);
+    assert.ok(env.members.get(USER_ID).has(env.roleIds[1]));
+    assert.deepEqual(saved.commands, before.commands, 'Command ownership/configuration is not repaired or reset.');
+    assert.equal(env.commandMutations.length, 2);
+    assert.equal(env.mutations.length, 1);
+    assert.equal((await run(env)).status, 'pending');
+    assert.equal(env.mutations.length, 1, 'A subsequent pass cannot repeat a finished role grant.');
+    if (kind === 'deleted') assert.equal(env.commands.has(command.id), false);
+    if (kind === 'changed') assert.equal(command.description, 'A deliberate manual command change.');
+  }
+});
+
 test('lost command POST response recovers the exact command without duplication or changing other commands', async t => {
   const env = await environment(t, { provision: false });
   env.loseCommandResponseOnce = true;
@@ -435,6 +463,30 @@ test('fresh permission/hierarchy and exact unique unmanaged zero-permission role
     assert.equal(record.xp, 105);
     assert.equal(record.roleWork, true);
   }
+});
+
+test('XP role delivery uses the provisioner contract for damaged creation markers and false completed bindings', async t => {
+  for (const damage of [saved => { saved.pendingCreate = '1'; }, saved => { saved.pendingCreate = true; },
+    saved => { delete saved.roleIds[100]; }]) {
+    const env = await environment(t); await seedXp(env, 90);
+    const filename = path.join(env.dataDir, 'level-roles.json');
+    const saved = JSON.parse(await fs.readFile(filename, 'utf8')); damage(saved);
+    const bytes = JSON.stringify(saved); await fs.writeFile(filename, bytes);
+    const result = await xp(env, message(env));
+    assert.equal(result.awarded, 15, 'Earned XP is independent of delayed role delivery.');
+    assert.equal(result.code, 'STATE_INVALID');
+    assert.equal(env.mutations.length, 0);
+    assert.equal((await readState(env)).members[USER_ID].xp, 105);
+    assert.equal((await readState(env)).members[USER_ID].roleWork, true);
+    assert.equal(await fs.readFile(filename, 'utf8'), bytes, 'Damaged role setup is never replaced or reset.');
+  }
+  const env = await environment(t); await seedXp(env, 90);
+  const filename = path.join(env.dataDir, 'level-roles.json');
+  const saved = JSON.parse(await fs.readFile(filename, 'utf8'));
+  saved.completedVersion = null; delete saved.roleIds[100]; saved.pendingCreate = '100';
+  await fs.writeFile(filename, JSON.stringify(saved));
+  assert.equal((await xp(env, message(env))).code, 'LEVEL_ROLES_PENDING', 'A coherent partial setup remains pending.');
+  assert.equal(env.mutations.length, 0);
 });
 
 test('level roles with allow or deny overwrites in fresh uncached channels cannot be assigned; XP and manual roles survive', async t => {

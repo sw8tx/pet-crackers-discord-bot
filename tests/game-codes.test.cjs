@@ -977,3 +977,135 @@ test('new code publishing and withdrawal recheck current public visibility and o
     assert.equal(env.guild.mutations.length, changes);
   }
 });
+
+test('a channel changed during the last code-card read cannot authorize a new listing or withdrawal', async t => {
+  for (const action of ['add', 'withdraw']) for (const change of ['private', 'deleted']) {
+    const env = await prepared(t);
+    const record = action === 'withdraw' ? await publish(env) : null;
+    const event = record ? withdrawal(env, record, await withdrawForm(env, record)) : submit(env, await openForm(env));
+    const before = env.guild.mutations.length;
+    let reads = 0;
+    env.guild.beforeFetchMessage = async () => {
+      if (++reads !== 2) return;
+      if (change === 'private') env.guild.roles.everyone.permissions = new PermissionsBitField();
+      else env.guild.channels.cache.delete(CHANNEL_ID);
+    };
+    await handle(env, event);
+    if (record) assert.equal((await readRecord(env, record.nonce)).status, 'listed', action + '/' + change);
+    else assert.equal(Object.keys((await readIndex(env)).records).length, 0, action + '/' + change);
+    assert.equal(env.guild.mutations.length, before, action + '/' + change);
+  }
+});
+
+test('code history withholds saved code text when the channel becomes private during the final original-card read', async t => {
+  const env = await prepared(t); const record = await publish(env, { code: 'Keep_My_Case' });
+  const before = env.guild.mutations.length;
+  env.guild.beforeFetchMessage = async id => {
+    if (id === record.messageId) env.guild.roles.everyone.permissions = new PermissionsBitField();
+  };
+  const event = interaction(env, IDS.active); await handle(env, event);
+  assert.doesNotMatch(responseText(event), /Keep_My_Case|starter reward/);
+  assert.equal(env.guild.mutations.length, before);
+  assert.equal((await readRecord(env, record.nonce)).code, 'Keep_My_Case');
+});
+
+test('code publication rechecks the public channel after its durable first-send marker and safely retries an unsent record', async t => {
+  const env = await prepared(t); const formId = await openForm(env);
+  const original = fs.rename; let changed = false;
+  fs.rename = async (...args) => {
+    const result = await original(...args);
+    if (!changed && args[1] === path.join(env.dataDir, 'game-codes', 'items', formId + '.json')) {
+      const current = await readRecord(env, formId);
+      if (current.messageAttempted && !current.messageId) {
+        changed = true; env.guild.roles.everyone.permissions = new PermissionsBitField();
+      }
+    }
+    return result;
+  };
+  try { await handle(env, submit(env, formId)); }
+  finally { fs.rename = original; }
+  assert.equal(changed, true);
+  assert.equal(sends(env).length, 1, 'Only the original public hub was sent.');
+  assert.equal((await readRecord(env, formId)).messageAttempted, false, 'A proven unsent attempt can retry.');
+  env.guild.roles.everyone.permissions = new PermissionsBitField([P.ViewChannel, P.SendMessages, P.ReadMessageHistory]);
+  await run(env);
+  assert.equal(sends(env).length, 2);
+  assert.ok((await readRecord(env, formId)).messageId);
+});
+
+test('a code expiring during its post-marker channel read closes without sending a late active listing', async t => {
+  const env = await prepared(t); const formId = await openForm(env);
+  const original = env.guild.channels.fetch;
+  let expired = false;
+  env.guild.channels.fetch = async (...args) => {
+    const channel = await original(...args);
+    const record = await readRecord(env, formId).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+    if (!expired && record?.messageAttempted && !record.messageId) { expired = true; env.time = record.expiresAt; }
+    return channel;
+  };
+  const event = submit(env, formId); await handle(env, event);
+  assert.equal(expired, true);
+  assert.equal(sends(env).length, 1);
+  const record = await readRecord(env, formId);
+  assert.equal(record.status, 'expired');
+  assert.equal(record.messageId, null);
+  assert.equal(record.messageAttempted, false);
+  assert.equal((await readIndex(env)).active[formId], undefined);
+  assert.match(responseText(event), /expiry has passed/);
+  await run(env);
+  assert.equal(sends(env).length, 1);
+});
+
+test('new code decisions reject authority revoked during the final exact source read', async t => {
+  for (const action of ['add', 'withdraw']) await t.test(action, async () => {
+    const env = await prepared(t);
+    const record = action === 'withdraw' ? await publish(env, { code: 'PRESERVE_AFTER_REVOKE' }) : null;
+    const formId = action === 'add' ? await openForm(env) : await withdrawForm(env, record);
+    const event = action === 'add' ? submit(env, formId) : withdrawal(env, record, formId);
+    env.guild.ownerId = '300000000000000099';
+    const fetchMember = env.guild.members.fetch; let member; let reads = 0;
+    env.guild.members.fetch = async request => { member = await fetchMember(request); return member; };
+    env.guild.beforeFetchMessage = () => {
+      if (++reads === 2) member.permissions = new PermissionsBitField(0n);
+    };
+    await handle(env, event);
+    if (action === 'add') assert.equal(Object.keys((await readIndex(env)).records).length, 0);
+    else assert.equal((await readRecord(env, record.nonce)).status, 'listed');
+    assert.match(responseText(event), /administrator|access|verified/i);
+  });
+});
+
+test('a lost final success reply does not overwrite a durably published code with a false pending response', async t => {
+  const env = await prepared(t); const formId = await openForm(env);
+  const event = submit(env, formId, { async editReply(payload) {
+    this.calls.push({ action: 'reply', payload });
+    throw Object.assign(new Error('Lost success response'), { code: 'ECONNRESET' });
+  } });
+  await handle(env, event);
+  assert.ok((await readRecord(env, formId)).messageId);
+  assert.equal(event.calls.filter(call => call.action === 'reply').length, 1);
+  assert.match(responseText(event), /published/);
+  assert.doesNotMatch(responseText(event), /still being checked/);
+});
+
+test('new code decisions reject a known deleted or replaced source during final local form reads', async t => {
+  for (const action of ['add', 'withdraw']) for (const change of ['deleted', 'replaced']) await t.test(action + ':' + change, async () => {
+    const env = await prepared(t);
+    const record = action === 'withdraw' ? await publish(env, { code: 'PRESERVE_SOURCE_BINDING' }) : null;
+    const formId = action === 'add' ? await openForm(env) : await withdrawForm(env, record);
+    const event = action === 'add' ? submit(env, formId) : withdrawal(env, record, formId);
+    const original = fs.readFile; let reads = 0;
+    fs.readFile = async function (filename, ...args) {
+      const result = await original.call(this, filename, ...args);
+      if (filename === path.join(env.dataDir, 'game-codes', 'forms', ADMIN_ID + '.json') && ++reads === 2) {
+        if (change === 'deleted') env.guild.channels.cache.delete(CHANNEL_ID);
+        else env.guild.channels.cache.set(CHANNEL_ID, { ...env.guild.channel, viewable: false });
+      }
+      return result;
+    };
+    try { await handle(env, event); } finally { fs.readFile = original; }
+    assert.equal(reads, 2);
+    if (action === 'add') assert.equal(Object.keys((await readIndex(env)).records).length, 0);
+    else assert.equal((await readRecord(env, record.nonce)).status, 'listed');
+  });
+});

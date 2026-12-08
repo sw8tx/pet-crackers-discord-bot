@@ -10,7 +10,10 @@ const {
   PermissionsBitField, PermissionFlagsBits: P, OverwriteType, ModalSubmitFields, createComponentBuilder,
 } = require('../bot/node_modules/discord.js');
 const { provisionApplications, handleApplicationInteraction } = require('../bot/applications.cjs');
-const { buildApplicationPanel, buildApplicationModal, buildApplicationSummary, APPLICATION_LIMITS: LIMITS, APPLICATION_FIELDS: FIELDS } = require('../bot/application-content.cjs');
+const { buildApplicationPanel, buildApplicationModal, buildApplicationSummary, APPLICATION_LIMITS: LIMITS, APPLICATION_FIELDS: FIELDS,
+  APPLICATION_IDS: IDS, privateIds } = require('../bot/application-content.cjs');
+const { APPLICATION_TICKET_UI_VERSION, APPLICATION_HISTORY_LIMIT, APPLICATION_RECORD_MAX_BYTES,
+  appendApplicationEvent } = require('../bot/application-workflow.cjs');
 
 const GUILD_ID = '100000000000000001';
 const OTHER_GUILD_ID = '100000000000000002';
@@ -311,7 +314,8 @@ async function environment(t) {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pet-crackers-applications-'));
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
   const guild = makeGuild();
-  const env = { dataDir, guild, client: makeClient([guild]), time: Date.now() };
+  const env = { dataDir, guild, client: makeClient([guild]), time: Date.now(), nextInteraction: 700000000000000000n,
+    nextReply: 800000000000000000n };
   await fs.writeFile(path.join(dataDir, 'server-layout.json'), JSON.stringify({ schema: 1, guildId: GUILD_ID,
     categoryIds: {}, channelIds: { support: SOURCE_ID }, completedVersion: null }));
   return env;
@@ -326,12 +330,24 @@ const roleCreates = env => env.guild.mutations.filter(item => item.method === 'r
 const roleGrants = env => env.guild.mutations.filter(item => item.method === 'role.add');
 function interaction(env, customId, changes = {}) {
   const calls = [];
-  return { client: env.client, guildId: GUILD_ID, guild: env.guild, channelId: SOURCE_ID, channel: env.guild.source,
+  return { id: (++env.nextInteraction).toString(), client: env.client, guildId: GUILD_ID, guild: env.guild, channelId: SOURCE_ID, channel: env.guild.source,
     user: { id: USER_ID }, memberPermissions: new PermissionsBitField(), message: env.guild.source.messages.cache.first(),
     customId, deferred: false, replied: false, calls, isButton: () => true, isModalSubmit: () => false,
     async showModal(modal) { assert.equal(this.deferred || this.replied, false); calls.push({ method: 'modal', payload: modal.toJSON() }); this.replied = true; },
     async deferReply(payload) { assert.ok(Number(payload.flags) & MessageFlags.Ephemeral); this.deferred = true; calls.push({ method: 'defer', payload }); },
-    async editReply(payload) { assert.equal(this.deferred, true); assert.equal(Number(payload.flags) & MessageFlags.Ephemeral, 0); validateV2(payload); calls.push({ method: 'edit', payload }); this.replied = true; },
+    async deferUpdate() { this.deferred = true; calls.push({ method: 'deferUpdate', payload: {} }); },
+    async editReply(payload) {
+      assert.equal(this.deferred, true); assert.equal(Number(payload.flags) & MessageFlags.Ephemeral, 0); validateV2(payload);
+      calls.push({ method: 'edit', payload }); await env.beforeReplyEdit?.(this, payload);
+      const updatingView = this.message?.flags?.has?.(MessageFlags.Ephemeral);
+      const reply = updatingView ? this.message : this.responseMessage || {
+        id: (++env.nextReply).toString(), guildId: this.guildId, channelId: this.channelId, author: { id: BOT_ID, bot: true },
+        applicationId: BOT_ID, webhookId: BOT_ID, flags: new MessageFlagsBitField(MessageFlags.Ephemeral | MessageFlags.IsComponentsV2), components: [],
+      };
+      reply.components = clone(payload.components); this.responseMessage = reply;
+      if (env.loseReplyEditResponseOnce) { env.loseReplyEditResponseOnce = false; throw new Error('Lost successful private reply edit'); }
+      this.replied = true; return reply;
+    },
     async reply(payload) { assert.ok(Number(payload.flags) & MessageFlags.Ephemeral); validateV2(payload); calls.push({ method: 'reply', payload }); this.replied = true; },
     ...changes };
 }
@@ -379,6 +395,571 @@ async function decisionEvent(env, record, action, changes = {}) {
     fields: new ModalSubmitFields([{ type: ComponentType.Label, component: { type: ComponentType.TextInput,
       customId: 'reason', value: 'A new team decision requires current reviewer authority.' } }]) });
 }
+function latch() { let release; const promise = new Promise(resolve => { release = resolve; }); return { promise, release }; }
+async function followupModal(env, record, action = 'details', changes = {}) {
+  const opened = privateInteraction(env, record, action, changes); await handle(env, opened);
+  const modal = opened.calls.find(call => call.method === 'modal'); assert.ok(modal, allText(opened)); return modal.payload;
+}
+function followupSubmission(env, record, modal, text, changes = {}) {
+  return privateInteraction(env, record, 'details', { customId: modal.custom_id, isButton: () => false, isModalSubmit: () => true,
+    fields: new ModalSubmitFields([{ type: ComponentType.Label, component: { type: ComponentType.TextInput, customId: 'note', value: text } }]), ...changes });
+}
+async function addDetails(env, record, text, changes = {}) {
+  const modal = await followupModal(env, record, 'details', changes);
+  const event = followupSubmission(env, record, modal, text, changes); await handle(env, event);
+  assert.match(allText(event), /details are saved/); return readRecord(env, record.nonce);
+}
+async function openApplicationHistory(env, record, changes = {}) {
+  const event = privateInteraction(env, record, 'history', changes); await handle(env, event);
+  const view = (await readState(env)).historyViews?.[event.user.id];
+  assert.ok(view?.messageId, allText(event)); assert.equal(event.responseMessage?.id, view.messageId);
+  return { view, message: event.responseMessage, event };
+}
+function historyNavigation(env, saved, action, changes = {}) {
+  return interaction(env, IDS[action] + saved.view.nonce, { user: { id: saved.view.userId }, channelId: saved.view.channelId,
+    channel: env.guild.channels.cache.get(saved.view.channelId), message: saved.message, ...changes });
+}
+function legacySummary(message, id) {
+  const expected = new Set(privateIds(id, { legacy: true }));
+  const controls = message.components.flatMap(component => component.components || []).filter(component => expected.has(component.custom_id));
+  assert.equal(controls.length, 2);
+  message.components = [{ type: ComponentType.TextDisplay, content: 'Legacy private application.' },
+    { type: ComponentType.ActionRow, components: clone(controls) }];
+}
+
+test('application questions, applicant updates and assignment stay private and survive restart without changing the original form', async t => {
+  const env = await prepared(t); let record = await application(env); const original = clone(record.fields);
+  await handle(env, privateInteraction(env, record, 'claim', administrator));
+  env.guild.ioGuard = () => { throw new Error('Opening an application follow-up must not use Discord REST.'); };
+  const modal = await followupModal(env, record, 'info', administrator); delete env.guild.ioGuard;
+  const question = followupSubmission(env, record, modal, 'Which mobile device could you test on?', administrator);
+  env.guild.ioGuard = () => assert.equal(question.deferred, true);
+  await handle(env, question); delete env.guild.ioGuard;
+  record = await readRecord(env, record.nonce);
+  assert.equal(record.workflow.stage, 'waiting_on_applicant'); assert.equal(record.workflow.assigneeId, SECOND_ADMIN_ID);
+  record = await addDetails(env, record, 'A team note leaves the question open.', administrator);
+  assert.equal(record.workflow.stage, 'waiting_on_applicant');
+  record = await addDetails(env, record, 'I can test on Android.');
+  assert.equal(record.workflow.stage, 'waiting_on_team'); assert.deepEqual(record.fields, original);
+  const saved = clone(record); env.client = makeClient([env.guild]); assert.equal((await run(env)).status, 'complete');
+  assert.deepEqual(await readRecord(env, record.nonce), saved);
+  assert.equal(env.guild.mutations.filter(item => item.channelId === SOURCE_ID && item.payload)
+    .some(item => /Which mobile|test on Android/.test(messageText(item.payload))), false);
+  assert.equal(creates(env).length, 1);
+});
+
+test('application follow-up forms bind actor, source, nonce, expiry and valid bounded text', async t => {
+  const env = await prepared(t); const record = await application(env); const modal = await followupModal(env, record);
+  const before = env.guild.mutations.length;
+  for (const changes of [{ user: { id: OTHER_USER_ID } }, { guildId: OTHER_GUILD_ID }, { channelId: SOURCE_ID },
+    { message: env.guild.source.messages.cache.first() }, { customId: IDS.submit + 'f'.repeat(24) }]) {
+    await handle(env, followupSubmission(env, record, modal, 'Rejected wrong binding.', changes));
+  }
+  for (const value of [' ', '\u202e', '\ud800', 'x'.repeat(1001)]) await handle(env, followupSubmission(env, record, modal, value));
+  assert.equal((await readRecord(env, record.nonce)).workflow.history.length, 0); assert.equal(env.guild.mutations.length, before);
+  await handle(env, followupSubmission(env, record, modal, 'Valid details 🐾.'));
+  await handle(env, followupSubmission(env, record, modal, 'Valid details 🐾.'));
+  assert.equal((await readRecord(env, record.nonce)).workflow.history.length, 1);
+  const expired = await followupModal(env, record); env.time += 16 * 60_000;
+  const late = followupSubmission(env, record, expired, 'Too late.'); await handle(env, late);
+  assert.match(allText(late), /expired/); assert.equal((await readRecord(env, record.nonce)).workflow.history.length, 1);
+  const forbidden = privateInteraction(env, record, 'info'); await handle(env, forbidden);
+  assert.equal(forbidden.calls.some(call => call.method === 'modal'), false);
+});
+
+test('application notes recover failed form consumption and lost summary responses without duplicate activity', async t => {
+  const env = await prepared(t); const record = await application(env); const modal = await followupModal(env, record);
+  const id = modal.custom_id.slice(IDS.submit.length); const originalRename = fs.rename; let failed = false;
+  t.mock.method(fs, 'rename', async (from, to) => {
+    if (!failed && to === path.join(env.dataDir, 'applications.json') &&
+        (await readRecord(env, record.nonce)).workflow.history.some(entry => entry.id === 'f:' + id)) {
+      failed = true; throw Object.assign(new Error('State consumption failed'), { code: 'EIO' });
+    }
+    return originalRename(from, to);
+  });
+  await handle(env, followupSubmission(env, record, modal, 'Saved before the index write.'));
+  assert.equal(failed, true); assert.equal((await readRecord(env, record.nonce)).workflow.history.length, 1);
+  assert.equal((await readState(env)).forms[USER_ID].nonce, id);
+  await handle(env, followupSubmission(env, record, modal, 'Saved before the index write.'));
+  assert.equal((await readRecord(env, record.nonce)).workflow.history.length, 1); assert.equal((await readState(env)).forms[USER_ID], undefined);
+  const second = await followupModal(env, record); env.guild.loseMessageEditResponseOnce = true;
+  await handle(env, followupSubmission(env, record, second, 'Saved despite an uncertain edit.'));
+  let saved = await readRecord(env, record.nonce); assert.equal(saved.workflow.history.length, 2);
+  assert.notEqual(saved.workflow.revision, saved.workflow.renderedRevision);
+  env.client = makeClient([env.guild]); assert.equal((await run(env)).status, 'complete');
+  saved = await readRecord(env, record.nonce); assert.equal(saved.workflow.revision, saved.workflow.renderedRevision);
+  assert.equal(saved.workflow.history.length, 2); assert.equal(creates(env).length, 1);
+});
+
+test('accepted application notes stay durable when the final rendering read exposes the destination and recover after repair', async t => {
+  const env = await prepared(t); const record = await application(env); const modal = await followupModal(env, record);
+  const channel = env.guild.channels.cache.get(record.channelId); const message = channel.messages.cache.get(record.messageId);
+  message.attachments.set('600000000000000999', { id: '600000000000000999', name: 'retained-example.png', size: 12 });
+  const fetch = channel.messages.fetch; let exposed = false;
+  channel.messages.fetch = async (...args) => {
+    const result = await fetch(...args);
+    if (!exposed && (await readRecord(env, record.nonce)).workflow.history.length) {
+      exposed = true; channel.permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel);
+    }
+    return result;
+  };
+  const before = env.guild.mutations.length;
+  await handle(env, followupSubmission(env, record, modal, 'Saved details must remain private.'));
+  assert.equal(exposed, true); assert.equal(env.guild.mutations.length, before);
+  let saved = await readRecord(env, record.nonce);
+  assert.equal(saved.workflow.history.length, 1); assert.equal(saved.workflow.history[0].text, 'Saved details must remain private.');
+  assert.notEqual(saved.workflow.revision, saved.workflow.renderedRevision);
+  assert.equal((await readState(env)).forms[USER_ID], undefined);
+  assert.equal((await run(env)).code, 'PRIVATE_CHANNEL_CONFLICT'); assert.equal(env.guild.mutations.length, before);
+  channel.permissionOverwrites.cache.get(GUILD_ID).deny.add(P.ViewChannel);
+  env.client = makeClient([env.guild]); assert.equal((await run(env)).status, 'complete');
+  saved = await readRecord(env, record.nonce);
+  assert.equal(saved.workflow.history.length, 1); assert.equal(saved.workflow.revision, saved.workflow.renderedRevision);
+  assert.equal(message.attachments.size, 1); assert.match(messageText(message), /Saved details must remain private/);
+  assert.equal(creates(env).length, 1);
+});
+
+test('application assignment belongs to one current administrator and old actions cannot undo a later release', async t => {
+  const env = await prepared(t); const record = await application(env);
+  const outsider = privateInteraction(env, record, 'claim'); await handle(env, outsider);
+  assert.equal((await readRecord(env, record.nonce)).workflow.assigneeId, null);
+  env.guild.administrators.add(OTHER_USER_ID);
+  const otherAdmin = { user: { id: OTHER_USER_ID }, memberPermissions: new PermissionsBitField(P.Administrator) };
+  const first = privateInteraction(env, record, 'claim', administrator);
+  const competing = privateInteraction(env, record, 'claim', otherAdmin);
+  await Promise.all([handle(env, first), handle(env, competing)]);
+  assert.equal((await readRecord(env, record.nonce)).workflow.assigneeId, SECOND_ADMIN_ID);
+  assert.match(allText(competing), /Another administrator/);
+  const foreignRelease = privateInteraction(env, record, 'release', otherAdmin); await handle(env, foreignRelease);
+  assert.match(allText(foreignRelease), /Only that reviewer/);
+  await handle(env, privateInteraction(env, record, 'release', administrator));
+  const released = await readRecord(env, record.nonce); assert.equal(released.workflow.assigneeId, null);
+  assert.deepEqual(released.workflow.history.map(entry => entry.kind), ['claimed', 'released']);
+  env.client = makeClient([env.guild]);
+  const replay = privateInteraction(env, record, 'claim', { ...administrator, id: first.id }); await handle(env, replay);
+  assert.deepEqual((await readRecord(env, record.nonce)).workflow, released.workflow);
+});
+
+test('application assignment rechecks the saved active reservation after fresh authority and source reads', async t => {
+  const env = await prepared(t); const record = await application(env); const before = env.guild.mutations.length;
+  const fetch = env.guild.fetch; let changed = false;
+  env.guild.fetch = async (...args) => {
+    if (!changed) {
+      changed = true; const state = await readState(env); delete state.active[USER_ID + ':tester'];
+      await fs.writeFile(path.join(env.dataDir, 'applications.json'), JSON.stringify(state));
+    }
+    return fetch(...args);
+  };
+  const event = privateInteraction(env, record, 'claim', administrator); await handle(env, event);
+  assert.equal(changed, true); assert.equal(env.guild.mutations.length, before);
+  assert.deepEqual((await readRecord(env, record.nonce)).workflow, record.workflow);
+  assert.match(allText(event), /STATE_INVALID/);
+});
+
+test('an earlier slow application claim ACK cannot overtake the later release, while other forms still open', async t => {
+  const env = await prepared(t); const record = await application(env); const ack = latch();
+  const first = privateInteraction(env, record, 'claim', administrator);
+  first.deferReply = async function (payload) { await ack.promise; this.deferred = true; this.calls.push({ method: 'defer', payload }); };
+  const firstTask = handle(env, first);
+  const next = privateInteraction(env, record, 'release', administrator); const nextTask = handle(env, next);
+  const unrelated = await openForm(env, 'creator', OTHER_USER_ID); assert.ok(unrelated);
+  ack.release(); await Promise.all([firstTask, nextTask]);
+  const saved = await readRecord(env, record.nonce);
+  assert.equal(saved.workflow.assigneeId, null); assert.deepEqual(saved.workflow.history.map(entry => entry.kind), ['claimed', 'released']);
+  assert.equal(saved.workflow.lastActionId, next.id);
+});
+
+test('application history is a private stable snapshot edited in place with full form, notes and the actual final decision', async t => {
+  const env = await prepared(t); let record = await application(env, 'creator');
+  record = await addDetails(env, record, 'First recorded example.');
+  record = await addDetails(env, record, 'Second recorded example.');
+  const original = clone(record); const opened = await openApplicationHistory(env, record);
+  assert.equal(opened.view.entryCount, 2); assert.equal(opened.view.includeDecision, false);
+  assert.equal(opened.message.webhookId, BOT_ID); assert.equal(opened.message.applicationId, BOT_ID);
+  assert.match(allText(opened.event), /Content plan/);
+  const last = historyNavigation(env, opened, 'last'); await handle(env, last);
+  assert.match(allText(last), /Second recorded example/); assert.equal(last.responseMessage.id, opened.message.id);
+  record = await addDetails(env, record, 'A newer example outside the snapshot.');
+  const stable = historyNavigation(env, opened, 'last'); await handle(env, stable);
+  assert.match(allText(stable), /Second recorded example/); assert.doesNotMatch(allText(stable), /newer example/);
+  const prev = historyNavigation(env, opened, 'previous'); await handle(env, prev); assert.match(allText(prev), /First recorded example/);
+  const first = historyNavigation(env, opened, 'first'); await handle(env, first); assert.match(allText(first), /Original|Content plan/);
+  const stateText = JSON.stringify(await readState(env)); assert.equal(stateText.includes('First recorded example.'), false);
+  assert.equal(stateText.includes(record.fields.plan), false);
+  assert.deepEqual(record.fields, original.fields);
+  await handle(env, await decisionEvent(env, record, 'decline'));
+  record = await readRecord(env, record.nonce); const finalView = await openApplicationHistory(env, record);
+  assert.equal(finalView.view.includeDecision, true);
+  const decision = historyNavigation(env, finalView, 'last'); await handle(env, decision);
+  assert.match(allText(decision), /Declined/); assert.match(allText(decision), /Reviewed by/);
+  assert.match(allText(decision), /current reviewer authority/);
+});
+
+test('application follow-ups recheck current authority, final form consent and active bindings after remote reads', async t => {
+  for (const failure of ['revoked', 'expired', 'replaced', 'active-slot', 'latest-pointer', 'privacy']) {
+    const env = await prepared(t); const record = await application(env);
+    const modal = await followupModal(env, record, 'info', administrator);
+    const originalFetch = env.guild.fetch; let changed = false;
+    env.guild.fetch = async (...args) => {
+      if (!changed) {
+        changed = true;
+        if (failure === 'revoked') { env.guild.currentOwnerId = OTHER_USER_ID; env.guild.administrators.delete(SECOND_ADMIN_ID); }
+        if (failure === 'expired') env.time += 16 * 60_000;
+        if (failure === 'replaced') await followupModal(env, record, 'info', administrator);
+        if (failure === 'active-slot' || failure === 'latest-pointer') {
+          const current = await readState(env);
+          if (failure === 'active-slot') delete current.active[USER_ID + ':tester'];
+          else current.latest[USER_ID + ':tester'] = 'f'.repeat(24);
+          await fs.writeFile(path.join(env.dataDir, 'applications.json'), JSON.stringify(current));
+        }
+        if (failure === 'privacy') env.guild.channels.cache.get(record.channelId).permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel);
+      }
+      return originalFetch(...args);
+    };
+    await handle(env, followupSubmission(env, record, modal, 'This question must not be committed.', administrator));
+    assert.equal(changed, true, failure);
+    assert.equal((await readRecord(env, record.nonce)).workflow.history.length, 0, failure);
+    assert.ok((await readState(env)).forms[SECOND_ADMIN_ID], failure);
+  }
+});
+
+test('new application actions and history reject administrator revocation during their private source reads', async t => {
+  for (const action of ['claim', 'info', 'details', 'history', 'next']) for (const revokeOn of [1, 2]) {
+    const env = await prepared(t); let record = await application(env);
+    record = await addDetails(env, record, 'Only the applicant or current team may read this note.');
+    const opened = action === 'next' ? await openApplicationHistory(env, record, administrator) : null;
+    const modal = ['info', 'details'].includes(action) ? await followupModal(env, record, action, administrator) : null;
+    const before = clone(await readRecord(env, record.nonce)); const stateBefore = await readState(env);
+    const channel = env.guild.channels.cache.get(record.channelId); const fetch = channel.messages.fetch; let reads = 0;
+    channel.messages.fetch = async (...args) => {
+      const result = await fetch(...args);
+      if (++reads === revokeOn) {
+        env.guild.currentOwnerId = OTHER_USER_ID; env.guild.ownerId = OTHER_USER_ID;
+        env.guild.administrators.delete(SECOND_ADMIN_ID);
+        env.guild.memberRecords.get(SECOND_ADMIN_ID)?.permissions.remove(P.Administrator);
+      }
+      return result;
+    };
+    const event = modal ? followupSubmission(env, record, modal, 'This staff note must not be saved.', administrator)
+      : opened ? historyNavigation(env, opened, 'next', administrator) : privateInteraction(env, record, action, administrator);
+    await handle(env, event);
+    assert.ok(reads >= revokeOn, action + ': the delayed revocation boundary must be exercised');
+    assert.deepEqual(await readRecord(env, record.nonce), before, action);
+    assert.deepEqual((await readState(env)).historyViews, stateBefore.historyViews, action);
+    assert.doesNotMatch(allText(event), /current team may read this note|Content plan|Roblox username/, action);
+    assert.match(allText(event), /administrator access/, action);
+  }
+});
+
+test('application history stops known authority or private-source changes during its durable view write before releasing content', async t => {
+  for (const change of ['authority', 'privacy', 'replacement', 'category-removed']) {
+    const env = await prepared(t); let record = await application(env);
+    record = await addDetails(env, record, 'An applicant-only detail that must stay private.');
+    const channel = env.guild.channels.cache.get(record.channelId); const state = await readState(env);
+    const rename = fs.rename; let changed = false;
+    const stub = t.mock.method(fs, 'rename', async (from, to) => {
+      await rename(from, to);
+      if (!changed && to === path.join(env.dataDir, 'applications.json') && (await readState(env)).historyViews?.[SECOND_ADMIN_ID]) {
+        changed = true;
+        if (change === 'authority') {
+          env.guild.ownerId = OTHER_USER_ID; env.guild.currentOwnerId = OTHER_USER_ID;
+          env.guild.administrators.delete(SECOND_ADMIN_ID);
+          env.guild.memberRecords.get(SECOND_ADMIN_ID)?.permissions.remove(P.Administrator);
+        } else if (change === 'privacy') channel.permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel);
+        else if (change === 'replacement') {
+          const replacement = { ...channel, topic: 'A manual replacement must not receive the original application content.' };
+          env.guild.channels.cache.set(record.channelId, replacement);
+        } else env.guild.channels.cache.delete(state.categoryId);
+      }
+    });
+    const event = privateInteraction(env, record, 'history', administrator); await handle(env, event); stub.mock.restore();
+    assert.equal(changed, true, change);
+    const view = (await readState(env)).historyViews[SECOND_ADMIN_ID];
+    assert.equal(view.messageId, null, change); assert.equal(view.renderedPage, null, change);
+    assert.doesNotMatch(allText(event), /Roblox username|applicant-only detail/, change);
+  }
+});
+
+test('application history rejects a category removed from the SDK cache while its final channel snapshot returns', async t => {
+  const env = await prepared(t); const record = await application(env); const state = await readState(env);
+  const fetch = env.guild.channels.fetch; let reads = 0;
+  env.guild.channels.fetch = async (...args) => {
+    const snapshot = await fetch(...args);
+    if (args[0] === undefined && ++reads === 2) env.guild.channels.cache.delete(state.categoryId);
+    return snapshot;
+  };
+  const event = privateInteraction(env, record, 'history'); await handle(env, event);
+  assert.equal(reads, 2); assert.equal((await readState(env)).historyViews?.[USER_ID], undefined);
+  assert.doesNotMatch(allText(event), /Roblox username/);
+});
+
+test('a saved application history page stays unconfirmed if authority changes before output and a fresh authorized view works', async t => {
+  const env = await prepared(t); let record = await application(env);
+  record = await addDetails(env, record, 'First saved note.'); record = await addDetails(env, record, 'Second saved note.');
+  const opened = await openApplicationHistory(env, record, administrator); const rename = fs.rename; let revoked = false;
+  const stub = t.mock.method(fs, 'rename', async (from, to) => {
+    await rename(from, to);
+    if (!revoked && to === path.join(env.dataDir, 'applications.json') && (await readState(env)).historyViews?.[SECOND_ADMIN_ID]?.page === 1) {
+      revoked = true; env.guild.ownerId = OTHER_USER_ID; env.guild.currentOwnerId = OTHER_USER_ID;
+      env.guild.administrators.delete(SECOND_ADMIN_ID); env.guild.memberRecords.get(SECOND_ADMIN_ID)?.permissions.remove(P.Administrator);
+    }
+  });
+  const blocked = historyNavigation(env, opened, 'next', administrator); await handle(env, blocked); stub.mock.restore();
+  let view = (await readState(env)).historyViews[SECOND_ADMIN_ID];
+  assert.equal(revoked, true); assert.equal(view.page, 1); assert.equal(view.renderedPage, 0);
+  assert.doesNotMatch(allText(blocked), /First saved note|Second saved note/);
+  env.guild.administrators.add(SECOND_ADMIN_ID);
+  const fresh = await openApplicationHistory(env, record, administrator);
+  assert.notEqual(fresh.view.nonce, opened.view.nonce); assert.equal(fresh.view.page, 0); assert.equal(fresh.view.renderedPage, 0);
+  const next = historyNavigation(env, fresh, 'next', administrator); await handle(env, next);
+  view = (await readState(env)).historyViews[SECOND_ADMIN_ID];
+  assert.equal(view.page, 1); assert.equal(view.renderedPage, 1); assert.match(allText(next), /First saved note/);
+});
+
+test('application history is read-only, needs only bot read access and rechecks every non-applicant viewer', async t => {
+  const env = await prepared(t); let record = await application(env);
+  record = await addDetails(env, record, 'A private calibration detail');
+  const file = path.join(env.dataDir, 'applications', 'records', record.nonce + '.json'); const bytes = await fs.readFile(file);
+  env.guild.members.me.permissions.remove(P.ManageRoles); env.guild.members.me.permissions.remove(P.ManageChannels);
+  env.guild.authorityError = new Error('The applicant does not need an administrator lookup.');
+  const own = await openApplicationHistory(env, record);
+  const last = historyNavigation(env, own, 'last'); await handle(env, last);
+  assert.match(allText(last), /private calibration detail/); assert.deepEqual(await fs.readFile(file), bytes);
+  delete env.guild.authorityError;
+  env.guild.administrators.add(OTHER_USER_ID);
+  const otherAdmin = { user: { id: OTHER_USER_ID }, memberPermissions: new PermissionsBitField(P.Administrator) };
+  const staff = await openApplicationHistory(env, record, otherAdmin); const stateBefore = await readState(env);
+  env.guild.administrators.delete(OTHER_USER_ID);
+  const revoked = historyNavigation(env, staff, 'last', otherAdmin); await handle(env, revoked);
+  assert.match(allText(revoked), /no longer have current/); assert.doesNotMatch(allText(revoked), /calibration/);
+  assert.deepEqual((await readState(env)).historyViews[OTHER_USER_ID], stateBefore.historyViews[OTHER_USER_ID]);
+});
+
+test('application history refuses changed destinations after its last summary read without saving a view', async t => {
+  for (const change of ['privacy', 'deleted', 'wrong-id']) {
+    const env = await prepared(t); const record = await application(env); const channel = env.guild.channels.cache.get(record.channelId);
+    const fetch = channel.messages.fetch.bind(channel.messages);
+    channel.messages.fetch = async query => {
+      const message = await fetch(query);
+      if (change === 'privacy') channel.permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel);
+      if (change === 'deleted') env.guild.channels.cache.delete(record.channelId);
+      if (change === 'wrong-id') channel.id = '200000000000000999';
+      return message;
+    };
+    const event = privateInteraction(env, record, 'history'); await handle(env, event);
+    assert.equal((await readState(env)).historyViews?.[USER_ID], undefined, change);
+    assert.equal(event.calls.some(call => call.payload.components?.some(component => component.components?.some(item => item.custom_id?.startsWith(IDS.first)))), false, change);
+    assert.deepEqual(await readRecord(env, record.nonce), record);
+  }
+});
+
+test('application history rejects a saved snapshot changed during the final remote source read', async t => {
+  for (const change of ['entry-count', 'snapshot-time']) {
+    const env = await prepared(t); let record = await application(env);
+    record = await addDetails(env, record, 'Original snapshot note.');
+    const opened = await openApplicationHistory(env, record);
+    record = await addDetails(env, record, 'Later note outside the accepted snapshot.');
+    const channel = env.guild.channels.cache.get(record.channelId); const fetch = channel.messages.fetch; let changed = false;
+    channel.messages.fetch = async (...args) => {
+      const result = await fetch(...args);
+      if (!changed) {
+        changed = true; const state = await readState(env); const view = state.historyViews[USER_ID];
+        if (change === 'entry-count') view.entryCount = 2;
+        else { view.createdAt += 1; view.expiresAt += 1; }
+        await fs.writeFile(path.join(env.dataDir, 'applications.json'), JSON.stringify(state));
+      }
+      return result;
+    };
+    const event = historyNavigation(env, opened, 'last'); await handle(env, event);
+    assert.equal(changed, true, change); assert.doesNotMatch(allText(event), /Later note|Original snapshot note/, change);
+    const view = (await readState(env)).historyViews[USER_ID];
+    assert.equal(view.page, 0, change); assert.equal(view.lastActionId, null, change);
+  }
+});
+
+test('application history binds the viewer, original source, application, expiry and bot-owned ephemeral response', async t => {
+  for (const change of ['actor', 'guild', 'channel', 'message-id', 'application', 'webhook', 'expired', 'source-message', 'entity']) {
+    const env = await prepared(t); let record = await application(env);
+    record = await addDetails(env, record, 'Confidential application update');
+    const saved = await openApplicationHistory(env, record); const before = await readState(env);
+    const changes = {};
+    if (change === 'actor') changes.user = { id: OTHER_USER_ID };
+    if (change === 'guild') changes.guildId = OTHER_GUILD_ID;
+    if (change === 'channel') changes.channelId = SOURCE_ID;
+    if (['message-id', 'application', 'webhook'].includes(change)) {
+      changes.message = { ...saved.message, components: clone(saved.message.components), flags: new MessageFlagsBitField(saved.message.flags.bitfield) };
+      if (change === 'message-id') changes.message.id = '800000000000000999';
+      if (change === 'application') changes.message.applicationId = OTHER_USER_ID;
+      if (change === 'webhook') changes.message.webhookId = OTHER_USER_ID;
+    }
+    if (change === 'expired') env.time += 16 * 60_000;
+    if (change === 'source-message' || change === 'entity') {
+      const state = await readState(env);
+      if (change === 'source-message') state.historyViews[USER_ID].sourceMessageId = '400000000000000999';
+      else state.historyViews[USER_ID].applicationNonce = 'f'.repeat(24);
+      await fs.writeFile(path.join(env.dataDir, 'applications.json'), JSON.stringify(state));
+    }
+    const event = historyNavigation(env, saved, 'last', changes); await handle(env, event);
+    assert.doesNotMatch(allText(event), /Confidential application update/, change);
+    assert.equal((await readState(env)).historyViews[USER_ID].page, before.historyViews[USER_ID].page, change);
+    assert.deepEqual(await readRecord(env, record.nonce), record);
+  }
+});
+
+test('application history repairs an uncertain navigation edit in place without skipping the saved page or creating another view', async t => {
+  const env = await prepared(t); let record = await application(env);
+  record = await addDetails(env, record, 'First immutable note'); record = await addDetails(env, record, 'Second immutable note');
+  const saved = await openApplicationHistory(env, record);
+  env.loseReplyEditResponseOnce = true;
+  const next = historyNavigation(env, saved, 'next'); await handle(env, next);
+  let view = (await readState(env)).historyViews[USER_ID];
+  assert.equal(view.page, 1); assert.equal(view.renderedPage, 0);
+  assert.equal(next.calls.filter(call => call.method === 'edit').length, 1, 'An unknown view edit must not be replaced by a second blind response.');
+  env.client = makeClient([env.guild]);
+  const recover = historyNavigation(env, saved, 'next'); await handle(env, recover);
+  view = (await readState(env)).historyViews[USER_ID]; assert.equal(view.page, 1); assert.equal(view.renderedPage, 1);
+  assert.equal(view.messageId, saved.message.id); assert.match(allText(recover), /First immutable note/);
+  const advance = historyNavigation(env, saved, 'next'); await handle(env, advance);
+  assert.equal((await readState(env)).historyViews[USER_ID].page, 2); assert.match(allText(advance), /Second immutable note/);
+});
+
+test('uncertain first application history replies keep their unconfirmed identity and require a fresh view', async t => {
+  const env = await prepared(t); const record = await application(env); env.loseReplyEditResponseOnce = true;
+  const event = privateInteraction(env, record, 'history'); await handle(env, event);
+  const view = (await readState(env)).historyViews[USER_ID];
+  assert.equal(view.messageId, null); assert.equal(view.renderedPage, null);
+  assert.equal(event.calls.filter(call => call.method === 'edit').length, 1);
+  const stale = historyNavigation(env, { view, message: event.responseMessage }, 'next'); await handle(env, stale);
+  assert.match(allText(stale), /Open Application History again/);
+  const current = await openApplicationHistory(env, record); assert.notEqual(current.view.nonce, view.nonce);
+});
+
+test('uncertain application follow-up modals and navigation acknowledgements never trigger a second ACK or mutation', async t => {
+  for (const repliedFlag of [false, true]) {
+    const env = await prepared(t); const record = await application(env);
+    const opened = privateInteraction(env, record, 'details');
+    opened.showModal = async function (modal) { this.calls.push({ method: 'modal', payload: modal.toJSON() }); this.replied = repliedFlag; throw new Error('Lost initial modal response'); };
+    await handle(env, opened); assert.equal(opened.calls.length, 1);
+    const form = (await readState(env)).forms[USER_ID]; assert.ok(form);
+    await handle(env, followupSubmission(env, record, opened.calls[0].payload, 'The delivered modal remains usable.'));
+    assert.equal((await readRecord(env, record.nonce)).workflow.history.length, 1);
+    const saved = await openApplicationHistory(env, await readRecord(env, record.nonce));
+    const next = historyNavigation(env, saved, 'next');
+    next.deferUpdate = async function () { this.calls.push({ method: 'deferUpdate', payload: {} }); this.deferred = repliedFlag; throw new Error('Lost initial defer update'); };
+    await handle(env, next); assert.equal(next.calls.length, 1);
+    assert.equal((await readState(env)).historyViews[USER_ID].page, 0);
+  }
+});
+
+test('legacy pending and decided application summaries migrate in place while preserving original records and files', async t => {
+  const env = await prepared(t); const pending = await application(env);
+  const decided = await application(env, 'creator', OTHER_USER_ID);
+  await handle(env, await decisionEvent(env, decided, 'decline'));
+  const originals = [];
+  for (const id of [pending.nonce, decided.nonce]) {
+    const record = await readRecord(env, id); delete record.workflow; originals.push(clone(record));
+    await fs.writeFile(path.join(env.dataDir, 'applications', 'records', id + '.json'), JSON.stringify(record));
+    const message = env.guild.channels.cache.get(record.channelId).messages.cache.get(record.messageId);
+    legacySummary(message, id);
+    message.attachments.set('600000000000000010', { id: '600000000000000010', name: 'retained.png', size: 12 });
+  }
+  const createsBefore = creates(env).length; const grantsBefore = roleGrants(env).length;
+  assert.equal((await run(env)).status, 'complete');
+  for (const original of originals) {
+    const record = await readRecord(env, original.nonce);
+    assert.deepEqual({ ...record, workflow: undefined }, { ...original, workflow: undefined });
+    assert.equal(record.workflow.legacy, true); assert.equal(record.workflow.uiVersion, APPLICATION_TICKET_UI_VERSION);
+    assert.deepEqual(record.workflow.history, []);
+    const message = env.guild.channels.cache.get(record.channelId).messages.cache.get(record.messageId);
+    assert.equal(message.attachments.size, 1);
+    assert.ok(message.components.some(component => component.components?.some(item => item.custom_id === IDS.history + record.nonce)));
+  }
+  assert.equal(creates(env).length, createsBefore); assert.equal(roleGrants(env).length, grantsBefore);
+});
+
+test('old closed application migration is bounded and does not recreate a removed summary or public channel', async t => {
+  const env = await prepared(t); const originals = [];
+  for (let i = 0; i < 6; i++) {
+    const record = await application(env, 'tester', String(300000000000000020n + BigInt(i)));
+    await handle(env, await decisionEvent(env, record, 'decline'));
+    const saved = await readRecord(env, record.nonce); delete saved.workflow; originals.push(saved);
+    await fs.writeFile(path.join(env.dataDir, 'applications', 'records', saved.nonce + '.json'), JSON.stringify(saved));
+    legacySummary(env.guild.channels.cache.get(saved.channelId).messages.cache.get(saved.messageId), saved.nonce);
+  }
+  const edits = () => env.guild.mutations.filter(item => item.method === 'message.edit' && item.channelId !== SOURCE_ID).length;
+  const before = edits(); assert.equal((await run(env)).status, 'complete'); assert.equal(edits() - before, 3);
+  assert.equal((await run(env)).status, 'complete'); assert.equal(edits() - before, 6);
+  assert.equal((await run(env)).status, 'complete'); assert.equal(edits() - before, 6);
+  const removed = originals[0]; const latest = await readRecord(env, removed.nonce); delete latest.workflow;
+  await fs.writeFile(path.join(env.dataDir, 'applications', 'records', removed.nonce + '.json'), JSON.stringify(latest));
+  env.guild.channels.cache.get(removed.channelId).messages.cache.delete(removed.messageId); env.guild.channels.cache.delete(SOURCE_ID);
+  const mutations = env.guild.mutations.length;
+  for (let i = 0; i < 3; i++) await run(env);
+  assert.equal(env.guild.mutations.length, mutations);
+  assert.equal(env.guild.channels.cache.get(removed.channelId).messages.cache.has(removed.messageId), false);
+  assert.equal(env.guild.channels.cache.has(SOURCE_ID), false);
+  assert.deepEqual((await readRecord(env, removed.nonce)).decision, removed.decision);
+});
+
+test('unknown legacy application sends reconcile both exact control sets and refuse ambiguous copies', async t => {
+  for (const ambiguous of [false, true]) {
+    const env = await prepared(t); const id = await openForm(env); env.guild.loseSummaryResponseOnce = true;
+    await handle(env, submit(env, id)); const record = await readRecord(env, id);
+    assert.equal(record.status, 'preparing'); assert.equal(record.messageId, null); assert.equal(record.messageAttempted, true);
+    const channel = env.guild.channels.cache.get(record.channelId); const first = channel.messages.cache.first(); legacySummary(first, id);
+    delete record.workflow; await fs.writeFile(path.join(env.dataDir, 'applications', 'records', id + '.json'), JSON.stringify(record));
+    if (ambiguous) channel.addMessage(buildApplicationSummary({ ...record, status: 'pending' }));
+    const sends = env.guild.mutations.filter(item => item.method === 'send').length; const result = await run(env);
+    assert.equal(env.guild.mutations.filter(item => item.method === 'send').length, sends);
+    const saved = await readRecord(env, id);
+    if (ambiguous) {
+      assert.equal(result.code, 'AMBIGUOUS_EXISTING_MESSAGE'); assert.equal(saved.messageId, null); assert.equal(saved.status, 'preparing');
+    } else {
+      assert.equal(result.status, 'complete'); assert.equal(saved.messageId, first.id); assert.equal(saved.status, 'pending');
+      assert.equal(saved.workflow.uiVersion, APPLICATION_TICKET_UI_VERSION);
+    }
+  }
+});
+
+test('an application with full saved activity remains decidable and preserves every note, file and original field', async t => {
+  const env = await prepared(t); let record = await application(env); const fields = clone(record.fields);
+  for (let i = 0; i < APPLICATION_HISTORY_LIMIT; i++) appendApplicationEvent(record, {
+    id: 'f:' + i.toString(16).padStart(24, '0'), kind: 'add_details', actorId: USER_ID, at: env.time, text: '界'.repeat(1000),
+  });
+  await fs.writeFile(path.join(env.dataDir, 'applications', 'records', record.nonce + '.json'), JSON.stringify(record));
+  const channel = env.guild.channels.cache.get(record.channelId); const summary = channel.messages.cache.get(record.messageId);
+  summary.attachments.set('600000000000000011', { id: '600000000000000011', name: 'kept.png', size: 12 });
+  assert.equal((await run(env)).status, 'complete');
+  const more = privateInteraction(env, record, 'details'); await handle(env, more); assert.match(allText(more), /recorded activity is full/);
+  assert.equal(more.calls.some(call => call.method === 'modal'), false);
+  await handle(env, await decisionEvent(env, record, 'approve'));
+  record = await readRecord(env, record.nonce); assert.equal(record.status, 'approved');
+  assert.equal(record.workflow.history.length, APPLICATION_HISTORY_LIMIT); assert.deepEqual(record.fields, fields);
+  assert.equal(summary.attachments.size, 1); assert.equal((await readState(env)).active[USER_ID + ':tester'], undefined);
+  assert.ok(Buffer.byteLength(JSON.stringify(record, null, 2)) < APPLICATION_RECORD_MAX_BYTES);
+});
+
+test('new application activity cannot consume the final decision reserve and corrupt decision-state combinations fail closed', async t => {
+  {
+    const env = await prepared(t); const record = await application(env);
+    record.retainedMetadata = 'x'.repeat(APPLICATION_RECORD_MAX_BYTES - Buffer.byteLength(JSON.stringify(record, null, 2)) - 2500);
+    const filename = path.join(env.dataDir, 'applications', 'records', record.nonce + '.json');
+    await fs.writeFile(filename, JSON.stringify(record)); const before = await fs.readFile(filename);
+    const modal = await followupModal(env, record); const event = followupSubmission(env, record, modal, 'A'.repeat(1000)); await handle(env, event);
+    assert.match(allText(event), /saved data needs administrator attention/); assert.deepEqual(await fs.readFile(filename), before);
+    assert.ok((await readState(env)).forms[USER_ID]);
+  }
+  for (const change of [record => { record.decision = { action: 'approve', actorId: SECOND_ADMIN_ID, at: record.createdAt, reason: '' }; },
+    record => { record.roleGrantedAt = record.createdAt; },
+    record => { record.status = 'declined'; record.decision = { action: 'decline', actorId: SECOND_ADMIN_ID, at: record.createdAt, reason: 'Reason' }; record.roleGrantedAt = record.createdAt; }]) {
+    const env = await prepared(t); const record = await application(env); change(record);
+    const filename = path.join(env.dataDir, 'applications', 'records', record.nonce + '.json'); const bytes = JSON.stringify(record);
+    await fs.writeFile(filename, bytes); const before = env.guild.mutations.length;
+    await handle(env, privateInteraction(env, record, 'approve', administrator)); await run(env);
+    assert.equal(env.guild.mutations.length, before); assert.equal(await fs.readFile(filename, 'utf8'), bytes);
+    assert.equal((await readState(env)).active[USER_ID + ':tester'], record.nonce);
+  }
+});
 
 test('real SDK application components are flat, bounded, English and use genuine Label modals', () => {
   const panel = buildApplicationPanel();

@@ -1,0 +1,77 @@
+--- a/bot/member-hub.cjs
++++ b/bot/member-hub.cjs
+@@ -1,5 +1,6 @@
+ 'use strict';
+ 
++const fs = require('node:fs/promises');
+ const path = require('node:path');
+ const crypto = require('node:crypto');
+ const { PermissionFlagsBits: P, MessageFlags, ChannelType } = require('discord.js');
+@@ -73,6 +74,8 @@
+     // A surviving panel proves that this is not a first install. Do not lose
+     // role ownership/bindings just because the feature index was removed.
+     if (await readJson(path.join(dir, 'member-hub-panel.json'), 32768)) throw problem('STATE_INVALID');
++    try { await fs.lstat(path.join(dir, 'member-hub')); throw problem('STATE_INVALID'); }
++    catch (error) { if (error.code !== 'ENOENT') throw problem('STATE_INVALID'); }
+     context.state = { schema: 1, version: HUB_VERSION, guildId: context.guild.id, botId: context.botId,
+       channelId: context.layout.channelIds.welcome, roleIds: {}, attempted: {}, members: {} };
+     await writeJson(statePath(dir), context.state);
+@@ -135,6 +138,17 @@
+       else {
+         if (latest.state.attempted[spec.key]) throw problem('ROLE_CREATE_UNCERTAIN');
+         await updateState(client, dir, state => { state.attempted[spec.key] = true; });
++        try {
++          // A known name or permission change during the intent write must
++          // stop this unsent POST. Only a later complete REST read can adopt it.
++          if (!remote.me?.permissions?.has(P.ManageRoles)) throw problem('MISSING_PERMISSIONS');
++          const current = latest.guild.roles.cache;
++          if (!current || typeof current.values !== 'function' ||
++              [...current.values()].some(candidate => candidate?.name === spec.name)) throw problem('ROLE_STATE_UNCERTAIN');
++        } catch (error) {
++          await updateState(client, dir, state => { state.attempted[spec.key] = false; });
++          throw error;
++        }
+         try {
+           role = await latest.guild.roles.create({ name: spec.name, permissions: 0n, mentionable: false, hoist: false,
+             colors: { primaryColor: spec.color }, reason: 'Requested Pet Crackers community preferences' });
+--- a/tests/member-hub.test.cjs
++++ b/tests/member-hub.test.cjs
+@@ -305,6 +305,38 @@
+   assert.equal((await run(env)).status, 'complete');
+   assert.equal(env.creates.length, 8);
+   assert.equal(env.sends, 1);
++});
++
++test('a known role created during its saved Hub marker stops the unsent POST until a fresh read adopts it', async t => {
++  const env = await environment(t); const rename = fs.rename; let manualRole;
++  const stub = t.mock.method(fs, 'rename', async (source, destination) => {
++    const result = await rename(source, destination);
++    if (destination === statePath(env) && !manualRole && (await readState(env)).attempted.console) {
++      manualRole = env.addRole('Console Player', { color: 0x112233 });
++    }
++    return result;
++  });
++  const result = await run(env); stub.mock.restore();
++  assert.ok(manualRole); assert.equal(env.creates.length, 0);
++  assert.equal(result.code, 'ROLE_STATE_UNCERTAIN');
++  assert.equal((await readState(env)).attempted.console, false);
++  assert.equal((await readState(env)).roleIds.console, undefined);
++  assert.equal((await run(env)).status, 'complete');
++  assert.equal((await readState(env)).roleIds.console, manualRole.id);
++  assert.equal(manualRole.color, 0x112233); assert.equal(env.creates.length, 7);
++  assert.equal([...env.roles.values()].filter(role => role.name === 'Console Player').length, 1);
++});
++
++test('missing Hub and panel bindings with retained picker evidence cannot initialize empty preferences', async t => {
++  const env = await environment(t); await run(env); await select(env, ['pc']);
++  const pickerFile = path.join(env.dataDir, 'member-hub', 'forms', USER + '.json');
++  const bytes = await fs.readFile(pickerFile, 'utf8');
++  await fs.rm(statePath(env)); await fs.rm(path.join(env.dataDir, 'member-hub-panel.json'));
++  const sends = env.sends; const mutations = env.mutations.length;
++  assert.equal((await run(env)).code, 'STATE_INVALID');
++  await assert.rejects(fs.access(statePath(env)), { code: 'ENOENT' });
++  assert.equal(await fs.readFile(pickerFile, 'utf8'), bytes);
++  assert.equal(env.sends, sends); assert.equal(env.mutations.length, mutations);
+ });
+ 
+ test('manual deletion or rename of saved role and deletion of saved panel do not trigger replacements', async t => {

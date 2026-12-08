@@ -6,7 +6,7 @@ const crypto = require('node:crypto');
 const { readEmojiIds } = require('./community-theme.cjs');
 const { assertCurrentAdministrator } = require('./admin-authority.cjs');
 const { historyAction, openCommunityHistory, handleCommunityHistoryInteraction } = require('./community-history.cjs');
-const { MessageFlags, PermissionFlagsBits: P } = require('discord.js');
+const { ChannelType, MessageFlags, PermissionFlagsBits: P } = require('discord.js');
 const {
   dataDirectory, readJson, writeJson, lock, problem, safeCode, snowflake, nonce, object, now,
   loadLayout, getPublicChannel, isOwnedMessage, findOwnedMessage, fetchOwnedMessage, ensurePublicPanel,
@@ -26,7 +26,7 @@ const MAX_IDEAS = 5000;
 const MAX_VOTERS = 10000;
 const MAX_RECORD_BYTES = 2 * 1024 * 1024;
 const EXTRA_CODES = ['FORM_INVALID', 'FORM_EXPIRED', 'SUGGESTION_COOLDOWN', 'SUGGESTION_LIMIT',
-  'ACTION_FORBIDDEN', 'VOTING_CLOSED', 'SUGGESTION_STORAGE_LIMIT', 'REVIEW_STALE', 'ADMIN_REQUIRED', 'ADMIN_STATE_UNCERTAIN'];
+  'ACTION_FORBIDDEN', 'VOTING_CLOSED', 'SUGGESTION_STORAGE_LIMIT', 'REVIEW_STALE', 'ADMIN_REQUIRED', 'ADMIN_STATE_UNCERTAIN', 'CHANNEL_STATE_UNCERTAIN'];
 const statePath = dir => path.join(dir, 'suggestions.json');
 const recordsPath = dir => path.join(dir, 'suggestions', 'items');
 const stateLock = dir => dir + ':suggestions:state';
@@ -169,6 +169,27 @@ async function panelSource(dir, interaction) {
       !isOwnedMessage(interaction.message, botId, PANEL_IDS)) throw problem('FORM_INVALID');
   return { state, guild, botId, panel };
 }
+function assertSurface(surface, binding, botId) {
+  const { channel, guild, me } = surface;
+  if (guild.id !== binding.guildId || channel.guildId !== binding.guildId || channel.id !== binding.channelId ||
+      surface.botId !== botId) throw problem('GUILD_BINDING_CONFLICT');
+  // Fresh REST provides the source; subsequent gateway replacement/removal
+  // can invalidate that source but cannot authorize a different one.
+  if (typeof guild.channels?.cache?.get !== 'function' || guild.channels.cache.get(binding.channelId) !== channel) {
+    throw problem('CHANNEL_STATE_UNCERTAIN');
+  }
+  if (![ChannelType.GuildText, ChannelType.GuildAnnouncement].includes(channel.type)) throw problem('CHANNEL_TYPE_CONFLICT');
+  if (guild.available === false || channel.viewable === false || (BigInt(channel.flags?.bitfield || 0) & (1n << 17n)) ||
+      channel.permissionsFor(guild.roles.everyone)?.has(P.ViewChannel) !== true) throw problem('PRIVATE_CHANNEL_CONFLICT');
+  if (![P.ViewChannel, P.SendMessages, P.ReadMessageHistory].every(bit => channel.permissionsFor(me)?.has(bit) === true)) {
+    throw problem('MISSING_PERMISSIONS');
+  }
+}
+async function freshSurface(client, dir, binding, botId) {
+  const surface = await getPublicChannel(client, dir, 'suggestions');
+  assertSurface(surface, binding, botId);
+  return surface;
+}
 async function answer(interaction, text, idea) {
   const payload = buildSuggestionStatus({ text, idea });
   if (interaction.deferred) {
@@ -210,6 +231,7 @@ async function submitForm(dir, interaction, id, options) {
   const values = submittedValues(interaction);
   const context = await getPublicChannel(interaction.client, dir, 'suggestions');
   await fetchOwnedMessage(context.channel, interaction.message.id, context.botId, PANEL_IDS);
+  const surface = await freshSurface(interaction.client, dir, interaction, context.botId);
   const idea = await lock(formLock(dir, interaction.user.id), () => lock(stateLock(dir), async () => {
     const { state } = await panelSource(dir, interaction);
     const raw = await readJson(formPath(dir, interaction.user.id), 4096);
@@ -239,6 +261,8 @@ async function submitForm(dir, interaction, id, options) {
         statusInteractionId: null, reviews: [], reviewCount: 0, votes: {}, messageId: null, messageAttempted: false, unavailable: false,
         revision: 0, renderedRevision: null, uiVersion: null };
       validateIdea(record, id, state);
+      if (form.expiresAt <= now(options)) throw problem('FORM_EXPIRED');
+      assertSurface(surface, state, context.botId);
       await saveIdea(dir, record);
       state.ideas[id] = { authorId: record.authorId, createdAt: record.createdAt };
     }
@@ -250,9 +274,9 @@ async function submitForm(dir, interaction, id, options) {
   try {
     const posted = await resumeIdea(dir, interaction.client, idea.nonce);
     await answer(interaction, posted.unavailable ? 'Your saved suggestion’s original message is no longer available.'
-      : 'Your suggestion is now public. Thank you for helping shape Pet Crackers!', posted);
+      : 'Your suggestion is now public. Thank you for helping shape Pet Crackers!', posted).catch(() => {});
   } catch {
-    await answer(interaction, 'Your suggestion was saved. Publishing is still being checked; use My Suggestions to follow it. Please do not submit it again.');
+    await answer(interaction, 'Your suggestion was saved. Publishing is still being checked; use My Suggestions to follow it. Please do not submit it again.').catch(() => {});
   }
 }
 function needsRender(idea) {
@@ -265,7 +289,9 @@ async function markUnavailable(dir, idea, error) {
   }
   throw error;
 }
-async function renderExisting(dir, idea, message, botId) {
+async function renderExisting(dir, client, idea, message, botId) {
+  await freshSurface(client, dir, idea, botId);
+  if (message?.id !== idea.messageId || !isOwnedMessage(message, botId, suggestionCardIds(idea.nonce))) throw problem('MESSAGE_CONFLICT');
   const updated = await message.edit(buildSuggestionCard({ idea }));
   if (!isOwnedMessage(updated, botId, suggestionCardIds(idea.nonce)) || updated.id !== idea.messageId) throw problem('MESSAGE_CONFLICT');
   idea.renderedRevision = idea.revision;
@@ -278,7 +304,7 @@ async function resumeIdea(dir, client, id) {
     if (!Object.hasOwn(state.ideas, id)) throw problem('STATE_INVALID');
     const idea = await loadIdea(dir, id, state);
     if (idea.unavailable) return idea;
-    const { channel, botId } = await getPublicChannel(client, dir, 'suggestions');
+    const { channel, botId } = await freshSurface(client, dir, idea, client.user.id);
     const expected = suggestionCardIds(id);
     let message;
     try {
@@ -294,9 +320,14 @@ async function resumeIdea(dir, client, id) {
       if (idea.messageAttempted) throw problem('MESSAGE_CREATE_UNCERTAIN');
       idea.messageAttempted = true;
       await saveIdea(dir, idea);
-      try { message = await channel.send({ ...buildSuggestionCard({ idea }), nonce: id, enforceNonce: true }); }
+      let sendStarted = false;
+      try {
+        const fresh = await freshSurface(client, dir, idea, botId);
+        sendStarted = true;
+        message = await fresh.channel.send({ ...buildSuggestionCard({ idea }), nonce: id, enforceNonce: true });
+      }
       catch (error) {
-        if ([400, 401, 403, 404, 405, 413, 415, 422, 429].includes(error?.status)) {
+        if (!sendStarted || [400, 401, 403, 404, 405, 413, 415, 422, 429].includes(error?.status)) {
           idea.messageAttempted = false;
           await saveIdea(dir, idea);
         }
@@ -307,7 +338,7 @@ async function resumeIdea(dir, client, id) {
       idea.renderedRevision = idea.revision;
       idea.uiVersion = SUGGESTIONS_VERSION;
       await saveIdea(dir, idea);
-    } else if (needsRender(idea)) await renderExisting(dir, idea, message, botId);
+    } else if (needsRender(idea)) await renderExisting(dir, client, idea, message, botId);
     return idea;
   });
 }
@@ -387,13 +418,14 @@ async function submitReview(dir, interaction, ideaId, formId, options, acknowled
     try { message = await fetchOwnedMessage(channel, idea.messageId, botId, suggestionCardIds(ideaId)); }
     catch (error) { return markUnavailable(dir, idea, error); }
     if (!alreadySaved) {
-      await assertCurrentAdministrator(guild, interaction.user.id);
+      const authority = await assertCurrentAdministrator(guild, interaction.user.id);
       // Current administrator authority does not prove that the earlier
       // public source survived the member-read wait. Recheck it before the
       // local commit and preserve manual deletion without a new decision.
       const currentSource = await getPublicChannel(interaction.client, dir, 'suggestions');
       try { message = await fetchOwnedMessage(currentSource.channel, idea.messageId, botId, suggestionCardIds(ideaId)); }
       catch (error) { return markUnavailable(dir, idea, error); }
+      const surface = await freshSurface(interaction.client, dir, idea, botId);
       await lock(reviewFormLock(dir, interaction.user.id), async () => {
         // Opening a new form supersedes an older one. Recheck after remote
         // reads without holding the form queue behind Discord's latency.
@@ -409,6 +441,8 @@ async function submitReview(dir, interaction, ideaId, formId, options, acknowled
         idea.reviews = [...(idea.reviews || []), review].slice(-REVIEW_LIMITS.retained);
         idea.reviewCount = (idea.reviewCount || 0) + 1; idea.revision++;
         validateIdea(idea, ideaId, state);
+        assertSurface(surface, idea, botId);
+        authority.assertCurrent();
         await saveIdea(dir, idea);
         // The committed record is the durable replay guard. A form-file
         // write failure after that commit must not duplicate the decision.
@@ -419,10 +453,10 @@ async function submitReview(dir, interaction, ideaId, formId, options, acknowled
     const response = alreadySaved ? 'That review was already saved. The current status is ' + STATUSES[idea.status].label + '.'
       : 'Your public review was saved. Status: ' + STATUSES[idea.status].label + '.';
     if (needsRender(idea)) {
-      try { await renderExisting(dir, idea, message, botId); }
-      catch { await answer(interaction, response + ' The public card is still refreshing.', idea); return; }
+      try { await renderExisting(dir, interaction.client, idea, message, botId); }
+      catch { await answer(interaction, response + ' The public card is still refreshing.', idea).catch(() => {}); return; }
     }
-    await answer(interaction, response, idea);
+    await answer(interaction, response, idea).catch(() => {});
   });
 }
 async function changeIdea(dir, interaction, id, action, options, acknowledgement) {
@@ -444,6 +478,7 @@ async function changeIdea(dir, interaction, id, action, options, acknowledgement
     let message;
     try { message = await fetchOwnedMessage(channel, idea.messageId, botId, suggestionCardIds(id)); }
     catch (error) { return markUnavailable(dir, idea, error); }
+    await freshSurface(interaction.client, dir, idea, botId);
     let response;
     const previous = idea.votes[interaction.user.id];
     if (previous && BigInt(interaction.id) <= BigInt(previous.interactionId)) {
@@ -457,13 +492,13 @@ async function changeIdea(dir, interaction, id, action, options, acknowledgement
       response = choice === null ? 'Your vote was removed.' : choice === 'up' ? 'Your upvote was saved.' : 'Your downvote was saved.';
     }
     if (needsRender(idea)) {
-      try { await renderExisting(dir, idea, message, botId); }
+      try { await renderExisting(dir, interaction.client, idea, message, botId); }
       catch {
-        await answer(interaction, response + ' The public card is still refreshing.', idea);
+        await answer(interaction, response + ' The public card is still refreshing.', idea).catch(() => {});
         return;
       }
     }
-    await answer(interaction, response, idea);
+    await answer(interaction, response, idea).catch(() => {});
   });
 }
 function suggestionHistory(interaction, options) {

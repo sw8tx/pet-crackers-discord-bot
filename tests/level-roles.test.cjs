@@ -313,6 +313,103 @@ test('a newly conflicting name discovered after one create stops later creates',
   assert.equal(Object.keys((await readState(env)).roleIds).length, 1);
 });
 
+test('a known role created while its intent is saved stops the unsent POST and is adopted only after a fresh read', async t => {
+  const env = await environment(t); let manualRole;
+  const rename = fs.rename;
+  const stub = t.mock.method(fs, 'rename', async (source, destination) => {
+    const result = await rename(source, destination);
+    if (destination === statePath(env) && !manualRole && (await readState(env)).pendingCreate === '100') {
+      manualRole = env.guild.addExisting({ name: 'Level 100', color: 0x112233 });
+    }
+    return result;
+  });
+  const first = await run(env); stub.mock.restore();
+  assert.ok(manualRole);
+  assert.equal(first.status, 'pending');
+  assert.equal(env.guild.mutations.length, 0, 'A known new role must not be duplicated after the durable intent write.');
+  assert.equal(first.code, 'ROLE_STATE_UNCERTAIN');
+  assert.equal((await readState(env)).pendingCreate, null, 'Retire only this definitely unsent creation marker.');
+  assert.equal((await readState(env)).roleIds['100'], undefined, 'Cache evidence never adopts a role on its own.');
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal((await readState(env)).roleIds['100'], manualRole.id);
+  assert.equal(manualRole.color, 0x112233);
+  assert.equal(env.guild.mutations.length, 6);
+  assert.equal(requestedRoles(env.guild).length, 7);
+});
+
+test('real SDK role-create and permission events during the marker write invalidate only unsent work', async t => {
+  for (const change of ['new-role', 'permission']) {
+    const env = await environment(t); const client = new Client({ intents: [] });
+    const botRoleId = '310000000000000001'; let sequence = 400000000000000010n;
+    client.user = client.users._add({ id: BOT_ID, bot: true, username: 'Pet Crackers', discriminator: '0', avatar: null });
+    const definitions = new Map([
+      [GUILD_ID, { id: GUILD_ID, name: '@everyone', permissions: '0', position: 0, managed: false }],
+      [botRoleId, { id: botRoleId, name: 'Bot', permissions: String(P.ManageRoles), position: 10, managed: true }],
+    ]);
+    const guild = client.guilds._add({ id: GUILD_ID, name: 'Pet Crackers', owner_id: '300000000000000099',
+      roles: [...definitions.values()], channels: [], emojis: [], features: [], members: [], unavailable: false,
+      verification_level: 0, explicit_content_filter: 0, default_message_notifications: 0 });
+    let creates = 0;
+    client.rest.get = async route => {
+      if (route === '/guilds/' + GUILD_ID + '/roles') return [...definitions.values()].map(role => ({ ...role }));
+      if (route === '/guilds/' + GUILD_ID + '/members/' + BOT_ID) return {
+        user: { id: BOT_ID, bot: true, username: 'Pet Crackers', discriminator: '0', avatar: null },
+        roles: [botRoleId], joined_at: '2026-01-01T00:00:00Z', deaf: false, mute: false,
+      };
+      assert.fail('Unexpected read: ' + route);
+    };
+    client.rest.post = async (route, { body }) => {
+      assert.equal(route, '/guilds/' + GUILD_ID + '/roles'); creates++;
+      const role = { ...body, id: (++sequence).toString(), permissions: '0', managed: false, position: 1 };
+      definitions.set(role.id, role); return role;
+    };
+    env.client = client; env.guild = guild;
+    const rename = fs.rename; let changed = false;
+    const stub = t.mock.method(fs, 'rename', async (source, destination) => {
+      const result = await rename(source, destination);
+      if (destination === statePath(env) && !changed && (await readState(env)).pendingCreate === '100') {
+        changed = true;
+        if (change === 'new-role') {
+          const role = { id: '400000000000000001', name: 'Level 100', permissions: '0', managed: false, position: 1 };
+          definitions.set(role.id, role); client.actions.GuildRoleCreate.handle({ guild_id: GUILD_ID, role });
+        } else {
+          const role = { ...definitions.get(botRoleId), permissions: '0' };
+          definitions.set(role.id, role); client.actions.GuildRoleUpdate.handle({ guild_id: GUILD_ID, role });
+        }
+      }
+      return result;
+    });
+    const result = await run(env); stub.mock.restore();
+    assert.ok(changed, change); assert.equal(creates, 0, change);
+    assert.equal(result.code, change === 'new-role' ? 'ROLE_STATE_UNCERTAIN' : 'MISSING_PERMISSIONS', change);
+    assert.equal((await readState(env)).pendingCreate, null, change);
+    if (change === 'permission') definitions.set(botRoleId, { ...definitions.get(botRoleId), permissions: String(P.ManageRoles) });
+    assert.equal((await run(env)).status, 'complete', change);
+    assert.equal(creates, change === 'new-role' ? 6 : 7, change);
+  }
+});
+
+test('a failed unsent-marker retirement preserves uncertainty and still sends no role create', async t => {
+  const env = await environment(t); const rename = fs.rename; let appeared;
+  const stub = t.mock.method(fs, 'rename', async (source, destination) => {
+    if (destination === statePath(env) && appeared && JSON.parse(await fs.readFile(source, 'utf8')).pendingCreate === null) {
+      throw Object.assign(new Error('State replacement unavailable.'), { code: 'EIO' });
+    }
+    const result = await rename(source, destination);
+    if (destination === statePath(env) && !appeared && (await readState(env)).pendingCreate === '100') {
+      appeared = env.guild.addExisting({ name: 'Level 100' });
+    }
+    return result;
+  });
+  const result = await run(env); stub.mock.restore();
+  assert.equal(result.code, 'STATE_WRITE_FAILED');
+  assert.equal(env.guild.mutations.length, 0);
+  assert.equal((await readState(env)).pendingCreate, '100');
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal((await readState(env)).roleIds['100'], appeared.id);
+  assert.equal(env.guild.mutations.length, 6);
+});
+
 test('a missing or renamed saved role is never replaced during an unfinished setup', async t => {
   for (const kind of ['missing', 'renamed']) {
     const env = await environment(t);

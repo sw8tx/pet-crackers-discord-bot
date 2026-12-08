@@ -14,6 +14,8 @@ if (!version || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(version)) {
 }
 const sha256 = value => crypto.createHash('sha256').update(value).digest('hex');
 const env = cleanEnvironment();
+const metadataName = 'release-info.json';
+const metadata = JSON.stringify({ schema: 1, version }, null, 2) + '\n';
 const files = [];
 function collect(dir) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
@@ -23,8 +25,14 @@ function collect(dir) {
       throw new Error(`Not a publishable source file: ${entry.name}`);
     }
     const absolute = path.join(dir, entry.name);
-    if (entry.isDirectory()) { collect(absolute); continue; }
     const relative = path.relative(botDir, absolute).split(path.sep).join('/');
+    if (relative === metadataName) {
+      if (!entry.isFile()) throw new Error('Release metadata must be a regular file.');
+      // Prepare the next identity in memory. An invalid source or an immutable
+      // release-ID conflict must leave the previous source metadata untouched.
+      continue;
+    }
+    if (entry.isDirectory()) { collect(absolute); continue; }
     if (!/\.(?:cjs|mjs|js|json)$/.test(relative)) throw new Error(`Unexpected release file type: ${relative}`);
     const bytes = fs.readFileSync(absolute);
     if (bytes.length > 1024 * 1024) throw new Error(`Release source too large: ${relative}`);
@@ -38,6 +46,7 @@ function collect(dir) {
   }
 }
 collect(botDir);
+files.push({ path: metadataName, sha256: sha256(metadata), content: metadata });
 for (const required of ['index.cjs', 'package.json', 'package-lock.json']) {
   if (!files.some(file => file.path === required)) throw new Error(`Missing ${required}`);
 }
@@ -51,11 +60,18 @@ if (Buffer.byteLength(bundle) > 2 * 1024 * 1024) throw new Error('Release bundle
 const bundlePath = `releases/${version}.json`;
 const pointer = validatePointer({ schema: 1, version, bundlePath, sha256: sha256(bundle), bytes: Buffer.byteLength(bundle) });
 const destination = path.join(root, bundlePath);
-fs.mkdirSync(path.dirname(destination), { recursive: true });
 if (fs.existsSync(destination) && fs.readFileSync(destination, 'utf8') !== bundle) {
   throw new Error('A published release ID is immutable. Choose a new version.');
 }
-fs.writeFileSync(destination, bundle);
-fs.writeFileSync(path.join(root, 'latest.json'), JSON.stringify(pointer, null, 2) + '\n');
+fs.mkdirSync(path.dirname(destination), { recursive: true });
+try { fs.writeFileSync(destination, bundle, { flag: 'wx' }); }
+catch (error) {
+  // A concurrent builder may have won the create. Identical bytes are safe;
+  // different bytes may never replace that release or alter source metadata.
+  if (error.code !== 'EEXIST') throw error;
+  if (fs.readFileSync(destination, 'utf8') !== bundle) throw new Error('A published release ID is immutable. Choose a new version.');
+}
+fs.writeFileSync(path.join(botDir, metadataName), metadata);
 fs.writeFileSync(path.join(root, 'bootstrap.json'), bundle);
+fs.writeFileSync(path.join(root, 'latest.json'), JSON.stringify(pointer, null, 2) + '\n');
 console.log(JSON.stringify({ version, bundlePath, bytes: pointer.bytes, sha256: pointer.sha256, files: files.length }));

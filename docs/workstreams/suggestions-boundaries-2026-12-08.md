@@ -1,0 +1,9 @@
+# Suggestions final commit/output boundaries — 8 December 2026
+
+- Root authorized this narrow follow-up after the read-only audit; only `suggestions.cjs`, its tests and this note are changed. No public text, component IDs or stored schema changes.
+- Six audited defects were reproduced before edits: revoked review authority during the final message read; privacy changes during review/vote message reads; a private destination after the first-send marker; a private destination after a durable vote write; a lost success reply overwritten by a generic failure. A final local review-form authority regression also failed.
+- New review decisions retain fresh shared authority and invoke synchronous `assertCurrent()` after final reads, immediately before saving. Local-only form queues remain free of Discord requests. A previously saved review recovers without new administrator authorization.
+- New submission/review/vote decisions use an exact fresh guild/channel/bot surface. Local commit checks reject known cache removal/replacement or privacy/permission changes. New submission forms also recheck expiry after local capacity scans.
+- Existing-card renders refresh the surface after durable writes. First POSTs refresh after the durable attempt marker; a definitely unsent preflight can retire that marker, while unknown actual POST results stay pending. Tests confirm saved votes and definitely unsent publication recover normally.
+- Postcommit private success-reply failures are contained locally so a second generic PATCH cannot overwrite the saved outcome.
+- Syntax and **82 Suggestions / shared Authority / Community History tests passed**. Nine new test results (including subtests) failed before the fix and pass afterward. No live Discord mutation performed. Frozen for Root independent review and publication.

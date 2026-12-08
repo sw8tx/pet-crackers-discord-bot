@@ -111,7 +111,15 @@ async function assertRoleMutationSafety(guild, { botId, roles: bindings, sourceI
           (current.guild?.id !== undefined && current.guild.id !== guild.id)) throw problem('ROLE_NAME_CONFLICT');
       if (me.roles.highest.comparePositionTo(current) <= 0) throw problem('ROLE_HIERARCHY');
     }
-    observedCache ||= channelCacheEvidence(guild, roleIds);
+    if (!observedCache) {
+      const current = channelCacheEvidence(guild, roleIds);
+      // A ChannelCreate can arrive while the final REST response is in flight.
+      // Its known overwrite must invalidate the response even before this
+      // guard is returned. Cache safety alone still never authorizes a write.
+      assertRoleChannelSnapshot(guild, roleIds, sourceIds,
+        new Map([...current.rows].map(([id, evidence]) => [id, evidence.channel])));
+      observedCache = current;
+    }
   };
   assertCurrent();
   // A caller with a private source can validate that exact category/channel

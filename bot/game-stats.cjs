@@ -312,10 +312,17 @@ async function currentForm(dir, interaction, formNonce, revision, options) {
   return { ...context, form };
 }
 async function currentPublicSource(dir, interaction, context) {
-  const { channel, botId, guild } = await getPublicChannel(interaction.client, dir, 'updates');
-  if (guild.id !== context.state.guildId || channel.id !== context.state.channelId ||
-      channel.id !== interaction.channelId || botId !== context.state.botId) throw problem('FORM_INVALID');
+  const check = source => {
+    const { channel, botId, guild } = source;
+    if (guild.id !== context.state.guildId || channel.id !== context.state.channelId ||
+        channel.id !== interaction.channelId || botId !== context.state.botId) throw problem('FORM_INVALID');
+    return source;
+  };
+  const { channel, botId } = check(await getPublicChannel(interaction.client, dir, 'updates'));
   await fetchOwnedMessage(channel, interaction.message.id, botId, PANEL_IDS);
+  // The message read may wait behind Discord rate limits. A channel that was
+  // public before that await cannot authorize a later request or config commit.
+  check(await getPublicChannel(interaction.client, dir, 'updates'));
 }
 async function availableConnectBudget(dir, state, at) {
   if (rebaseRequestBudget(state, at)) await writeJson(statePath(dir), state);
@@ -397,7 +404,9 @@ async function connect(dir, interaction, formNonce, options) {
   let note = 'Game connected. This panel will refresh automatically.';
   try { await render(interaction.client, dir, state, options); }
   catch { note = 'Game connected. The public panel is still refreshing and will update automatically.'; }
-  await reply(interaction, buildGameStatsReply({ state, timestamp: now(options), emojiIds: options.emojiIds, note }));
+  // The configuration is already durable. A lost final PATCH response may
+  // still have shown this success; do not overwrite it with a false failure.
+  await reply(interaction, buildGameStatsReply({ state, timestamp: now(options), emojiIds: options.emojiIds, note })).catch(() => {});
 }
 async function reply(interaction, payload) {
   if (interaction.deferred) { payload.flags = MessageFlags.IsComponentsV2; await interaction.editReply(payload); }

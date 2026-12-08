@@ -3,7 +3,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { MessageFlags, PermissionFlagsBits: P } = require('discord.js');
+const { ChannelType, MessageFlags, PermissionFlagsBits: P } = require('discord.js');
 const { dataDirectory, readJson, writeJson, lock, problem, safeCode, snowflake, nonce, object, now,
   loadLayout, getPublicChannel, isOwnedMessage, fetchOwnedMessage, findOwnedMessage, ensurePublicPanel } = require('./community-core.cjs');
 const { readEmojiIds } = require('./community-theme.cjs');
@@ -208,6 +208,22 @@ async function panelSource(dir, interaction) {
       interaction.channelId !== context.state.channelId || !isOwnedMessage(interaction.message, context.botId, PANEL_IDS)) throw problem('FORM_INVALID');
   return context;
 }
+async function codeChannel(client, dir, reference) {
+  const cache = client.guilds.cache.get(reference.guildId)?.channels.cache;
+  const context = await getPublicChannel(client, dir, 'codes');
+  if (context.guild.id !== reference.guildId || context.channel.id !== reference.channelId) throw problem('GUILD_BINDING_CONFLICT');
+  const { guild, channel, me } = context;
+  const assertCurrent = () => {
+    if (cache && (guild.channels.cache !== cache || cache.get(reference.channelId) !== channel)) throw problem('SAVED_CHANNEL_UNAVAILABLE');
+    if (guild.available === false || channel.guildId !== reference.guildId || channel.id !== reference.channelId) throw problem('GUILD_BINDING_CONFLICT');
+    if (![ChannelType.GuildText, ChannelType.GuildAnnouncement].includes(channel.type)) throw problem('CHANNEL_TYPE_CONFLICT');
+    if (channel.viewable === false || (BigInt(channel.flags?.bitfield || 0) & (1n << 17n)) ||
+        channel.permissionsFor(guild.roles.everyone)?.has(P.ViewChannel) !== true) throw problem('PRIVATE_CHANNEL_CONFLICT');
+    if (![P.ViewChannel, P.SendMessages, P.ReadMessageHistory].every(bit => channel.permissionsFor(me)?.has(bit) === true)) throw problem('MISSING_PERMISSIONS');
+  };
+  assertCurrent();
+  return { ...context, assertCurrent };
+}
 function recordSource(record, interaction, botId) {
   if (record.unavailable) throw problem('MESSAGE_UNAVAILABLE');
   if (!record.messageId || record.messageId !== interaction.message?.id || record.guildId !== interaction.guildId ||
@@ -285,9 +301,10 @@ async function unavailable(client, dir, record, error) {
   }
   throw error;
 }
-async function renderRecord(dir, record, message, botId, options) {
+async function renderRecord(client, dir, record, message, botId, options) {
   const { payload, hash } = payloadFor(record, options);
   if (record.renderedRevision === record.revision && record.renderHash === hash) return;
+  await codeChannel(client, dir, record);
   const edited = await message.edit(payload);
   if (edited?.id !== record.messageId || !isOwnedMessage(edited, botId, gameCodeCardIds(record.nonce))) throw problem('MESSAGE_CONFLICT');
   record.renderedRevision = record.revision; record.renderHash = hash; await saveRecord(dir, record);
@@ -303,7 +320,7 @@ async function resumeRecord(client, dir, id, options) {
     if (record.status !== 'listed' && !record.messageAttempted && !record.messageId) {
       await releaseActive(client, dir, id); return record;
     }
-    const { channel, botId } = await getPublicChannel(client, dir, 'codes');
+    const { channel, botId } = await codeChannel(client, dir, record);
     let message;
     try { message = record.messageId ? await fetchOwnedMessage(channel, record.messageId, botId, gameCodeCardIds(id))
       : record.messageAttempted ? await findOwnedMessage(channel, botId, gameCodeCardIds(id)) : null; }
@@ -313,12 +330,27 @@ async function resumeRecord(client, dir, id, options) {
       if (record.messageAttempted) throw problem('MESSAGE_CREATE_UNCERTAIN');
       record.messageAttempted = true; await saveRecord(dir, record);
       const { payload, hash } = payloadFor(record, options);
-      try { message = await channel.send({ ...payload, nonce: id, enforceNonce: true }); }
-      catch (error) { if (rejected(error)) { record.messageAttempted = false; await saveRecord(dir, record); } throw error; }
+      let sendStarted = false;
+      try {
+        const fresh = await codeChannel(client, dir, record);
+        if (record.expiresAt !== null && record.expiresAt <= now(options)) {
+          record.messageAttempted = false;
+          await finishRecord(dir, record, 'expired', options);
+          await releaseActive(client, dir, id);
+          return record;
+        }
+        sendStarted = true;
+        message = await fresh.channel.send({ ...payload, nonce: id, enforceNonce: true });
+      } catch (error) {
+        // A failed post-marker preflight is definitely unsent. Once POST has
+        // begun, retain the marker unless Discord proves it was rejected.
+        if (!sendStarted || rejected(error)) { record.messageAttempted = false; await saveRecord(dir, record); }
+        throw error;
+      }
       if (!isOwnedMessage(message, botId, gameCodeCardIds(id))) throw problem('MESSAGE_CONFLICT');
       record.messageId = message.id; record.renderedRevision = record.revision; record.renderHash = hash; await saveRecord(dir, record);
     }
-    await renderRecord(dir, record, message, botId, options);
+    await renderRecord(client, dir, record, message, botId, options);
     if (record.status !== 'listed') await releaseActive(client, dir, id);
     return record;
   });
@@ -334,14 +366,16 @@ async function addCode(dir, interaction, formId, options) {
   }
   const { channel, botId } = await getPublicChannel(interaction.client, dir, 'codes');
   await fetchOwnedMessage(channel, interaction.message.id, botId, PANEL_IDS);
+  let authority;
   if (!existing) {
     if (!administrator(interaction, source.guild)) throw problem('ACTION_FORBIDDEN');
     // This remote check must not hold the native modal's local form queue.
     // The form, exact fields and slot limits are revalidated before committing.
-    await assertCurrentAdministrator(source.guild, interaction.user.id);
+    authority = await assertCurrentAdministrator(source.guild, interaction.user.id);
     const refreshed = await getPublicChannel(interaction.client, dir, 'codes');
     await fetchOwnedMessage(refreshed.channel, interaction.message.id, botId, PANEL_IDS);
   }
+  const surface = await codeChannel(interaction.client, dir, source.state);
   const record = await lock(formLock(dir, interaction.user.id), () => lock(stateLock(dir), async () => {
     const { state } = await panelSource(dir, interaction);
     const form = validateForm(await readJson(formPath(dir, interaction.user.id), 4096), interaction, formId, 'add', options);
@@ -357,6 +391,7 @@ async function addCode(dir, interaction, formId, options) {
       if (Object.keys(state.active).length >= MAX_ACTIVE) throw problem('CODE_LIMIT');
       if (Object.keys(state.records).length >= MAX_RECORDS) throw problem('CODE_CAPACITY');
       await assertCreationReady(dir, state);
+      authority.assertCurrent(); surface.assertCurrent();
       const createdAt = now(options);
       record = { schema: 1, version: VERSION, nonce: formId, guildId: state.guildId, channelId: state.channelId,
         sourceMessageId: form.sourceMessageId, hostId: interaction.user.id, createdInteractionId: interaction.id,
@@ -376,8 +411,8 @@ async function addCode(dir, interaction, formId, options) {
     const posted = await resumeRecord(interaction.client, dir, record.nonce, options);
     await answer(interaction, posted.unavailable ? 'The saved code card is no longer available. It will not be posted again.'
       : posted.status === 'listed' ? 'The official team-listed code is published. Members can copy it from its card.'
-      : 'The code’s announced expiry has passed. It is not listed as active.', posted);
-  } catch { await answer(interaction, 'The code is saved. Publishing is still being checked; it will not be duplicated.'); }
+      : 'The code’s announced expiry has passed. It is not listed as active.', posted).catch(() => {});
+  } catch { await answer(interaction, 'The code is saved. Publishing is still being checked; it will not be duplicated.').catch(() => {}); }
   await refreshHub(interaction.client, dir, options).catch(() => {});
 }
 async function withdrawCode(dir, interaction, recordId, formId, options, acknowledgement) {
@@ -397,22 +432,25 @@ async function withdrawCode(dir, interaction, recordId, formId, options, acknowl
     let message;
     try { message = await fetchOwnedMessage(channel, record.messageId, botId, gameCodeCardIds(recordId)); }
     catch (error) { return unavailable(interaction.client, dir, record, error); }
+    let authority;
     if (record.expiresAt === null || record.expiresAt > now(options)) {
       if (!administrator(interaction, guild)) throw problem('ACTION_FORBIDDEN');
-      await assertCurrentAdministrator(guild, interaction.user.id);
+      authority = await assertCurrentAdministrator(guild, interaction.user.id);
       const refreshed = await getPublicChannel(interaction.client, dir, 'codes');
       try { message = await fetchOwnedMessage(refreshed.channel, record.messageId, botId, gameCodeCardIds(recordId)); }
       catch (error) { return unavailable(interaction.client, dir, record, error); }
     }
+    const surface = await codeChannel(interaction.client, dir, record);
     await lock(formLock(dir, interaction.user.id), async () => {
       // The form can be superseded while a source/authority read is pending.
       // Preserve the newer form and re-evaluate the absolute expiry at commit.
       const current = validateForm(await readJson(formPath(dir, interaction.user.id), 4096), interaction, formId, 'withdraw', options, recordId);
+      surface.assertCurrent();
       if (record.expiresAt !== null && record.expiresAt <= now(options)) await finishRecord(dir, record, 'expired', options);
-      else await finishRecord(dir, record, 'withdrawn', options, interaction, clean(reason));
+      else { authority.assertCurrent(); await finishRecord(dir, record, 'withdrawn', options, interaction, clean(reason)); }
       current.usedAt = now(options); await writeJson(formPath(dir, interaction.user.id), current);
     });
-    try { await renderRecord(dir, record, message, botId, options); }
+    try { await renderRecord(interaction.client, dir, record, message, botId, options); }
     catch { await answer(interaction, 'The closed listing is saved. Its public card is still refreshing.', record); return; }
     await releaseActive(interaction.client, dir, recordId);
     await answer(interaction, record.status === 'withdrawn' ? 'The code is withdrawn and its public reason is saved.'
@@ -461,7 +499,11 @@ function codeHistory(interaction, options) {
         records.push({ ...record, historyAvailability,
           historyExpired: record.status === 'listed' && record.expiresAt !== null && record.expiresAt <= now(options) });
       }
-      return buildGameCodeHistory({ records, filter, emojiIds: await readEmojiIds(dir, guild) });
+      const emojiIds = await readEmojiIds(dir, guild);
+      // Private pagination must not reveal saved listing content using the
+      // public-channel snapshot taken before the final original-card read.
+      await codeChannel(interaction.client, dir, state);
+      return buildGameCodeHistory({ records, filter, emojiIds });
     } };
 }
 async function provisionGameCodes(client, options = {}) {

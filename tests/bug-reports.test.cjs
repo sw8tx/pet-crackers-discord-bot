@@ -1318,6 +1318,85 @@ test('new staff report actions recheck administrator rights after source reads b
   }
 });
 
+test('report actions and exports reject administrator revocation during the final private summary read', async t => {
+  for (const route of ['claim', 'release', 'close', 'reopen', 'close_again', 'reopen_again', 'info', 'details', 'download']) {
+    const env = await prepared(t); const report = await openTicket(env); const admin = administrator(OTHER_USER_ID);
+    if (route === 'release') await handle(env, ticketInteraction(env, report, 'claim', admin));
+    if (['reopen', 'close_again'].includes(route)) await handle(env, ticketInteraction(env, report, 'close'));
+    const modal = ['info', 'details'].includes(route) ? await actionModal(env, report, route, admin) : null;
+    const before = await readReport(env, report.nonce); const beforeState = await readState(env); const mutations = env.guild.mutations.length;
+    const fetchMember = env.guild.members.fetch; let freshMember;
+    env.guild.members.fetch = async (...args) => { freshMember = await fetchMember(...args); return freshMember; };
+    const channel = env.guild.channels.cache.get(report.channelId); const fetch = channel.messages.fetch; let reads = 0;
+    channel.messages.fetch = async (...args) => {
+      const result = await fetch(...args);
+      if (++reads === 2) { env.guild.administrators.delete(OTHER_USER_ID); freshMember.permissions.remove(P.Administrator); }
+      return result;
+    };
+    const event = modal ? actionSubmission(env, report, modal, 'This revoked staff action must not be accepted.', admin)
+      : ticketInteraction(env, report, route.replace('_again', ''), admin);
+    await handle(env, event);
+    assert.ok(reads >= 2, route); assert.deepEqual(await readReport(env, report.nonce), before, route);
+    assert.deepEqual(await readState(env), beforeState, route); assert.equal(env.guild.mutations.length, mutations, route);
+    assert.equal(event.calls.some(call => call.payload.files?.length), false, route);
+    assert.match(event.calls.map(call => messageText(call.payload)).join('\n'), /administrator access/, route);
+  }
+});
+
+test('a report note rejects known authority or privacy changes during its final saved-form read without consuming the form', async t => {
+  for (const change of ['authority', 'privacy']) {
+    const env = await prepared(t); const report = await openTicket(env); const admin = administrator(OTHER_USER_ID);
+    const modal = await actionModal(env, report, 'info', admin); const before = await readReport(env, report.nonce);
+    const fetchMember = env.guild.members.fetch; let freshMember;
+    env.guild.members.fetch = async (...args) => { freshMember = await fetchMember(...args); return freshMember; };
+    const filename = path.join(env.dataDir, 'bug-reports', 'actions', OTHER_USER_ID + '.json');
+    const readFile = fs.readFile; let reads = 0;
+    const stub = t.mock.method(fs, 'readFile', async (file, ...args) => {
+      const bytes = await readFile(file, ...args);
+      if (file === filename && ++reads === 2) {
+        if (change === 'authority') { env.guild.administrators.delete(OTHER_USER_ID); freshMember.permissions.remove(P.Administrator); }
+        else env.guild.channels.cache.get(report.channelId).permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel);
+      }
+      return bytes;
+    });
+    const event = actionSubmission(env, report, modal, 'This question must not be accepted after the late change.', admin);
+    await handle(env, event); stub.mock.restore();
+    assert.ok(reads >= 2, change); assert.deepEqual(await readReport(env, report.nonce), before, change);
+    assert.equal(JSON.parse(await fs.readFile(filename, 'utf8')).consumed, false, change);
+  }
+});
+
+test('report export revalidates the captured category and a replaced channel after the final channel lookup', async t => {
+  for (const asStaff of [false, true]) for (const change of ['category', 'replacement']) {
+    const env = await prepared(t); const report = await openTicket(env); const state = await readState(env);
+    const channel = env.guild.channels.cache.get(report.channelId); const fetch = env.guild.channels.fetch; let reads = 0;
+    env.guild.channels.fetch = async (...args) => {
+      const value = await fetch(...args);
+      if (args[0] === report.channelId && ++reads === (asStaff ? 3 : 2)) {
+        if (change === 'category') env.guild.channels.cache.get(state.categoryId).permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel);
+        else env.guild.channels.cache.set(report.channelId, { ...channel, topic: 'A later changed source.' });
+      }
+      return value;
+    };
+    const event = ticketInteraction(env, report, 'download', asStaff ? administrator(OTHER_USER_ID) : {}); await handle(env, event);
+    assert.ok(reads >= (asStaff ? 3 : 2), change);
+    assert.equal(event.calls.some(call => call.payload.files?.length), false, change);
+    assert.match(event.calls.map(call => messageText(call.payload)).join('\n'), /could not be completed/, change);
+  }
+});
+
+test('report export rejects a category removed from the SDK cache after its final category read', async t => {
+  const env = await prepared(t); const report = await openTicket(env); const state = await readState(env);
+  const fetch = env.guild.channels.fetch; let reads = 0;
+  env.guild.channels.fetch = async (...args) => {
+    const value = await fetch(...args);
+    if (args[0] === report.channelId && ++reads === 2) env.guild.channels.cache.delete(state.categoryId);
+    return value;
+  };
+  const event = ticketInteraction(env, report, 'download'); await handle(env, event);
+  assert.equal(reads, 2); assert.equal(event.calls.some(call => call.payload.files?.length), false);
+});
+
 test('administrator revocation while a report action waits in its queue prevents a new staff claim', async t => {
   const env = await prepared(t);
   const report = await openTicket(env);

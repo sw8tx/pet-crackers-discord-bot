@@ -7,6 +7,7 @@ const { dataDirectory, readJson, writeJson, lock, problem, safeCode, snowflake, 
 const { readEmojiIds } = require('./community-theme.cjs');
 const { assertCurrentAdministrator } = require('./admin-authority.cjs');
 const { isGatewayReady } = require('./gateway-state.cjs');
+const { readReleaseVersion } = require('./release-info.cjs');
 const { inspectSetup, SETUP_TIMEOUT_MS } = require('./setup-diagnostics.cjs');
 const { HEALTH_VERSION: VERSION, HEALTH_PREFIX: PREFIX, HEALTH_PERMISSIONS_PREFIX: PERMISSIONS_PREFIX,
   HEALTH_OVERVIEW_PREFIX: OVERVIEW_PREFIX, HEALTH_SETUP_PREFIX: SETUP_PREFIX, buildHealthDashboard, buildHealthNotice } = require('./server-health-content.cjs');
@@ -68,7 +69,7 @@ const PERMISSION_PROFILES = Object.freeze({
 });
 const EXTRA_CODES = ['COMMAND_NAME_CONFLICT', 'SAVED_COMMAND_UNAVAILABLE', 'COMMAND_STATE_UNCERTAIN', 'BOT_BINDING_CONFLICT',
   'ACTION_FORBIDDEN', 'ADMIN_REQUIRED', 'ADMIN_STATE_UNCERTAIN', 'VIEW_INVALID', 'VIEW_EXPIRED'];
-const RUNNER_STATES = new Set(['online', 'offline', 'starting', 'preparing', 'recovering', 'restarting', 'stopping', 'stopped', 'error']);
+const RUNNER_STATES = new Set(['online', 'offline', 'starting', 'preparing', 'recovering', 'restarting', 'rollback', 'stopping', 'stopped', 'error']);
 const HELP = Object.freeze({
   MISSING_PERMISSIONS: 'Check the bot’s permissions in the affected channel.',
   DISCORD_PERMISSION_DENIED: 'Check the bot’s server and channel permissions.',
@@ -429,7 +430,8 @@ async function readHealthSnapshot(client, dir, context, options = {}) {
   return { connected: isGatewayReady(client),
     ping: Number.isFinite(rawPing) && rawPing >= 0 && rawPing <= 600000 ? rawPing : null,
     uptime: Number.isSafeInteger(rawUptime) && rawUptime >= 0 ? rawUptime : null,
-    runner, features, ...(permissions ? { permissions } : {}), ...(setup ? { setup } : {}), checkedAt: new Date(now(options)).toISOString() };
+    buildVersion: readReleaseVersion(), runner, features, ...(permissions ? { permissions } : {}),
+    ...(setup ? { setup } : {}), checkedAt: new Date(now(options)).toISOString() };
 }
 async function readSetupChecks(client, dir, context, options) {
   const timeoutMs = options.setupTimeoutMs ?? SETUP_TIMEOUT_MS;

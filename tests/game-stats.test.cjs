@@ -895,3 +895,63 @@ test('a failed configuration commit preserves the previous game and leaves only 
   await handle(env, interaction(env, form.customId));
   assert.equal(env.requests.length, count);
 });
+
+test('a public source changed during its last message read blocks external attempts and connection commits', async t => {
+  for (const phase of ['preflight', 'commit']) for (const change of ['private', 'deleted']) {
+    await t.test(phase + '/' + change, async subtest => {
+      const env = await environment(subtest);
+      await run(env);
+      await connectGame(env);
+      const previous = await readState(env);
+      env.clock += REFRESH_MS;
+      env.game.playing = 777;
+      const form = await openForm(env);
+      const fetch = env.channel.messages.fetch;
+      let exactReads = 0;
+      env.channel.messages.fetch = async query => {
+        const message = await fetch(query);
+        if (query.message && ++exactReads === (phase === 'preflight' ? 1 : 2)) {
+          if (change === 'private') env.private = true;
+          else env.guild.channels.fetch = async () => null;
+        }
+        return message;
+      };
+      const submit = interaction(env, form.customId);
+      await handle(env, submit);
+      const current = await readState(env);
+      assert.equal(env.requests.length, phase === 'preflight' ? 2 : 4, phase + '/' + change);
+      assert.deepEqual(current.config, previous.config, phase + '/' + change);
+      assert.deepEqual(current.snapshot, previous.snapshot, phase + '/' + change);
+      assert.equal(current.configRevision, previous.configRevision, phase + '/' + change);
+      if (phase === 'preflight') assert.deepEqual(current.requestBudget, previous.requestBudget);
+      assert.doesNotMatch(content(submit.calls.at(-1).payload), /Game connected/);
+      const saved = JSON.parse(await fs.readFile(path.join(env.dataDir, 'game-stats', 'forms', ADMIN + '.json'), 'utf8'));
+      assert.equal(saved.usedAt, null);
+    });
+  }
+});
+
+test('a lost success-reply response cannot replace a durable connection with a misleading failure notice', async t => {
+  const env = await environment(t);
+  await run(env);
+  const form = await openForm(env);
+  let lost = false;
+  env.beforePrivateEdit = async () => {
+    if (lost) return;
+    lost = true;
+    throw Object.assign(new Error('Private response accepted before transport loss'), { code: 'ECONNRESET' });
+  };
+  const submit = interaction(env, form.customId);
+  await handle(env, submit);
+  assert.equal(lost, true);
+  assert.equal((await readState(env)).configRevision, 1);
+  assert.equal(env.requests.length, 2);
+  assert.match(content(env.channel.messages.cache.first()), /42/);
+  const replies = submit.calls.filter(call => call.method === 'edit');
+  assert.equal(replies.length, 1, 'An already sent success must not be overwritten with a false failure.');
+  assert.match(content(replies[0].payload), /Game connected/);
+  assert.doesNotMatch(content(replies[0].payload), /could not be checked|PRIVATE|ECONNRESET/);
+  await handle(env, interaction(env, form.customId));
+  assert.equal((await readState(env)).configRevision, 1);
+  assert.equal(env.requests.length, 2);
+});

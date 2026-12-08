@@ -1103,3 +1103,337 @@ test('new giveaway actions recheck public visibility and original cards after th
     assert.equal(env.guild.mutations.length, changes);
   }
 });
+
+async function changeGiveawaySurface(env, change) {
+  if (change === 'private') env.guild.roles.everyone.permissions.remove(P.ViewChannel);
+  else if (change === 'deleted') env.guild.channels.cache.delete(CHANNEL_ID);
+  else {
+    const file = path.join(env.dataDir, 'server-layout.json');
+    const layout = JSON.parse(await fs.readFile(file, 'utf8'));
+    layout.channelIds.giveaways = OTHER_CHANNEL_ID;
+    await fs.writeFile(file, JSON.stringify(layout));
+  }
+}
+async function restoreGiveawaySurface(env) {
+  env.guild.roles.everyone.permissions.add(P.ViewChannel);
+  env.guild.channels.cache.set(CHANNEL_ID, env.guild.channel);
+  const file = path.join(env.dataDir, 'server-layout.json');
+  const layout = JSON.parse(await fs.readFile(file, 'utf8'));
+  layout.channelIds.giveaways = CHANNEL_ID;
+  await fs.writeFile(file, JSON.stringify(layout));
+}
+
+test('giveaway decisions reject channel changes during their final message read', async t => {
+  for (const action of ['create', 'enter', 'end', 'cancel']) for (const change of ['private', 'deleted', 'moved']) {
+    await t.test(action + '/' + change, async subtest => {
+      const env = await prepared(subtest);
+      const record = action === 'create' ? null : await publish(env);
+      if (['end', 'cancel'].includes(action)) await handle(env, cardAction(env, record, 'enter'));
+      const event = action === 'create' ? submit(env, await openForm(env))
+        : action === 'cancel' ? await cancellation(env, record) : cardAction(env, record, action, action === 'end' ? admin : {});
+      const before = record ? await readRecord(env, record.nonce) : await readIndex(env);
+      let reads = 0;
+      env.guild.beforeFetchMessage = async id => {
+        if (id === event.message.id && ++reads === (action === 'enter' ? 1 : 2)) await changeGiveawaySurface(env, change);
+      };
+      const mutations = env.guild.mutations.length;
+      await handle(env, event);
+      if (record) assert.deepEqual(await readRecord(env, record.nonce), before);
+      else assert.deepEqual((await readIndex(env)).records, before.records);
+      assert.equal(env.guild.mutations.length, mutations);
+      assert.doesNotMatch(responseText(event), /You are entered|giveaway is ready|has ended|was cancelled with/);
+    });
+  }
+});
+
+test('giveaway decisions notice a known privacy change during their final local form or capacity read', async t => {
+  for (const action of ['create', 'cancel']) await t.test(action, async subtest => {
+    const env = await prepared(subtest);
+    const record = action === 'cancel' ? await publish(env) : null;
+    const event = action === 'create' ? submit(env, await openForm(env)) : await cancellation(env, record);
+    const before = record ? await readRecord(env, record.nonce) : await readIndex(env);
+    let changed = false;
+    if (action === 'create') {
+      const directory = path.join(env.dataDir, 'giveaways', 'items');
+      await fs.mkdir(directory, { recursive: true });
+      const original = fs.opendir;
+      subtest.mock.method(fs, 'opendir', async (...args) => {
+        const handle = await original(...args);
+        if (!changed && args[0] === directory) { changed = true; await changeGiveawaySurface(env, 'private'); }
+        return handle;
+      });
+    } else {
+      const filename = path.join(env.dataDir, 'giveaways', 'forms', ADMIN_ID + '.json');
+      const original = fs.readFile;
+      let reads = 0;
+      subtest.mock.method(fs, 'readFile', async (...args) => {
+        const bytes = await original(...args);
+        if (args[0] === filename && ++reads === 2) { changed = true; await changeGiveawaySurface(env, 'private'); }
+        return bytes;
+      });
+    }
+    await handle(env, event);
+    assert.equal(changed, true);
+    if (record) assert.deepEqual(await readRecord(env, record.nonce), before);
+    else assert.deepEqual((await readIndex(env)).records, before.records);
+    const form = JSON.parse(await fs.readFile(path.join(env.dataDir, 'giveaways', 'forms', ADMIN_ID + '.json'), 'utf8'));
+    assert.equal(form.usedAt, null);
+  });
+});
+
+test('giveaway public edits recheck the channel after a durable entry or draw and recover without the hub', async t => {
+  for (const action of ['enter', 'end', 'cancel']) for (const change of ['private', 'deleted', 'moved']) {
+    await t.test(action + '/' + change, async subtest => {
+      const env = await prepared(subtest);
+      const record = await publish(env);
+      if (action !== 'enter') await handle(env, cardAction(env, record, 'enter'));
+      const before = await readRecord(env, record.nonce);
+      const event = action === 'cancel' ? await cancellation(env, record) : cardAction(env, record, action, action === 'end' ? admin : {});
+      const filename = path.join(env.dataDir, 'giveaways', 'items', record.nonce + '.json');
+      const originalRename = fs.rename;
+      let changed = false;
+      subtest.mock.method(fs, 'rename', async (from, to) => {
+        const candidate = to === filename ? JSON.parse(await fs.readFile(from, 'utf8')) : null;
+        await originalRename(from, to);
+        if (!changed && candidate && candidate.revision > before.revision) {
+          changed = true; await changeGiveawaySurface(env, change);
+        }
+      });
+      const mutations = env.guild.mutations.length;
+      await handle(env, event);
+      assert.equal(changed, true);
+      const saved = await readRecord(env, record.nonce);
+      assert.equal(saved.entries[USER_ID].entered, true);
+      assert.equal(saved.status, action === 'enter' ? 'open' : action === 'end' ? 'ended' : 'cancelled');
+      assert.deepEqual(saved.winners, action === 'end' ? [USER_ID] : []);
+      assert.ok(saved.renderedRevision < saved.revision);
+      assert.equal(env.guild.mutations.length, mutations);
+      assert.equal((await readIndex(env)).active[record.nonce], true);
+      await restoreGiveawaySurface(env);
+      env.guild.channel.messages.cache.delete(record.sourceMessageId);
+      env.guild.authorityError = new Error('Already durable outcomes require no new administrator decision.');
+      await run(env);
+      const recovered = await readRecord(env, record.nonce);
+      assert.equal(recovered.renderedRevision, recovered.revision);
+      assert.deepEqual(recovered.winners, saved.winners);
+      assert.equal(recovered.finalInteractionId, saved.finalInteractionId);
+      assert.equal(sends(env).length, 2);
+    });
+  }
+});
+
+test('giveaway first sends recheck the channel after their durable attempt marker and retire only unsent attempts', async t => {
+  for (const change of ['private', 'deleted', 'moved']) await t.test(change, async subtest => {
+    const env = await prepared(subtest);
+    const id = await openForm(env);
+    const filename = path.join(env.dataDir, 'giveaways', 'items', id + '.json');
+    const originalRename = fs.rename;
+    let changed = false;
+    subtest.mock.method(fs, 'rename', async (from, to) => {
+      const candidate = to === filename ? JSON.parse(await fs.readFile(from, 'utf8')) : null;
+      await originalRename(from, to);
+      if (!changed && candidate?.messageAttempted && !candidate.messageId) {
+        changed = true; await changeGiveawaySurface(env, change);
+      }
+    });
+    await handle(env, submit(env, id));
+    assert.equal(changed, true);
+    const saved = await readRecord(env, id);
+    assert.equal(saved.messageId, null);
+    assert.equal(saved.messageAttempted, false);
+    assert.equal(saved.status, 'open');
+    assert.equal((await readIndex(env)).active[id], true);
+    assert.equal(sends(env).length, 1);
+    await restoreGiveawaySurface(env);
+    env.guild.channel.messages.cache.delete(saved.sourceMessageId);
+    await run(env);
+    assert.ok((await readRecord(env, id)).messageId);
+    assert.equal(sends(env).length, 2);
+  });
+});
+
+test('a giveaway deadline crossed while saving its first-send marker never posts a late entry card', async t => {
+  const env = await prepared(t);
+  const id = await openForm(env);
+  const filename = path.join(env.dataDir, 'giveaways', 'items', id + '.json');
+  const originalRename = fs.rename;
+  let crossed = false;
+  t.mock.method(fs, 'rename', async (from, to) => {
+    const candidate = to === filename ? JSON.parse(await fs.readFile(from, 'utf8')) : null;
+    await originalRename(from, to);
+    if (!crossed && candidate?.messageAttempted && !candidate.messageId) {
+      crossed = true; env.time = candidate.endsAt;
+    }
+  });
+  const event = submit(env, id, { values: { duration: '10m' } });
+  await handle(env, event);
+  const saved = await readRecord(env, id);
+  assert.equal(crossed, true);
+  assert.equal(saved.messageId, null);
+  assert.equal(saved.messageAttempted, false);
+  assert.equal(saved.status, 'cancelled');
+  assert.match(saved.cancelReason, /Publishing did not complete/);
+  assert.deepEqual(saved.winners, []);
+  assert.equal(sends(env).length, 1);
+  assert.equal((await readIndex(env)).active[id], undefined);
+  assert.doesNotMatch(responseText(event), /Members can enter|giveaway is ready/);
+  assert.match(responseText(event), /closed/);
+  await run(env);
+  assert.deepEqual(await readRecord(env, id), saved);
+  assert.equal(sends(env).length, 1);
+});
+
+test('an uncertain giveaway POST stays pending when privacy changes and reconciles without another send', async t => {
+  const env = await prepared(t);
+  const id = await openForm(env);
+  const originalSend = env.guild.channel.send;
+  env.guild.loseSendResponseOnce = true;
+  env.guild.channel.send = async payload => {
+    try { return await originalSend(payload); }
+    finally { await changeGiveawaySurface(env, 'private'); }
+  };
+  await handle(env, submit(env, id));
+  const uncertain = await readRecord(env, id);
+  assert.equal(uncertain.messageId, null);
+  assert.equal(uncertain.messageAttempted, true);
+  assert.equal(sends(env).length, 2);
+  await run(env);
+  assert.equal((await readRecord(env, id)).messageAttempted, true);
+  assert.equal(sends(env).length, 2);
+  env.guild.channel.send = originalSend;
+  await restoreGiveawaySurface(env);
+  env.guild.channel.messages.cache.delete(uncertain.sourceMessageId);
+  await run(env);
+  assert.ok((await readRecord(env, id)).messageId);
+  assert.equal(sends(env).length, 2);
+});
+
+test('new giveaway administrator decisions reject authority invalidated after their last remote authorization', async t => {
+  for (const action of ['create', 'end', 'cancel']) for (const stage of ['message', 'surface', 'local']) {
+    if (action === 'end' && stage === 'local') continue;
+    await t.test(action + '/' + stage, async subtest => {
+      const env = await prepared(subtest);
+      const record = action === 'create' ? null : await publish(env);
+      const event = action === 'create' ? submit(env, await openForm(env))
+        : action === 'cancel' ? await cancellation(env, record) : cardAction(env, record, 'end', admin);
+      const before = record ? await readRecord(env, record.nonce) : await readIndex(env);
+      env.guild.authorityReads.length = 0;
+      let revoked = false;
+      const revoke = () => { revoked = true; env.guild.ownerId = USER_ID; env.guild.administrators.delete(ADMIN_ID); };
+      if (stage === 'message') env.guild.beforeFetchMessage = async () => {
+        if (env.guild.authorityReads.length === 3) revoke();
+      };
+      else if (stage === 'surface') {
+        const fetch = env.guild.channels.fetch;
+        let reads = 0;
+        env.guild.channels.fetch = async (...args) => {
+          const value = await fetch(...args);
+          if (env.guild.authorityReads.length === 3 && ++reads === 2) revoke();
+          return value;
+        };
+      } else if (action === 'create') {
+        const directory = path.join(env.dataDir, 'giveaways', 'items');
+        await fs.mkdir(directory, { recursive: true });
+        const original = fs.opendir;
+        subtest.mock.method(fs, 'opendir', async (...args) => {
+          const handle = await original(...args);
+          if (args[0] === directory) revoke();
+          return handle;
+        });
+      } else {
+        const filename = path.join(env.dataDir, 'giveaways', 'forms', ADMIN_ID + '.json');
+        const original = fs.readFile;
+        let reads = 0;
+        subtest.mock.method(fs, 'readFile', async (...args) => {
+          const value = await original(...args);
+          if (args[0] === filename && ++reads === 2) revoke();
+          return value;
+        });
+      }
+      const mutations = env.guild.mutations.length;
+      await handle(env, event);
+      assert.equal(revoked, true);
+      assert.equal(env.guild.mutations.length, mutations);
+      if (record) assert.deepEqual(await readRecord(env, record.nonce), before);
+      else assert.deepEqual((await readIndex(env)).records, before.records);
+      assert.match(responseText(event), /administrator/);
+      assert.doesNotMatch(responseText(event), /giveaway is ready|has ended|was cancelled with/);
+      assert.equal(env.guild.authorityReads.length, 3, 'The final validity check must not start another REST round.');
+    });
+  }
+});
+
+function sdkGiveawaySurface(env, t) {
+  const client = new Client({ intents: [] });
+  const user = { id: BOT_ID, username: 'SyntheticBot', discriminator: '0', bot: true, avatar: null };
+  client.user = client.users._add(user);
+  const guild = client.guilds._add({ id: GUILD_ID, name: 'Synthetic server', owner_id: ADMIN_ID,
+    channels: [], emojis: [], roles: [{ id: GUILD_ID, name: '@everyone', position: 0, managed: false,
+      permissions: String(P.ViewChannel | P.SendMessages | P.ReadMessageHistory) }], features: [] });
+  guild.members._add({ user, roles: [], joined_at: '2026-01-01T00:00:00Z' });
+  const data = { id: CHANNEL_ID, guild_id: GUILD_ID, type: ChannelType.GuildText, name: 'giveaways',
+    parent_id: null, permission_overwrites: [] };
+  const channel = client.channels._add(data, guild);
+  const prior = env.guild.channel;
+  for (const [id, message] of prior.messages.cache) channel.messages.cache.set(id, message);
+  channel.messages.fetch = prior.messages.fetch;
+  channel.send = prior.send;
+  env.guild.channel = channel;
+  env.guild.roles.everyone = guild.roles.everyone;
+  env.guild.members.me = guild.members.me;
+  env.guild.channels.cache = guild.channels.cache;
+  t.after(() => client.destroy());
+  return {
+    invalidate(kind) {
+      if (kind === 'removed') client.actions.ChannelDelete.handle({ id: CHANNEL_ID });
+      else {
+        // A type update replaces the native SDK instance. A subsequent privacy
+        // update patches only that replacement, leaving the held object public.
+        client.actions.ChannelUpdate.handle({ ...data, type: ChannelType.GuildAnnouncement });
+        client.actions.ChannelUpdate.handle({ ...data, type: ChannelType.GuildAnnouncement,
+          permission_overwrites: [{ id: GUILD_ID, type: 0, allow: '0', deny: String(P.ViewChannel) }] });
+      }
+      assert.equal(channel.permissionsFor(guild.roles.everyone).has(P.ViewChannel), true);
+      assert.notEqual(guild.channels.cache.get(CHANNEL_ID), channel);
+    },
+  };
+}
+
+test('prepared giveaway surfaces reject real SDK channel replacement or removal during final local reads', async t => {
+  for (const action of ['create', 'cancel']) for (const kind of ['replaced', 'removed']) {
+    await t.test(action + '/' + kind, async subtest => {
+      const env = await prepared(subtest);
+      const record = action === 'create' ? null : await publish(env);
+      const sdk = sdkGiveawaySurface(env, subtest);
+      const event = action === 'create' ? submit(env, await openForm(env)) : await cancellation(env, record);
+      const before = record ? await readRecord(env, record.nonce) : await readIndex(env);
+      let invalidated = false;
+      const invalidate = () => { if (!invalidated) { invalidated = true; sdk.invalidate(kind); } };
+      if (action === 'create') {
+        const directory = path.join(env.dataDir, 'giveaways', 'items');
+        await fs.mkdir(directory, { recursive: true });
+        const original = fs.opendir;
+        subtest.mock.method(fs, 'opendir', async (...args) => {
+          const handle = await original(...args);
+          if (args[0] === directory) invalidate();
+          return handle;
+        });
+      } else {
+        const filename = path.join(env.dataDir, 'giveaways', 'forms', ADMIN_ID + '.json');
+        const original = fs.readFile;
+        let reads = 0;
+        subtest.mock.method(fs, 'readFile', async (...args) => {
+          const value = await original(...args);
+          if (args[0] === filename && ++reads === 2) invalidate();
+          return value;
+        });
+      }
+      const mutations = env.guild.mutations.length;
+      await handle(env, event);
+      assert.equal(invalidated, true);
+      if (record) assert.deepEqual(await readRecord(env, record.nonce), before);
+      else assert.deepEqual((await readIndex(env)).records, before.records);
+      assert.equal(env.guild.mutations.length, mutations);
+    });
+  }
+});

@@ -74,7 +74,9 @@ function validateState(state) {
           view.guildId !== state.guildId || !snowflake(view.channelId) || !snowflake(view.sourceMessageId) ||
           !nullableId(view.messageId) || !nullableId(view.lastActionId) || !timestamp(view.createdAt) || !timestamp(view.expiresAt) ||
           view.expiresAt - view.createdAt !== FORM_TTL || !Number.isSafeInteger(view.entryCount) || view.entryCount < 0 || view.entryCount > SUPPORT_HISTORY_LIMIT ||
-          !Number.isSafeInteger(view.page) || view.page < 0 || view.page > view.entryCount) throw problem('STATE_INVALID');
+          !Number.isSafeInteger(view.page) || view.page < 0 || view.page > view.entryCount ||
+          (view.renderedPage !== undefined && (view.messageId === null ? view.renderedPage !== null
+            : !Number.isSafeInteger(view.renderedPage) || view.renderedPage < 0 || view.renderedPage > view.entryCount))) throw problem('STATE_INVALID');
     }
   }
   return state;
@@ -135,15 +137,19 @@ function privateSource(interaction, record, botId) {
 function ownedTicket(message, botId, id) {
   return isOwnedMessage(message, botId, ticketIds(id)) || isOwnedMessage(message, botId, ticketIds(id, { legacy: true }));
 }
-async function authorizeTicket(interaction, context, record, administratorOnly = false) {
+async function authorizeTicket(interaction, context, record, administratorOnly = false, readOnly = false) {
+  let authority;
   if (administratorOnly || interaction.user.id !== record.userId) {
-    await assertCurrentAdministrator(context.guild, interaction.user.id);
-    const channel = await refreshTicketSurface(context, record, record.status === 'closed');
+    authority = await assertCurrentAdministrator(context.guild, interaction.user.id);
+    const channel = await refreshTicketSurface(context, record, record.status === 'closed', readOnly);
     await summary(channel, record, context.botId);
   }
   // The original summary (and any fresh staff lookup) may await Discord while
   // the channel changes. Check the final private destination for every actor.
-  await refreshTicketSurface(context, record, record.status === 'closed');
+  const surface = await inspectTicketSurface(context, record, record.status === 'closed', readOnly);
+  const assertAccess = () => { authority?.assertCurrent(); surface.assertCurrent(); };
+  assertAccess();
+  return assertAccess;
 }
 async function permissions(guild) {
   const me = guild.members.me || await guild.members.fetchMe();
@@ -209,36 +215,57 @@ function ticketChannel(channel, record, context, closed = false, readOnly = fals
       channel.parentId !== context.state.categoryId || channel.topic !== marker(record)) throw problem('SUPPORT_CHANNEL_CONFLICT');
   return privateChannel(channel, context, record.userId, closed, readOnly);
 }
-async function refreshTicketSurface(context, record, closed) {
+async function inspectTicketSurface(context, record, closed, readOnly = false) {
+  const cache = context.guild.channels.cache;
   const [category, channel] = await Promise.all([
     context.guild.channels.fetch(context.state.categoryId, { force: true }),
     context.guild.channels.fetch(record.channelId, { force: true }),
   ]);
   if (!category || !channel) throw problem('SAVED_CHANNEL_UNAVAILABLE');
   if (category.id !== context.state.categoryId || channel.id !== record.channelId) throw problem('SUPPORT_CHANNEL_CONFLICT');
-  privateChannel(category, context);
-  return ticketChannel(channel, record, context, closed);
+  const assertCurrent = () => {
+    if (category.id !== context.state.categoryId) throw problem('SUPPORT_CHANNEL_CONFLICT');
+    privateChannel(category, context, undefined, false, readOnly);
+    ticketChannel(channel, record, context, closed, readOnly);
+    if (cache && context.guild.channels.cache !== cache) throw problem('SUPPORT_CHANNEL_CONFLICT');
+    // Forced SDK reads populate this cache. A deletion while the other read
+    // finishes must not turn a removed category into an uncached valid source.
+    if (cache && (!cache.has(context.state.categoryId) || !cache.has(record.channelId))) throw problem('SAVED_CHANNEL_UNAVAILABLE');
+    const currentCategory = cache?.get?.(context.state.categoryId); const currentChannel = cache?.get?.(record.channelId);
+    if (currentCategory) {
+      if (currentCategory.id !== context.state.categoryId) throw problem('SUPPORT_CHANNEL_CONFLICT');
+      privateChannel(currentCategory, context, undefined, false, readOnly);
+    }
+    if (currentChannel) ticketChannel(currentChannel, record, context, closed, readOnly);
+  };
+  // Only the fresh source reads above establish a private destination. Later
+  // known SDK changes may invalidate it before a saved action or private reply.
+  assertCurrent();
+  return { channel, assertCurrent };
+}
+async function refreshTicketSurface(context, record, closed, readOnly = false) {
+  return (await inspectTicketSurface(context, record, closed, readOnly)).channel;
 }
 async function renderSurface(client, dir, record, status) {
   const context = await bound(client, dir);
   await permissions(context.guild);
   return refreshTicketSurface(context, record, status === 'closed');
 }
-async function loadTicket(client, dir, record, allowClosed = false) {
+async function loadTicket(client, dir, record, allowClosed = false, readOnly = false) {
   const context = await bound(client, dir);
-  await permissions(context.guild);
+  if (!readOnly) await permissions(context.guild);
   // The ticket already has an exact private category/channel/topic binding.
   // Removing its original public channel must not strand a saved close or
   // reopen transition, or prevent the opener from archiving this ticket.
   const all = await freshChannels(context, false);
   if (!all.has(context.state.categoryId) || !all.has(record.channelId)) throw problem('SAVED_CHANNEL_UNAVAILABLE');
-  privateChannel(all.get(context.state.categoryId), context);
+  privateChannel(all.get(context.state.categoryId), context, undefined, false, readOnly);
   const channel = all.get(record.channelId);
   let closed = false;
-  try { ticketChannel(channel, record, context); }
+  try { ticketChannel(channel, record, context, false, readOnly); }
   catch (error) {
     if (!allowClosed || error.code !== 'SUPPORT_CHANNEL_CONFLICT') throw error;
-    ticketChannel(channel, record, context, true); closed = true;
+    ticketChannel(channel, record, context, true, readOnly); closed = true;
   }
   return { ...context, channel, closed };
 }
@@ -553,12 +580,13 @@ async function change(interaction, dir, id, action, options, acknowledgement) {
     }
     const target = await loadTicket(interaction.client, dir, record, true);
     await summary(target.channel, record, target.botId);
-    await authorizeTicket(interaction, target, record, ['claim', 'release'].includes(action));
+    const assertAccess = await authorizeTicket(interaction, target, record, ['claim', 'release'].includes(action));
     ensureSupportWorkflow(record, now(options));
     if (action === 'reopen') {
       if (record.status !== 'closed' || !target.closed) throw problem('SUPPORT_BUSY');
       assertSupportHistoryCapacity(record, 'reopened');
       await updateState(interaction.client, dir, state => {
+        assertAccess();
         if (state.active[record.userId] && state.active[record.userId] !== id) throw problem('SUPPORT_LIMIT');
         if (!state.active[record.userId] && Object.keys(state.active).length >= 500) throw problem('SUPPORT_CAPACITY');
         state.active[record.userId] = id; state.latest[record.userId] = id;
@@ -566,6 +594,7 @@ async function change(interaction, dir, id, action, options, acknowledgement) {
       });
       record.status = 'reopening';
     } else {
+      assertAccess();
       if (record.status !== 'open' || target.closed || context.state.active[record.userId] !== id) throw problem('SUPPORT_BUSY');
       if (action === 'claim') {
         if (record.assigneeId && record.assigneeId !== interaction.user.id) throw problem('SUPPORT_CLAIM_CONFLICT');
@@ -630,10 +659,11 @@ async function submitActionForm(interaction, dir, id, options) {
     if (record.status !== 'open' || context.state.active[record.userId] !== record.nonce) throw problem('SUPPORT_BUSY');
     const target = await loadTicket(interaction.client, dir, record);
     await summary(target.channel, record, target.botId);
-    await authorizeTicket(interaction, target, record, form.action === 'request_info');
+    const assertAccess = await authorizeTicket(interaction, target, record, form.action === 'request_info');
     await updateState(interaction.client, dir, async state => {
       const current = actionForm(state, interaction, id, options);
       if (current.ticketNonce !== record.nonce || current.action !== form.action) throw problem('SUPPORT_FORM_INVALID');
+      assertAccess();
       appendSupportEvent(record, { id: 'f:' + id, kind: form.action, actorId: interaction.user.id, at: now(options), text });
       // The note is durable before consuming the nonce. Its event ID makes a
       // retry safe if the following index write fails or the process stops.
@@ -661,33 +691,36 @@ async function openHistory(interaction, dir, id, options, acknowledgement) {
     const record = await readRecord(dir, id, context.state);
     privateSource(interaction, record, context.botId);
     if (!['open', 'closed'].includes(record.status)) throw problem('SUPPORT_BUSY');
-    const target = await loadTicket(interaction.client, dir, record, true);
+    const target = await loadTicket(interaction.client, dir, record, true, true);
     if (target.closed !== (record.status === 'closed')) throw problem('SUPPORT_CHANNEL_CONFLICT');
     await summary(target.channel, record, target.botId);
-    await authorizeTicket(interaction, target, record);
+    const assertAccess = await authorizeTicket(interaction, target, record, false, true);
     const legacy = record.workflow === undefined;
     const workflow = ensureSupportWorkflow(record, now(options));
     if (legacy) await saveRecord(dir, record);
     const view = await updateState(interaction.client, dir, state => {
+      assertAccess();
       state.historyViews ||= {};
       for (const [userId, saved] of Object.entries(state.historyViews)) if (saved.expiresAt <= now(options)) delete state.historyViews[userId];
       if (Object.keys(state.historyViews).length >= 500 && !state.historyViews[interaction.user.id]) throw problem('SUPPORT_CAPACITY');
       const createdAt = now(options);
       const value = { nonce: randomNonce(), ticketNonce: id, userId: interaction.user.id, guildId: record.guildId,
         channelId: record.channelId, sourceMessageId: record.messageId, messageId: null, createdAt, expiresAt: createdAt + FORM_TTL,
-        page: 0, entryCount: workflow.history.length, lastActionId: null };
+        page: 0, renderedPage: null, entryCount: workflow.history.length, lastActionId: null };
       state.historyViews[interaction.user.id] = value;
       return value;
     });
     options = { ...options, emojiIds: options.emojiIds ?? await readEmojiIds(dir, context.guild) };
     const payload = buildSupportHistory(record, view, options); payload.flags = MessageFlags.IsComponentsV2;
+    assertAccess();
+    options.onHistoryEdit?.();
     const reply = await interaction.editReply(payload);
     if (!isOwnedInteractionReply(reply, context.botId, historyIds(view.nonce)) || reply.channelId !== record.channelId ||
         (reply.guildId != null && reply.guildId !== record.guildId)) throw problem('SUPPORT_VIEW_INVALID');
     await updateState(interaction.client, dir, state => {
       const current = state.historyViews?.[interaction.user.id];
       if (current?.nonce !== view.nonce) throw problem('SUPPORT_VIEW_INVALID');
-      current.messageId = reply.id;
+      current.messageId = reply.id; current.renderedPage = view.page;
     });
   });
 }
@@ -703,23 +736,35 @@ async function navigateHistory(interaction, dir, id, action, options, acknowledg
       const record = await readRecord(dir, view.ticketNonce, context.state);
       if (record.guildId !== view.guildId || record.channelId !== view.channelId || record.messageId !== view.sourceMessageId) throw problem('SUPPORT_VIEW_INVALID');
       if (!['open', 'closed'].includes(record.status)) throw problem('SUPPORT_BUSY');
-      const target = await loadTicket(interaction.client, dir, record, true);
+      const target = await loadTicket(interaction.client, dir, record, true, true);
       if (target.closed !== (record.status === 'closed')) throw problem('SUPPORT_CHANNEL_CONFLICT');
       await summary(target.channel, record, target.botId);
-      await authorizeTicket(interaction, target, record);
+      const assertAccess = await authorizeTicket(interaction, target, record, false, true);
       if (view.entryCount > (record.workflow?.history.length || 0)) throw problem('STATE_INVALID');
-      if (!view.lastActionId || BigInt(interaction.id) > BigInt(view.lastActionId)) {
-        view = await updateState(interaction.client, dir, state => {
-          const current = historyView(state, interaction, id, options);
-          current.page = action === 'first' ? 0 : action === 'last' ? current.entryCount
+      view = await updateState(interaction.client, dir, state => {
+        const current = historyView(state, interaction, id, options);
+        if (current.ticketNonce !== record.nonce || current.sourceMessageId !== record.messageId ||
+            current.entryCount !== view.entryCount || current.createdAt !== view.createdAt || current.expiresAt !== view.expiresAt) throw problem('SUPPORT_VIEW_INVALID');
+        assertAccess();
+        if (!current.lastActionId || BigInt(interaction.id) > BigInt(current.lastActionId)) {
+          // A lost response or a legacy view has no confirmed target page.
+          // Repair that page once instead of advancing and skipping a note.
+          if (current.page === current.renderedPage) current.page = action === 'first' ? 0 : action === 'last' ? current.entryCount
             : action === 'next' ? Math.min(current.page + 1, current.entryCount) : Math.max(current.page - 1, 0);
           current.lastActionId = interaction.id;
-          return current;
-        });
-      }
+        }
+        return current;
+      });
       options = { ...options, emojiIds: options.emojiIds ?? await readEmojiIds(dir, context.guild) };
       const payload = buildSupportHistory(record, view, options); payload.flags = MessageFlags.IsComponentsV2;
+      assertAccess();
+      options.onHistoryEdit?.();
       await interaction.editReply(payload);
+      await updateState(interaction.client, dir, state => {
+        const current = historyView(state, interaction, id, options);
+        if (current.ticketNonce !== record.nonce || current.page !== view.page || current.lastActionId !== view.lastActionId) throw problem('SUPPORT_VIEW_INVALID');
+        current.renderedPage = view.page;
+      });
     });
   });
 }
@@ -802,6 +847,7 @@ async function handleSupportInteraction(interaction, options = {}) {
         : !ownedTicket(interaction.message, botId, selected.id)) return false;
   let acknowledgementStarted = false;
   let acknowledgementConfirmed = false;
+  let historyEditStarted = false;
   try {
     const dir = dataDirectory(options);
     if (selected.action === 'select') {
@@ -828,10 +874,12 @@ async function handleSupportInteraction(interaction, options = {}) {
       acknowledgementConfirmed = true; return null;
     }, error => error);
     if (selected.view) {
-      await navigateHistory(interaction, dir, selected.id, selected.action, options, acknowledgement); return true;
+      await navigateHistory(interaction, dir, selected.id, selected.action,
+        { ...options, onHistoryEdit: () => { historyEditStarted = true; } }, acknowledgement); return true;
     }
     if (selected.action === 'history') {
-      await openHistory(interaction, dir, selected.id, options, acknowledgement); return true;
+      await openHistory(interaction, dir, selected.id,
+        { ...options, onHistoryEdit: () => { historyEditStarted = true; } }, acknowledgement); return true;
     }
     if (selected.action === 'note') {
       const ack = await acknowledgement; if (ack) throw ack;
@@ -851,7 +899,7 @@ async function handleSupportInteraction(interaction, options = {}) {
   } catch (error) {
     // A lost initial ACK may already have reached Discord. Do not send a
     // second initial response or mutate a ticket without confirmed ACK.
-    if ((acknowledgementStarted && !acknowledgementConfirmed) || interaction.replied) return true;
+    if ((acknowledgementStarted && !acknowledgementConfirmed) || historyEditStarted || interaction.replied) return true;
     const code = safeCode(error, EXTRA_CODES);
     const wording = code === 'STATE_INVALID' && ['mine', 'select'].includes(selected.action)
       ? 'Your saved support ticket reference could not be verified. No ticket was replaced or reset. Ask a server administrator to check it.'
