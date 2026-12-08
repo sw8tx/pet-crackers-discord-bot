@@ -24,18 +24,18 @@ function buildGuardPanel({ generalId, emojiIds = {} } = {}) {
     ...brandedPanelHeader(`## ${icon(emojiIds, 'pc_shield', '🛡️')} Server Safety · Do Not Interact`,
       '**Please do not post in this channel.**\nThis clearly marked honeypot helps the team spot unwanted automated activity.', 'server-safety'),
     text(`🐾 **Looking for the community?**\nHead to ${channel} to chat. You do not need to type here to join, verify or receive rewards.\n\n`
-      + '🔎 **What happens here?**\nA post creates a private staff review with the account, message link and time. Message text and attachments are not copied.'),
+      + '🔎 **What happens here?**\nPosting here triggers a DM and a temporary server ban for 10 minutes. The security log records the action and expiry. Message text and attachments are not copied.'),
     separator(),
     new ActionRowBuilder().addComponents(button(GUARD_IDS.about, 'How Safety Works', ButtonStyle.Secondary, emoji(emojiIds, 'pc_shield', '🛡️'))),
-    text('-# A honeypot signal is not proof of wrongdoing. No automatic bans, kicks or timeouts are applied.'),
+    text('-# The temporary ban prevents rejoining for 10 minutes. Administrators and bots are exempt; automated release requires the bot to be online and have Ban Members permission.'),
   ]);
 }
 function buildGuardHelp({ emojiIds = {} } = {}) {
   return message([
     text(`## ${icon(emojiIds, 'pc_shield', '🛡️')} A Calm, Safer Community`),
     text('This is a security test channel, not a verification step. Please use the regular community channels.\n\n'
-      + 'Posting here sends metadata to a private administrator review. Staff can dismiss an accidental post or choose a ten-minute timeout after reviewing it. '
-      + 'The bot does not automatically punish anyone for a honeypot post.\n\n'
+      + 'Posting here triggers a private warning DM and a 10-minute temporary server ban. The security log records delivery and moderation status. '
+      + 'When the restriction expires, you may rejoin using a valid invite. If DMs are blocked, removal can still proceed.\n\n'
       + 'Never share account passwords, bot tokens or recovery codes. Use the existing support channels if you need help.'),
   ], true);
 }

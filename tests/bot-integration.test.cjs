@@ -13,6 +13,7 @@ const { isGatewayReady } = require('../bot/gateway-state.cjs');
 // modules, timers and process I/O are replaced; its real event handlers run.
 const entrypoint = fs.readFileSync(path.join(__dirname, '../bot/index.cjs'), 'utf8');
 const MODULES = {
+  './moderation.cjs': ['provisionModeration', 'handlePurgeInteraction', 'auditInteraction'],
   './banner-cleanup.cjs': ['cleanupPanelBanners'],
   './server-layout.cjs': ['provisionServerLayout'],
   './emoji-import.cjs': ['provisionEmojis'],
@@ -138,6 +139,7 @@ test('actual InteractionCreate dispatch routes every feature and slash command t
     [{ customId: 'pc:codes:active' }, 'handleGameCodeInteraction'],
     [{ customId: 'pc:health:refresh' }, 'handleServerHealthInteraction'],
     [{ isChatInputCommand: () => true, commandName: 'server-status' }, 'handleServerHealthInteraction'],
+    [{ isChatInputCommand: () => true, commandName: 'purge' }, 'handlePurgeInteraction'],
     [{ isChatInputCommand: () => true, commandName: 'rank' }, 'handleLevelInteraction'],
     [{ isChatInputCommand: () => true, commandName: 'leaderboard' }, 'handleLevelInteraction'],
     [{ customId: 'pc:rules' }, 'handlePanelInteraction'],
@@ -617,4 +619,13 @@ test('banner cleanup starts after readiness, retries pending work and stops once
   assert.equal(env.count('cleanupPanelBanners'), 2);
   env.firePeriod(60000); await flush();
   assert.equal(env.count('cleanupPanelBanners'), 2);
+});
+
+test('automatic moderation runs after readiness and on the 15-second gateway watchdog', async () => {
+  const env = harness(); env.ready(); await flush();
+  assert.equal(env.count('provisionModeration'), 1);
+  env.firePeriod(15000); await flush();
+  assert.equal(env.count('provisionModeration'), 2);
+  env.client.emit(Events.MessageCreate, { id: '400000000000000001' }); await flush();
+  assert.equal(env.calls.find(call => call.name === 'handleGuardMessage').args[1].autoModeration, true);
 });

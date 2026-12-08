@@ -527,6 +527,8 @@ async function provisionServerGuard(client, options = {}) {
   return result;
 }
 async function handleGuardMessage(message, options = {}) {
+  // New owner policy is enabled by the runtime; preserve legacy review records.
+  if (options.autoModeration) return require('./moderation.cjs').handleAutomaticHoneypot(message, options);
   if (!message || !snowflake(message.id) || !snowflake(message.guildId) || !snowflake(message.author?.id) || message.author.bot !== false ||
       message.webhookId || message.system || message.partial || ![MessageType.Default, MessageType.Reply].includes(message.type)) return false;
   const at = now(options);
@@ -660,4 +662,10 @@ async function handleGuardInteraction(interaction, options = {}) {
   return true;
 }
 
-module.exports = { provisionServerGuard, handleGuardMessage, handleGuardInteraction };
+async function getGuardModerationContext(client, options = {}) {
+  const context = await bound(client, dataDirectory(options));
+  const channels = await getChannels(context);
+  return { ...context, ...channels };
+}
+
+module.exports = { provisionServerGuard, handleGuardMessage, handleGuardInteraction, getGuardModerationContext };

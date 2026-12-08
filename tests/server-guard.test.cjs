@@ -283,7 +283,7 @@ test('real SDK guard panels and cases are flat, bounded, English and use safe pr
   validateV2(buildGuardCase({ nonce: 'a'.repeat(24), guildId: GUILD, trapId: GENERAL, userId: USER,
     firstMessageId: '500000000000000001', createdAt: TIME, count: 1000000, stage: 'review',
     action: null, notice: null, timeoutUntil: null, lastActorId: null, timeoutAttempted: false }));
-  assert.match(JSON.stringify(buildGuardPanel()), /No automatic bans, kicks or timeouts/);
+  assert.match(JSON.stringify(buildGuardPanel()), /temporary ban prevents rejoining for 10 minutes/);
 });
 
 test('creates only three bound safety channels, with a writable honeypot and genuinely private log', async t => {

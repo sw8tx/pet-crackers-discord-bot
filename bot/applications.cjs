@@ -583,7 +583,28 @@ async function provisionApplications(client, options = {}) {
     return result;
   });
 }
+const replyProgress = new WeakMap();
+function startReplyProgress(interaction) {
+  if (replyProgress.has(interaction)) return;
+  const state = { shown: false, pending: null, timer: null };
+  replyProgress.set(interaction, state);
+  state.timer = setTimeout(() => {
+    if (!interaction.deferred || interaction.replied) return;
+    state.shown = true;
+    const payload = buildApplicationStatus('⏳ Your request is being checked. The bot is verifying the saved application, permissions and role. Do not click again yet.');
+    payload.flags = MessageFlags.IsComponentsV2;
+    state.pending = Promise.resolve().then(() => interaction.editReply(payload)).catch(() => {});
+  }, 8000);
+  state.timer.unref?.();
+}
+async function finishReplyProgress(interaction) {
+  const progress = replyProgress.get(interaction);
+  if (!progress) return;
+  clearTimeout(progress.timer);
+  if (progress.pending) await progress.pending;
+}
 async function answer(interaction, content) {
+  await finishReplyProgress(interaction);
   const payload = buildApplicationStatus(content);
   if (interaction.deferred) { payload.flags = MessageFlags.IsComponentsV2; await interaction.editReply(payload); }
   else await interaction.reply(payload);
@@ -1006,6 +1027,7 @@ async function handleApplicationInteraction(interaction, options = {}) {
   let acknowledgementStarted = false;
   let acknowledgementConfirmed = false;
   let historyEditStarted = false;
+  let auditCode = 'REQUEST_PROCESSED';
   try {
     const dir = dataDirectory(options);
     const formKind = button && [IDS.tester, IDS.creator].includes(id) ? (id === IDS.tester ? 'tester' : 'creator')
@@ -1018,13 +1040,16 @@ async function handleApplicationInteraction(interaction, options = {}) {
       if (current) {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         acknowledgementConfirmed = true;
+        startReplyProgress(interaction);
         await answer(interaction, await discoverApplication(dir, interaction, current.nonce, formKind, true));
       } else await interaction.showModal(buildApplicationModal({ nonce: form.nonce, kind: formKind }));
       acknowledgementConfirmed = true;
     } else {
       acknowledgementStarted = true;
       const acknowledgement = (viewRoute ? interaction.deferUpdate() : interaction.deferReply({ flags: MessageFlags.Ephemeral })).then(() => {
-        acknowledgementConfirmed = true; return null;
+        acknowledgementConfirmed = true;
+        if (!viewRoute && privateRoute !== 'history') startReplyProgress(interaction);
+        return null;
       }, error => error);
       // These queues are reserved before the independent ACK resolves. A slow
       // first response must not let a later assignment undo a newer action.
@@ -1056,8 +1081,10 @@ async function handleApplicationInteraction(interaction, options = {}) {
   } catch (error) {
     // Transport failure does not prove that Discord rejected the initial ACK.
     // Never retry it or start a decision without confirmed acknowledgement.
-    if ((acknowledgementStarted && !acknowledgementConfirmed) || historyEditStarted || interaction.replied) return true;
+    if ((acknowledgementStarted && !acknowledgementConfirmed) || historyEditStarted ||
+        (interaction.replied && !replyProgress.get(interaction)?.shown)) return true;
     const code = safeCode(error, EXTRA_CODES);
+    auditCode = code;
     const wording = code === 'STATE_INVALID' && [IDS.mine, IDS.tester, IDS.creator].includes(id)
       ? 'Your saved application reference could not be verified. No application was replaced or reset. Ask a server administrator to check it.'
       : {
@@ -1072,8 +1099,19 @@ async function handleApplicationInteraction(interaction, options = {}) {
       APPLICATION_HISTORY_LIMIT: 'This application’s recorded activity is full. Its history remains available and an administrator can still approve or decline.',
       APPLICATION_RECORD_CAPACITY: 'This application’s saved data needs administrator attention before another update. Its original form, notes and decision have been preserved.',
       APPLICATION_VIEW_INVALID: 'This history view has expired or no longer matches your private application. Open Application History again from the original application.',
+      MISSING_PERMISSIONS: 'The bot lacks a required server or channel permission (MISSING_PERMISSIONS). A saved decision will not be discarded. Check Manage Roles and Manage Channels.',
+      ROLE_HIERARCHY: 'The bot role must be above the Tester / Content Creator role (ROLE_HIERARCHY). The saved decision is retained for retry.',
+      ROLE_NAME_CONFLICT: 'The application role is duplicated, managed, or has guild permissions (ROLE_NAME_CONFLICT). Use one safe role with that exact name. The decision is retained.',
+      ROLE_ACCESS_CONFLICT: 'The application role has channel permission overrides (ROLE_ACCESS_CONFLICT). The bot will not grant private access. The saved decision is retained.',
+      ROLE_GRANT_PENDING: 'The approval is saved, but Discord has not confirmed the role assignment (ROLE_GRANT_PENDING). Check the role hierarchy and retry from My Applications.',
     }[code] || 'This action could not finish yet. Saved applications and decisions will be retried automatically. Use My Applications to check the status. (' + code + ')';
-    if (!interaction.replied) await answer(interaction, wording).catch(() => {});
+    if (!interaction.replied || replyProgress.get(interaction)?.shown) await answer(interaction, wording).catch(() => {});
+  } finally {
+    await finishReplyProgress(interaction);
+    replyProgress.delete(interaction);
+    if (acknowledgementConfirmed && typeof options.audit === 'function') {
+      await Promise.resolve().then(() => options.audit({ code: auditCode })).catch(() => {});
+    }
   }
   return true;
 }

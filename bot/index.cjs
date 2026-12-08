@@ -25,6 +25,7 @@ const { isGatewayReady } = require('./gateway-state.cjs');
 const { cleanupPanelBanners } = migrationPending ? {} : require('./banner-cleanup.cjs');
 let bannerCleanupBusy = false;
 let bannerCleanupFinished = false;
+let moderationInitialized = false;
 // An operator may authorize one missing-XP initialization after a cloud move.
 // This short-lived request never weakens normal state validation. The feature
 // owns the durable create-only receipt and refuses any later missing index.
@@ -61,6 +62,7 @@ const { provisionServerGuard, handleGuardMessage, handleGuardInteraction } = loa
 const { provisionSupportDesk, handleSupportInteraction } = loadFeature('./support-desk.cjs');
 const { provisionServerHealth, handleServerHealthInteraction } = loadFeature('./server-health.cjs');
 const { provisionGameCodes, handleGameCodeInteraction } = loadFeature('./game-codes.cjs');
+const { provisionModeration, handlePurgeInteraction, auditInteraction } = loadFeature('./moderation.cjs');
 const client = new Client({
   // XP uses message metadata only. All three intents are standard; neither
   // Message Content nor Guild Members needs enabling in the Developer Portal.
@@ -168,6 +170,7 @@ const setupGuard = () => setupCommunityFeature('server-guard', 'Honeypot und Ser
 const setupSupport = () => setupCommunityFeature('support-desk', 'Private Support-Tickets', provisionSupportDesk);
 const setupHealth = () => setupCommunityFeature('server-health', 'Server-Diagnose', provisionServerHealth);
 const setupCodes = () => setupCommunityFeature('game-codes', 'Spielcode-Verwaltung', provisionGameCodes);
+const setupModeration = () => setupCommunityFeature('moderation', 'Automatische Moderation und Purge', provisionModeration);
 
 async function setupBugReports() {
   if (migrationPending || stopping || bugsBusy || !client.isReady()) return;
@@ -313,13 +316,14 @@ client.on(Events.ClientReady, readyClient => {
     log('MIGRATION_PENDING: Discord connected; community features await the existing server data.');
     return;
   }
+  moderationInitialized = true;
   // Readiness stays independent of provisioning and Discord's emoji rate limits.
   void setupLayout().then(() => {
     const jobs = [
       setupPanel(), setupBugReports(), setupLevelRoles(), setupEmojis(),
       setupApplications(), setupSuggestions(), setupLeveling(), setupMemberHub(),
       setupGameStats(), setupGiveaways(), setupGuard(), setupSupport(),
-      setupHealth(), setupCodes(),
+      setupHealth(), setupCodes(), setupModeration(),
     ];
     // Let normal bound panels refresh first; then clean old/static cards.
     void Promise.allSettled(jobs).then(() => {
@@ -337,7 +341,7 @@ client.on(Events.InteractionCreate, interaction => {
     if (typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:bugs:')) {
       await handleBugReportInteraction(interaction);
     } else if (typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:apply:')) {
-      await handleApplicationInteraction(interaction);
+      await handleApplicationInteraction(interaction, { audit: details => auditInteraction(interaction, details) });
     } else if (typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:suggest:')) {
       await handleSuggestionInteraction(interaction);
     } else if (typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:member:')) {
@@ -352,6 +356,8 @@ client.on(Events.InteractionCreate, interaction => {
       await handleSupportInteraction(interaction);
     } else if (typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:codes:')) {
       await handleGameCodeInteraction(interaction);
+    } else if (interaction.isChatInputCommand?.() && interaction.commandName === 'purge') {
+      await handlePurgeInteraction(interaction);
     } else if ((typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:health:')) ||
         (interaction.isChatInputCommand?.() && interaction.commandName === 'server-status')) {
       await handleServerHealthInteraction(interaction);
@@ -360,13 +366,23 @@ client.on(Events.InteractionCreate, interaction => {
     } else {
       await handlePanelInteraction(interaction);
     }
+    if (interaction.guildId && interaction.user?.id && interaction.id &&
+        typeof interaction.customId === 'string' && !interaction.customId.startsWith('pc:apply:')) {
+      await auditInteraction(interaction);
+    }
   }).catch(() => {
     log('Interaktion konnte nicht verarbeitet werden.');
   });
 });
 client.on(Events.MessageCreate, message => {
   if (migrationPending || stopping || !client.isReady()) return;
-  void trackWork(() => handleGuardMessage(message)).catch(() => {
+  void trackWork(async () => {
+    const result = await handleGuardMessage(message, { autoModeration: true });
+    if (result?.code && performance.now() - lastGuardErrorAt > 60000) {
+      log('Server-Schutz meldet: ' + result.code);
+      lastGuardErrorAt = performance.now();
+    }
+  }).catch(() => {
     if (performance.now() - lastGuardErrorAt > 60000) {
       log('Server-Schutz prueft gespeicherte Ereignisse beim naechsten Durchlauf.');
       lastGuardErrorAt = performance.now();
@@ -400,6 +416,7 @@ client.on(Events.ShardError, () => { log('Gateway-Fehler; Verbindung wird ueberw
 const watchdog = setInterval(() => {
   if (isGatewayReady(client)) {
     if (online()) report('bot-ready');
+    if (moderationInitialized && !migrationPending && !stopping) void setupModeration();
     return;
   }
   offline();
@@ -426,6 +443,7 @@ const communityRetry = featureRetry(() => {
   void setupSupport();
   void setupHealth();
   void setupCodes();
+  void setupModeration();
   if (!bannerCleanupFinished) void cleanOldBanners();
 });
 process.on('SIGINT', () => stop(0));
