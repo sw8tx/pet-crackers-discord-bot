@@ -19,6 +19,8 @@ const { buildBugReportExport } = require('./bug-report-export.cjs');
 const MAX_BYTES = 8 * 1024 * 1024;
 const FORM_TTL = 15 * 60 * 1000;
 const MAX_RECORD_BYTES = 4 * 1024 * 1024;
+const MAX_INDEX_BYTES = 1024 * 1024;
+const MAX_RECENT_REPORTS = 10000;
 const MAX_HISTORY = 500;
 const MAX_NOTE = 1000;
 const MIGRATION_BATCH = 5;
@@ -199,6 +201,15 @@ function validateState(state) {
     if (!snowflake(userId) || !object(form) || !nonce(form.nonce) ||
         !Number.isSafeInteger(form.expiresAt) || !snowflake(form.sourceMessageId)) throw problem('STATE_INVALID');
   }
+  if (state.latest !== undefined) {
+    if (!object(state.latest) || Object.keys(state.latest).length > MAX_RECENT_REPORTS) throw problem('STATE_INVALID');
+    const recentNonces = new Set();
+    for (const [userId, item] of Object.entries(state.latest)) {
+      if (!snowflake(userId) || !object(item) || Object.keys(item).length !== 2 || !nonce(item.nonce) ||
+          !snowflake(item.order) || recentNonces.has(item.nonce)) throw problem('STATE_INVALID');
+      recentNonces.add(item.nonce);
+    }
+  }
   if (state.pendingReopens !== undefined) {
     if (!object(state.pendingReopens) || Object.keys(state.pendingReopens).length > 500) throw problem('STATE_INVALID');
     for (const [userId, intent] of Object.entries(state.pendingReopens)) {
@@ -209,9 +220,41 @@ function validateState(state) {
   }
   return state;
 }
+function trimRecentReports(state) {
+  if (!state.latest) return;
+  const entries = Object.entries(state.latest);
+  let bytes = Buffer.byteLength(JSON.stringify(state, null, 2) + '\n');
+  let count = entries.length;
+  if (count <= MAX_RECENT_REPORTS && bytes <= MAX_INDEX_BYTES) return;
+  // Discovery metadata is optional. Keep active users' pointers where possible;
+  // active itself still finds their current report if space is exceptionally low.
+  entries.sort(([a, x], [b, y]) => Number(!!state.active[a]) - Number(!!state.active[b])
+    || (BigInt(x.order) < BigInt(y.order) ? -1 : BigInt(x.order) > BigInt(y.order) ? 1 : a < b ? -1 : a > b ? 1 : 0));
+  for (const [userId, value] of entries) {
+    if (count <= MAX_RECENT_REPORTS && bytes <= MAX_INDEX_BYTES) break;
+    delete state.latest[userId];
+    count--;
+    // This compact tuple is smaller than the removed pretty-printed entry, so
+    // the running estimate stays conservative without quadratic serialization.
+    bytes -= Buffer.byteLength(JSON.stringify([userId, value]));
+  }
+}
+function rememberRecentReport(state, report) {
+  if (!['open', 'closed', 'closing', 'reopening'].includes(report.status) ||
+      !snowflake(report.channelId) || !snowflake(report.messageId) ||
+      (state.active[report.openerId] && state.active[report.openerId] !== report.nonce)) return;
+  let order = report.channelId;
+  const action = report.workflow?.lastActionId;
+  if (snowflake(action) && BigInt(action) > BigInt(order)) order = action;
+  const previous = state.latest?.[report.openerId];
+  if (previous && BigInt(previous.order) > BigInt(order)) return;
+  if (previous && previous.order === order && previous.nonce !== report.nonce) throw problem('STATE_INVALID');
+  state.latest ||= {};
+  state.latest[report.openerId] = { nonce: report.nonce, order };
+}
 async function bound(dir, client) {
   const [raw, layoutRaw] = await Promise.all([
-    readJson(path.join(dir, 'bug-reports.json')), readJson(path.join(dir, 'server-layout.json'), 32768),
+    readJson(path.join(dir, 'bug-reports.json'), MAX_INDEX_BYTES), readJson(path.join(dir, 'server-layout.json'), 32768),
   ]);
   const layout = validateLayout(layoutRaw);
   const state = raw === null ? null : validateState(raw);
@@ -226,6 +269,9 @@ async function updateState(dir, client, change) {
     const context = await bound(dir, client);
     if (!context.state) throw problem('STATE_INVALID');
     const result = await change(context.state);
+    trimRecentReports(context.state);
+    validateState(context.state);
+    if (Buffer.byteLength(JSON.stringify(context.state, null, 2) + '\n') > MAX_INDEX_BYTES) throw problem('STATE_INVALID');
     await saveJson(path.join(dir, 'bug-reports.json'), context.state);
     return result;
   });
@@ -317,7 +363,7 @@ function privateOverwrites(guildId, botId, openerId, closed = false) {
   });
   return result;
 }
-function privateChannel(channel, guild, botId, openerId, closed = false) {
+function privateChannel(channel, guild, botId, openerId, closed = false, readOnly = false) {
   if (!channel || channel.guildId !== guild.id || channel.type !== (openerId ? ChannelType.GuildText : ChannelType.GuildCategory)) throw problem('PRIVATE_CHANNEL_CONFLICT');
   const expected = privateOverwrites(guild.id, botId, openerId, closed);
   const actual = channel.permissionOverwrites?.cache;
@@ -328,8 +374,9 @@ function privateChannel(channel, guild, botId, openerId, closed = false) {
     if (!current || current.type !== item.type || current.allow?.bitfield !== item.allow || current.deny?.bitfield !== item.deny) throw problem('PRIVATE_CHANNEL_CONFLICT');
   }
   const me = guild.members.me;
-  if (!me || ![P.ViewChannel, P.SendMessages, P.ReadMessageHistory, P.AttachFiles, P.ManageChannels, P.ManageRoles]
-    .every(bit => channel.permissionsFor(me)?.has(bit))) throw problem('MISSING_PERMISSIONS');
+  const required = readOnly ? [P.ViewChannel, P.ReadMessageHistory]
+    : [P.ViewChannel, P.SendMessages, P.ReadMessageHistory, P.AttachFiles, P.ManageChannels, P.ManageRoles];
+  if (!me || !required.every(bit => channel.permissionsFor(me)?.has(bit))) throw problem('MISSING_PERMISSIONS');
   return channel;
 }
 async function ensureCategory(dir, client) {
@@ -506,9 +553,9 @@ async function prepareFiles(dir, report, options) {
   return uploads;
 }
 function topic(report) { return 'Pet Crackers bug report ' + report.nonce + ' | opener ' + report.openerId; }
-function validateTicketChannel(channel, report, state, guild, botId, closed = false) {
+function validateTicketChannel(channel, report, state, guild, botId, closed = false, readOnly = false) {
   if (!channel || channel.parentId !== state.categoryId || channel.topic !== topic(report)) throw problem('PRIVATE_CHANNEL_CONFLICT');
-  return privateChannel(channel, guild, botId, report.openerId, closed);
+  return privateChannel(channel, guild, botId, report.openerId, closed, readOnly);
 }
 async function ensureTicket(dir, client, report) {
   await ensureCategory(dir, client);
@@ -553,10 +600,11 @@ async function existingMessage(channel, messageId, botId, id) {
   let message;
   try { message = await channel.messages.fetch({ message: messageId, force: true, cache: false }); }
   catch (error) {
-    if (Number(error?.code) === 10008) throw problem('MESSAGE_UNAVAILABLE');
+    if (Number(error?.code) === 10008 && (error.status === undefined || error.status === 404)) throw problem('MESSAGE_UNAVAILABLE');
     throw error;
   }
-  if (!owned(message, botId, id)) throw problem('MESSAGE_CONFLICT');
+  if (!message) throw problem('HISTORY_UNCERTAIN');
+  if (message.id !== messageId || !owned(message, botId, id)) throw problem('MESSAGE_CONFLICT');
   return message;
 }
 async function ticketChannel(dir, client, report, closed) {
@@ -624,6 +672,7 @@ async function finishClose(dir, client, report, options) {
   report.transitionId = null;
   await saveReport(dir, report);
   await updateState(dir, client, current => {
+    rememberRecentReport(current, report);
     if (current.pendingReopens?.[report.openerId]?.reportNonce === report.nonce) delete current.pendingReopens[report.openerId];
     if (current.active[report.openerId] === report.nonce) delete current.active[report.openerId];
   });
@@ -659,6 +708,7 @@ async function finishReopen(dir, client, report, options) {
   report.transitionId = null;
   await saveReport(dir, report);
   await updateState(dir, client, current => {
+    rememberRecentReport(current, report);
     if (current.pendingReopens?.[report.openerId]?.eventId === intent.eventId) delete current.pendingReopens[report.openerId];
   });
   return report;
@@ -683,6 +733,7 @@ async function resumeReportLocked(dir, client, id, options) {
   }
   if (['closed', 'rejected'].includes(report.status)) {
     await updateState(dir, client, current => {
+      if (report.status === 'closed') rememberRecentReport(current, report);
       if (current.active[report.openerId] === id) delete current.active[report.openerId];
     });
     if (report.status === 'closed' && options.refreshUi !== false) await refreshSummary(dir, client, report);
@@ -746,6 +797,7 @@ async function resumeReportLocked(dir, client, id, options) {
   await saveReport(dir, report);
   await fs.rm(filesPath(dir, id), { recursive: true, force: true }).catch(() => {});
   if (!sent) await renderSummary(dir, client, report, channel, false);
+  await updateState(dir, client, current => { rememberRecentReport(current, report); });
   return report;
 }
 async function resumeReport(dir, client, id, options) {
@@ -763,6 +815,14 @@ async function provisionPanel(dir, client, options) {
     if (!state) {
       await lock(dir + ':state', async () => {
         const current = await bound(dir, client);
+        if (!current.state) {
+          let directory;
+          try {
+            directory = await fs.opendir(path.join(dir, 'bug-reports', 'reports'));
+            if (await directory.read()) throw problem('STATE_INVALID');
+          } catch (error) { if (error.code !== 'ENOENT') throw problem('STATE_INVALID'); }
+          finally { if (directory) await directory.close(); }
+        }
         state = current.state || {
           schema: 1, version: BUG_REPORT_VERSION, guildId: guild.id, channelId: channel.id,
           categoryId: null, categoryAttempted: false,
@@ -815,12 +875,16 @@ async function migrateTicketSummaries(dir, client, options) {
   let edits = 0;
   let attempts = 0;
   let code;
+  const recent = [];
   // Limit both local scanning and remote summary edits. Archived tickets from
   // earlier releases receive their reopen/export buttons without reposting.
   for (const id of remaining.slice(0, 100)) {
     last = id;
     try {
       const report = await reportRecord(dir, id, state);
+      if (['open', 'closed'].includes(report.status)) recent.push({ status: report.status, nonce: report.nonce,
+        channelId: report.channelId, messageId: report.messageId, openerId: report.openerId,
+        workflow: { lastActionId: report.workflow?.lastActionId } });
       if (['open', 'closed'].includes(report.status) && renderPending(report)) {
         attempts++;
         await resumeReport(dir, client, id, options);
@@ -830,6 +894,7 @@ async function migrateTicketSummaries(dir, client, options) {
     if (attempts >= MIGRATION_BATCH) break;
   }
   await updateState(dir, client, current => {
+    for (const report of recent) rememberRecentReport(current, report);
     current.reportScanAfter = last && last !== ids.at(-1) ? last : null;
   });
   return { updated: edits > 0, ...(code ? { code } : {}) };
@@ -892,17 +957,61 @@ async function answer(interaction, text, channelId) {
     await interaction.editReply(payload);
   } else await interaction.reply(payload);
 }
-async function currentReport(dir, client, userId) {
+async function currentReport(dir, client, userId, includeRecent = false) {
   const { state } = await bound(dir, client);
-  const id = state?.active[userId];
+  const id = state?.active[userId] || (includeRecent ? state?.latest?.[userId]?.nonce : null);
   const report = id ? await reportRecord(dir, id, state) : null;
   if (report && report.openerId !== userId) throw problem('STATE_INVALID');
+  if (report && id !== state.active[userId] && !['open', 'closed', 'closing', 'reopening'].includes(report.status)) throw problem('STATE_INVALID');
   return report;
 }
-async function showCurrent(interaction, report) {
+async function showCurrent(dir, interaction, report) {
   if (!report) return answer(interaction, 'You do not have an active bug report. Choose Report a Bug to open the form.');
-  if (report.channelId) return answer(interaction, report.status === 'closing' ? 'Your report is being closed.' : 'Your private bug report is here:', report.channelId);
-  return answer(interaction, 'Your report has been received and is still being prepared. Please use My Report to check again.');
+  const result = await lock(dir + ':report:' + report.nonce, async () => {
+    const { state, guild } = await bound(dir, interaction.client);
+    report = await reportRecord(dir, report.nonce, state);
+    if (report.openerId !== interaction.user.id) throw problem('STATE_INVALID');
+    if (!report.channelId || !report.messageId) return { text: 'Your report has been received and is still being prepared. Please use My Report to check again.' };
+    try {
+      const [category, initial] = await Promise.all([
+        guild.channels.fetch(state.categoryId, { force: true }), guild.channels.fetch(report.channelId, { force: true }),
+      ]);
+      if (!category || !initial) throw problem('SAVED_CHANNEL_UNAVAILABLE');
+      if (category.id !== state.categoryId || initial.id !== report.channelId) throw problem('PRIVATE_CHANNEL_CONFLICT');
+      privateChannel(category, guild, interaction.client.user.id, undefined, false, true);
+      const validate = channel => {
+        if (!channel) throw problem('SAVED_CHANNEL_UNAVAILABLE');
+        if (channel.id !== report.channelId) throw problem('PRIVATE_CHANNEL_CONFLICT');
+        try { return validateTicketChannel(channel, report, state, guild, interaction.client.user.id, report.status === 'closed', true); }
+        catch (error) {
+          if (!['closing', 'reopening'].includes(report.status) || error.code !== 'PRIVATE_CHANNEL_CONFLICT') throw error;
+          return validateTicketChannel(channel, report, state, guild, interaction.client.user.id, true, true);
+        }
+      };
+      validate(initial);
+      const message = await existingMessage(initial, report.messageId, interaction.client.user.id, report.nonce);
+      if (message?.id !== report.messageId) throw problem('MESSAGE_CONFLICT');
+      validate(await guild.channels.fetch(report.channelId, { force: true }));
+      const full = (report.workflow?.history.length || 0) >= MAX_HISTORY - 1;
+      const status = report.status === 'closed' ? full
+        ? 'Your most recent bug report is closed. Its record remains available here. This archive has reached its activity limit; open a new report for further updates.'
+        : 'Your most recent bug report is closed. Open its archived channel to download the record or use Reopen Report if you have no other report open.'
+        : report.status === 'closing' ? 'Your report is being closed.'
+          : report.status === 'reopening' ? 'Your saved report is being reopened in the same private channel.'
+            : 'Your private bug report is here:';
+      return { text: status, channelId: report.channelId };
+    } catch (error) {
+      const code = safeCode(error);
+      const status = code === 'SAVED_CHANNEL_UNAVAILABLE' || Number(error?.code) === 10003
+        ? 'Your saved bug-report channel is no longer available. Your report record is preserved. Ask a server administrator to check it.'
+        : code === 'MESSAGE_UNAVAILABLE' ? 'The original bug-report message is no longer available. Your report record is preserved. Ask a server administrator to check it.'
+          : ['PRIVATE_CHANNEL_CONFLICT', 'MESSAGE_CONFLICT'].includes(code)
+            ? 'Your report’s original private channel or message has changed and could not be verified. Your record is preserved. Ask a server administrator to check its privacy and original message.'
+            : 'Your saved report could not be checked right now. No report was changed. Try My Report again shortly, or ask a server administrator for help.';
+      return { text: status };
+    }
+  });
+  return answer(interaction, result.text, result.channelId);
 }
 async function openForm(dir, interaction, options) {
   let active;
@@ -956,7 +1065,7 @@ async function submitForm(dir, interaction, id, options) {
     active = id;
   });
   const report = await resumeReport(dir, interaction.client, active, options);
-  await showCurrent(interaction, report);
+  await showCurrent(dir, interaction, report);
 }
 async function actionRecord(dir, interaction, id, options, administratorOnly = false) {
   let context = await bound(dir, interaction.client);
@@ -1216,11 +1325,13 @@ async function handleBugReportInteraction(interaction, options = {}) {
     }
     else if (id === IDS.report) {
       const { form, current } = await openForm(dir, interaction, options);
-      await acknowledge(() => current ? showCurrent(interaction, current)
-        : interaction.showModal(buildBugReportModal({ nonce: form.nonce })));
+      if (current) {
+        await acknowledge(() => interaction.deferReply({ flags: MessageFlags.Ephemeral }));
+        await showCurrent(dir, interaction, current);
+      } else await acknowledge(() => interaction.showModal(buildBugReportModal({ nonce: form.nonce })));
     }
     else if (id === IDS.mine) {
-      await showCurrent(interaction, await currentReport(dir, interaction.client, interaction.user.id));
+      await showCurrent(dir, interaction, await currentReport(dir, interaction.client, interaction.user.id, true));
     } else if (id === IDS.tips) {
       const payload = buildReportingTips(); payload.flags = MessageFlags.IsComponentsV2;
       await interaction.editReply(payload);
@@ -1235,7 +1346,9 @@ async function handleBugReportInteraction(interaction, options = {}) {
   } catch (error) {
     if ((acknowledgementStarted && !acknowledgementConfirmed) || interaction.replied) return true;
     const code = safeCode(error);
-    const message = ['FORM_INVALID', 'FORM_EXPIRED'].includes(code) ?
+    const message = code === 'STATE_INVALID' && [IDS.mine, IDS.report].includes(id)
+      ? 'Your saved report reference could not be verified. No report was replaced or reset. Ask a server administrator to check it.'
+      : ['FORM_INVALID', 'FORM_EXPIRED'].includes(code) ?
       'This form is invalid, already used, or expired. Please open a fresh form using the report buttons.' :
       ['ATTACHMENT_INVALID', 'ATTACHMENT_TOO_LARGE', 'ATTACHMENT_UNAVAILABLE'].includes(code) ?
         'Use up to 3 Discord uploads with a combined size of at most 8 MiB. Please open a new form and try again.' :

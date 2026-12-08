@@ -222,6 +222,13 @@ async function ensurePublicPanel(client, options) {
     }
     const result = { status: 'complete', version, guildId: guild.id, channelId: channel.id,
       messageId: state.messageId, created: false, updated: false };
+    const currentDestination = async () => {
+      const current = await getPublicChannel(client, dir, channelKey, options);
+      if (current.guild.id !== state.guildId || current.channel.id !== state.channelId || current.botId !== botId) {
+        throw problem('GUILD_BINDING_CONFLICT');
+      }
+      return current.channel;
+    };
     let message = state.messageId
       ? await fetchOwnedMessage(channel, state.messageId, botId, expectedIds)
       : await findOwnedMessage(channel, botId, expectedIds);
@@ -234,11 +241,19 @@ async function ensurePublicPanel(client, options) {
       if (state.sendAttempted) throw problem('MESSAGE_CREATE_UNCERTAIN');
       state.sendAttempted = true;
       await save();
-      try { message = await channel.send({ ...payload, nonce: state.nonce, enforceNonce: true }); }
+      let sendStarted = false;
+      try {
+        // History and durable marker writes can outlive the original public
+        // permission snapshot. Recheck the same bound destination before POST.
+        const destination = await currentDestination();
+        sendStarted = true;
+        message = await destination.send({ ...payload, nonce: state.nonce, enforceNonce: true });
+      }
       catch (error) {
         // A timeout or 5xx can hide a successful POST; only definitive rejection
-        // permits another send after authoritative history has been checked.
-        if ([400, 401, 403, 404, 405, 413, 415, 422, 429].includes(error?.status)) {
+        // or a definitely unsent request permits another attempt. If clearing
+        // the marker fails, its durable uncertainty remains conservative.
+        if (!sendStarted || [400, 401, 403, 404, 405, 413, 415, 422, 429].includes(error?.status)) {
           state.sendAttempted = false;
           await save();
         }
@@ -250,13 +265,18 @@ async function ensurePublicPanel(client, options) {
       state.renderHash = renderHash;
       await save();
       result.created = true;
-    } else if (state.version !== version || state.renderHash !== renderHash) {
-      const updated = await message.edit(payload);
-      if (!isOwnedMessage(updated, botId, expectedIds) || updated.id !== state.messageId) throw problem('MESSAGE_CONFLICT');
-      state.version = version;
-      state.renderHash = renderHash;
-      await save();
-      result.updated = true;
+    } else {
+      // Even an unchanged panel is not reported healthy if its channel became
+      // private or its saved binding changed during the message read.
+      await currentDestination();
+      if (state.version !== version || state.renderHash !== renderHash) {
+        const updated = await message.edit(payload);
+        if (!isOwnedMessage(updated, botId, expectedIds) || updated.id !== state.messageId) throw problem('MESSAGE_CONFLICT');
+        state.version = version;
+        state.renderHash = renderHash;
+        await save();
+        result.updated = true;
+      }
     }
     result.messageId = state.messageId;
     return result;

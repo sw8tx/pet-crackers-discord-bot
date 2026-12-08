@@ -1002,3 +1002,69 @@ test('inconsistent active application slots cannot disclose another user or appl
     assert.deepEqual(await readState(env), state);
   }
 });
+
+test('My Applications checks exact saved private channels and summaries before offering current status or a link', async t => {
+  for (const change of ['channel', 'category', 'summary', 'privacy', 'topic', 'message-owner', 'message-id', 'network']) {
+    const env = await prepared(t); const record = await application(env); const state = await readState(env);
+    const channel = env.guild.channels.cache.get(record.channelId);
+    const originalRecord = await fs.readFile(path.join(env.dataDir, 'applications', 'records', record.nonce + '.json'), 'utf8');
+    const originalIndex = await fs.readFile(path.join(env.dataDir, 'applications.json'), 'utf8');
+    if (change === 'channel') env.guild.channels.cache.delete(channel.id);
+    if (change === 'category') env.guild.channels.cache.delete(state.categoryId);
+    if (change === 'summary') channel.messages.cache.clear();
+    if (change === 'privacy') channel.permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel);
+    if (change === 'topic') channel.topic = 'Another private application';
+    if (change === 'message-owner') channel.messages.cache.get(record.messageId).author.id = OTHER_USER_ID;
+    if (change === 'message-id') {
+      const message = channel.messages.cache.get(record.messageId);
+      channel.messages.fetch = async () => ({ ...message, id: '400000000000000999' });
+    }
+    if (change === 'network') env.guild.channelFetchError = new Error('Private transport failure');
+    const before = env.guild.mutations.length;
+    const click = interaction(env, 'pc:apply:mine'); env.guild.ioGuard = () => assert.equal(click.deferred, true);
+    await handle(env, click);
+    const text = allText(click);
+    assert.doesNotMatch(text, new RegExp(record.channelId), change);
+    assert.doesNotMatch(text, /Pending review|Private transport|PetTester/, change);
+    assert.match(text, /no longer available|changed and could not be verified|could not be checked/, change);
+    assert.equal(env.guild.mutations.length, before, change);
+    assert.equal(await fs.readFile(path.join(env.dataDir, 'applications', 'records', record.nonce + '.json'), 'utf8'), originalRecord);
+    assert.equal(await fs.readFile(path.join(env.dataDir, 'applications.json'), 'utf8'), originalIndex);
+  }
+});
+
+test('an unavailable application does not hide the other verified own application and discovery makes no writes', async t => {
+  const env = await prepared(t); const tester = await application(env); const creator = await application(env, 'creator');
+  env.guild.channels.cache.delete(tester.channelId);
+  env.guild.members.me.permissions.remove(P.ManageRoles);
+  let writes = 0;
+  t.mock.method(fs, 'writeFile', async () => { writes++; throw new Error('Discovery may not write state.'); });
+  const click = interaction(env, 'pc:apply:mine'); await handle(env, click);
+  const text = allText(click);
+  assert.match(text, /no longer available/); assert.doesNotMatch(text, new RegExp(tester.channelId));
+  assert.match(text, new RegExp(creator.channelId)); assert.match(text, /Content Creator.*Pending review/);
+  assert.equal(writes, 0);
+});
+
+test('application discovery rechecks privacy after summary reads and defers already-active lookups before network work', async t => {
+  const env = await prepared(t); const record = await application(env); const channel = env.guild.channels.cache.get(record.channelId);
+  const fetch = channel.messages.fetch;
+  channel.messages.fetch = async query => {
+    const message = await fetch(query);
+    channel.permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel);
+    return message;
+  };
+  const click = interaction(env, 'pc:apply:tester'); env.guild.ioGuard = () => assert.equal(click.deferred, true);
+  await handle(env, click);
+  assert.deepEqual(click.calls.map(call => call.method), ['defer', 'edit']);
+  assert.match(allText(click), /changed and could not be verified/);
+  assert.doesNotMatch(allText(click), new RegExp(record.channelId));
+  let reads = 0;
+  env.guild.ioGuard = () => { reads++; };
+  const uncertain = interaction(env, 'pc:apply:tester', { async deferReply(payload) {
+    this.calls.push({ method: 'defer-attempt', payload }); throw new Error('Lost initial defer');
+  } });
+  await handle(env, uncertain);
+  assert.deepEqual(uncertain.calls.map(call => call.method), ['defer-attempt']);
+  assert.equal(reads, 0);
+});

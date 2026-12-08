@@ -6,6 +6,7 @@ const { ApplicationCommandManager, ApplicationCommandType, ChannelType, MessageF
 const { dataDirectory, readJson, writeJson, lock, problem, safeCode, snowflake, nonce, object, now, loadLayout, isOwnedInteractionReply, componentIds } = require('./community-core.cjs');
 const { readEmojiIds } = require('./community-theme.cjs');
 const { assertCurrentAdministrator } = require('./admin-authority.cjs');
+const { isGatewayReady } = require('./gateway-state.cjs');
 const { HEALTH_VERSION: VERSION, HEALTH_PREFIX: PREFIX, HEALTH_PERMISSIONS_PREFIX: PERMISSIONS_PREFIX,
   HEALTH_OVERVIEW_PREFIX: OVERVIEW_PREFIX, buildHealthDashboard, buildHealthNotice } = require('./server-health-content.cjs');
 
@@ -363,7 +364,7 @@ async function readHealthSnapshot(client, dir, context, options = {}) {
   const rawUptime = client.uptime;
   const permissions = options.includePermissions === true
     ? await readPermissionChecks(client, dir, context, projections.map(projection => projection.probe).filter(Boolean), options) : null;
-  return { connected: client.isReady?.() === true,
+  return { connected: isGatewayReady(client),
     ping: Number.isFinite(rawPing) && rawPing >= 0 && rawPing <= 600000 ? rawPing : null,
     uptime: Number.isSafeInteger(rawUptime) && rawUptime >= 0 ? rawUptime : null,
     runner, features, ...(permissions ? { permissions } : {}), checkedAt: new Date(now(options)).toISOString() };

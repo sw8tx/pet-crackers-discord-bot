@@ -37,6 +37,7 @@ function validate(state) {
     if (!snowflake(userId) || userId === state.botId || !object(member) || !validSelection(member.selection) ||
         (member.rulesReadAt !== null && !stamp(member.rulesReadAt)) ||
         (member.lastInteractionId !== null && !snowflake(member.lastInteractionId)) ||
+        (member.consumedFormNonce !== undefined && !nonce(member.consumedFormNonce)) ||
         !stamp(member.retryAt) || !Number.isSafeInteger(member.failures) || member.failures < 0 || member.failures > 8) throw problem('STATE_INVALID');
     const pending = member.pending;
     if (pending !== null && (!object(pending) || !snowflake(pending.interactionId) || !stamp(pending.requestedAt) ||
@@ -259,17 +260,24 @@ async function chooseRoles(interaction, dir, options) {
   const checked = await checkedRoleContext(interaction.client, dir);
   const member = await memberFor(checked.guild, interaction.user.id);
   const emojiIds = await readEmojiIds(dir, context.guild);
-  const form = { schema: 1, nonce: crypto.randomBytes(12).toString('hex'), userId: interaction.user.id,
+  // Old picker forms did not bind consumption to their accepted role intent.
+  // Require a fresh v2 picker after update; old pending intents still recover.
+  const form = { schema: 2, nonce: crypto.randomBytes(12).toString('hex'), userId: interaction.user.id,
     guildId: context.guild.id, channelId: context.state.channelId, sourceMessageId: interaction.message.id,
     expiresAt: now(options) + 15 * 60_000, usedAt: null };
   await writeJson(formPath(dir, interaction.user.id), form);
   await answer(interaction, buildRolePicker({ nonce: form.nonce,
     selected: SELECTABLE.filter(spec => member.roles.cache.has(checked.state.roleIds[spec.key])).map(spec => spec.key), emojiIds }));
 }
-async function saveRequest(interaction, dir, kind, selected, options) {
+async function saveRequest(interaction, dir, kind, selected, options, formNonce = null) {
+  if (kind === 'preferences' && !nonce(formNonce)) throw problem('FORM_INVALID');
   let accepted = false;
   await updateState(interaction.client, dir, state => {
     const prior = state.members[interaction.user.id];
+    // The accepted nonce lives in the same atomic record as the desired set.
+    // A failed form-consumption write, role response or restart cannot revive it,
+    // even when Discord delivers a later interaction with different choices.
+    if (kind === 'preferences' && prior?.consumedFormNonce === formNonce) return;
     if (prior?.lastInteractionId && BigInt(interaction.id) <= BigInt(prior.lastInteractionId)) return;
     if (!prior && Object.keys(state.members).length >= MAX_MEMBERS) throw problem('PREFERENCES_LIMIT');
     // Finish an older consented request before accepting a new one. Users can
@@ -277,6 +285,7 @@ async function saveRequest(interaction, dir, kind, selected, options) {
     if (prior?.pending) throw problem('ROLE_CHANGE_PENDING');
     const record = prior || { selection: [], rulesReadAt: null, lastInteractionId: null, pending: null, retryAt: 0, failures: 0 };
     record.lastInteractionId = interaction.id;
+    if (kind === 'preferences') record.consumedFormNonce = formNonce;
     record.pending = { kind, selection: selected, interactionId: interaction.id, requestedAt: now(options) };
     record.retryAt = 0;
     state.members[interaction.user.id] = record;
@@ -299,15 +308,15 @@ async function selectRoles(interaction, dir, id, options) {
   const panel = await readJson(path.join(dir, 'member-hub-panel.json'), 32768);
   const form = await readJson(formPath(dir, interaction.user.id), 4096);
   const flags = Number(interaction.message?.flags?.bitfield ?? interaction.message?.flags ?? 0);
-  if (!form || form.schema !== 1 || form.nonce !== id || form.userId !== interaction.user.id ||
+  if (!form || form.schema !== 2 || form.nonce !== id || form.userId !== interaction.user.id ||
       form.guildId !== interaction.guildId || form.guildId !== context.guild.id || form.channelId !== interaction.channelId ||
       form.channelId !== context.state.channelId || form.sourceMessageId !== panel?.messageId ||
       !stamp(form.expiresAt) || form.usedAt !== null || !(flags & MessageFlags.Ephemeral) ||
       !isOwnedInteractionReply(interaction.message, context.botId, [IDS.select + id]) || !validSelection(interaction.values)) throw problem('FORM_INVALID');
   if (form.expiresAt <= now(options)) throw problem('FORM_EXPIRED');
-  // Persist the desired role set first; a failed form consumption can never
-  // duplicate changes because the event watermark is in the same intent file.
-  const accepted = await saveRequest(interaction, dir, 'preferences', [...interaction.values].sort(), options);
+  // Persist nonce consumption together with the desired set, before role I/O.
+  // usedAt is a secondary form marker, not the evidence of accepted consent.
+  const accepted = await saveRequest(interaction, dir, 'preferences', [...interaction.values].sort(), options, id);
   form.usedAt = now(options);
   await writeJson(formPath(dir, interaction.user.id), form);
   if (!accepted) return answer(interaction, buildMemberStatus('This action was already handled. Your current role preferences have been preserved.'));
@@ -355,6 +364,30 @@ async function currentProfileRoles(context, userId) {
     return { key: spec.key, state: member.roles.cache.has(id) ? 'held' : 'not-held', name: role.name, changed };
   });
 }
+function interactionFailure(id, code) {
+  const invalidSource = ['FORM_INVALID', 'FORM_EXPIRED'].includes(code);
+  const readOnly = {
+    [IDS.profile]: ['Community Profile', 'My Profile', 'Your community profile'],
+    [IDS.guide]: ['Server Guide', 'Server Guide', 'The Server Guide'],
+    [IDS.icons]: ['Icon Pack', 'Icon Pack', 'The Icon Pack'],
+  }[id];
+  if (readOnly) {
+    const [title, label, subject] = readOnly;
+    return { title, text: invalidSource ? `Open ${label} from the current welcome panel.`
+      : `${subject} could not be loaded right now. Please try again shortly.` };
+  }
+  if (code === 'ROLE_CHANGE_PENDING') return { title: 'Saved Change Pending',
+    text: 'Your previous role change is still being completed. Check **My Profile** shortly before submitting another change.' };
+  if (id === IDS.rules) return { title: 'Rules Acknowledgement', text: invalidSource
+    ? "Read **Server Rules** in the rules channel, then use **I've Read the Rules** on the current welcome panel."
+    : 'Your rules acknowledgement could not finish. Check **My Profile** for any saved change waiting to retry. The team can check the bot’s role permissions.' };
+  if (invalidSource) return { title: 'Choose Roles',
+    text: 'This menu is expired or no longer matches your profile. Open **Choose Roles** again in welcome.' };
+  if (id === IDS.roles) return { title: 'Choose Roles',
+    text: 'The role picker could not be opened right now. Your current roles were not changed. The team can check the bot’s role permissions.' };
+  return { title: 'Choose Roles',
+    text: 'Your role choice could not finish. Check **My Profile** for any saved change waiting to retry. The team can check the bot’s role permissions.' };
+}
 async function handleMemberHubInteraction(interaction, options = {}) {
   const id = interaction?.customId;
   const isPublic = interaction.isButton?.() && PANEL_IDS.includes(id);
@@ -379,14 +412,8 @@ async function handleMemberHubInteraction(interaction, options = {}) {
       }
     } catch (error) {
       const code = safeCode(error, EXTRA_CODES);
-      const text = id === IDS.profile
-        ? code === 'FORM_INVALID' ? 'Open My Profile from the current welcome panel.'
-          : 'Your community profile could not be loaded right now. Please try again shortly.'
-        : ['FORM_INVALID', 'FORM_EXPIRED'].includes(code)
-        ? 'This menu is expired or no longer matches your profile. Open **Choose Roles** again in welcome.'
-        : code === 'ROLE_CHANGE_PENDING' ? 'Your previous role change is still being completed. Check **My Profile** shortly before choosing again.'
-        : 'Your profile change could not finish yet. Saved changes will be retried automatically. The team can check the bot’s role permissions.';
-      await answer(interaction, buildMemberStatus(text)).catch(() => {});
+      const notice = interactionFailure(id, code);
+      await answer(interaction, buildMemberStatus(notice.text, {}, notice.title)).catch(() => {});
     }
     return true;
   });

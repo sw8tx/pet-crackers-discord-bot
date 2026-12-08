@@ -146,7 +146,7 @@ function overwrites(guildId, botId, userId, closed = false) {
   if (userId) entries.push({ id: userId, type: OverwriteType.Member, allow: READ | (closed ? 0n : WRITE), deny: THREADS | (closed ? WRITE : 0n) });
   return entries;
 }
-function privateChannel(channel, guild, botId, userId, closed = false) {
+function privateChannel(channel, guild, botId, userId, closed = false, readOnly = false) {
   const expected = overwrites(guild.id, botId, userId, closed);
   const actual = channel?.permissionOverwrites?.cache;
   if (!channel || channel.guildId !== guild.id || channel.type !== (userId ? ChannelType.GuildText : ChannelType.GuildCategory) ||
@@ -155,8 +155,9 @@ function privateChannel(channel, guild, botId, userId, closed = false) {
     const found = actual.get(item.id);
     if (!found || found.type !== item.type || found.allow?.bitfield !== item.allow || found.deny?.bitfield !== item.deny) throw problem('PRIVATE_CHANNEL_CONFLICT');
   }
-  if (![P.ViewChannel, P.ReadMessageHistory, P.SendMessages, P.ManageChannels, P.ManageRoles]
-    .every(bit => channel.permissionsFor(guild.members.me)?.has(bit))) throw problem('MISSING_PERMISSIONS');
+  const required = readOnly ? [P.ViewChannel, P.ReadMessageHistory]
+    : [P.ViewChannel, P.ReadMessageHistory, P.SendMessages, P.ManageChannels, P.ManageRoles];
+  if (!required.every(bit => channel.permissionsFor(guild.members.me)?.has(bit))) throw problem('MISSING_PERMISSIONS');
   return channel;
 }
 async function freshChannels(guild, sourceId, requireSource = true) {
@@ -195,9 +196,9 @@ async function ensureCategory(dir, client) {
   });
 }
 const marker = record => 'Pet Crackers application ' + record.nonce + ' | ' + record.kind + ' | applicant ' + record.userId;
-function applicationChannel(channel, record, state, guild, botId, closed = false) {
+function applicationChannel(channel, record, state, guild, botId, closed = false, readOnly = false) {
   if (!channel || channel.parentId !== state.categoryId || channel.topic !== marker(record)) throw problem('PRIVATE_CHANNEL_CONFLICT');
-  return privateChannel(channel, guild, botId, record.userId, closed);
+  return privateChannel(channel, guild, botId, record.userId, closed, readOnly);
 }
 async function ensureChannel(dir, client, record) {
   await ensureCategory(dir, client);
@@ -555,6 +556,44 @@ async function declineApplication(dir, interaction, id, options) {
   const record = await resumeRecord(dir, interaction.client, applicationNonce, options);
   await answer(interaction, 'The decision and reason have been saved. The private application is archived.\n\n' + description(record));
 }
+async function discoverApplication(dir, interaction, id, kind, alreadyActive = false) {
+  return lock(dir + ':application:' + id, async () => {
+    const { state, guild, botId } = await bound(dir, interaction.client);
+    const record = await readRecord(dir, id, state);
+    if (record.userId !== interaction.user.id || record.kind !== kind) throw problem('STATE_INVALID');
+    const heading = '**' + ROLE_NAMES[record.kind] + ':** ';
+    if (!record.channelId || !record.messageId) return heading + 'Your application is saved and its private channel is still being prepared. Check My Applications again shortly.';
+    try {
+      const [category, initial] = await Promise.all([
+        guild.channels.fetch(state.categoryId, { force: true }), guild.channels.fetch(record.channelId, { force: true }),
+      ]);
+      if (!category || !initial) throw problem('SAVED_CHANNEL_UNAVAILABLE');
+      if (category.id !== state.categoryId || initial.id !== record.channelId) throw problem('PRIVATE_CHANNEL_CONFLICT');
+      privateChannel(category, guild, botId, undefined, false, true);
+      const validate = channel => {
+        if (!channel) throw problem('SAVED_CHANNEL_UNAVAILABLE');
+        if (channel.id !== record.channelId) throw problem('PRIVATE_CHANNEL_CONFLICT');
+        try { return applicationChannel(channel, record, state, guild, botId, finalStatus(record.status), true); }
+        catch (error) {
+          if (!['approving', 'declining'].includes(record.status) || error.code !== 'PRIVATE_CHANNEL_CONFLICT') throw error;
+          return applicationChannel(channel, record, state, guild, botId, true, true);
+        }
+      };
+      validate(initial);
+      await fetchOwnedMessage(initial, record.messageId, botId, privateIds(record.nonce));
+      validate(await guild.channels.fetch(record.channelId, { force: true }));
+      return (alreadyActive && !finalStatus(record.status) ? 'You already have an application of this type in progress.\n\n' : '') + description(record);
+    } catch (error) {
+      const code = safeCode(error, EXTRA_CODES);
+      return heading + (code === 'SAVED_CHANNEL_UNAVAILABLE' || Number(error?.code) === 10003
+        ? 'The saved private channel is no longer available. Your application record is preserved. Ask a server administrator to check it.'
+        : code === 'MESSAGE_UNAVAILABLE' ? 'The original application message is no longer available. Your application record is preserved. Ask a server administrator to check it.'
+          : ['PRIVATE_CHANNEL_CONFLICT', 'MESSAGE_CONFLICT'].includes(code)
+            ? 'The original private channel or message has changed and could not be verified. Your application is preserved. Ask a server administrator to check its privacy and original message.'
+            : 'Your saved application could not be checked right now. No application was changed. Try My Applications again shortly.');
+    }
+  });
+}
 async function mine(dir, interaction) {
   const { state, botId } = await bound(dir, interaction.client);
   verifyPublic(interaction, state, botId);
@@ -562,9 +601,7 @@ async function mine(dir, interaction) {
   for (const kind of ['tester', 'creator']) {
     const id = state.latest[slot(interaction.user.id, kind)];
     if (!id) continue;
-    const record = await readRecord(dir, id, state);
-    if (record.userId !== interaction.user.id || record.kind !== kind) throw problem('STATE_INVALID');
-    rows.push(description(record));
+    rows.push(await discoverApplication(dir, interaction, id, kind));
   }
   await answer(interaction, rows.length ? '## 📂 Your Applications\n\n' + rows.join('\n\n')
     : 'You have not submitted an application yet. Choose **Apply for Tester** or **Apply as Creator** to get started.');
@@ -586,8 +623,11 @@ async function handleApplicationInteraction(interaction, options = {}) {
         formKind === 'decline' ? id.slice(IDS.decline.length) : null);
       // Only bounded local state precedes this one initial response.
       acknowledgementStarted = true;
-      if (current) await answer(interaction, 'You already have an application of this type in progress.\n\n' + description(current));
-      else await interaction.showModal(buildApplicationModal({ nonce: form.nonce, kind: formKind }));
+      if (current) {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        acknowledgementConfirmed = true;
+        await answer(interaction, await discoverApplication(dir, interaction, current.nonce, formKind, true));
+      } else await interaction.showModal(buildApplicationModal({ nonce: form.nonce, kind: formKind }));
       acknowledgementConfirmed = true;
     } else {
       acknowledgementStarted = true;
@@ -609,7 +649,9 @@ async function handleApplicationInteraction(interaction, options = {}) {
     // Never retry it or start a decision without confirmed acknowledgement.
     if ((acknowledgementStarted && !acknowledgementConfirmed) || interaction.replied) return true;
     const code = safeCode(error, EXTRA_CODES);
-    const wording = {
+    const wording = code === 'STATE_INVALID' && [IDS.mine, IDS.tester, IDS.creator].includes(id)
+      ? 'Your saved application reference could not be verified. No application was replaced or reset. Ask a server administrator to check it.'
+      : {
       ACTION_FORBIDDEN: 'Only server administrators can review applications.',
       ADMIN_REQUIRED: 'You no longer have current server administrator access. No new application decision was saved.',
       ADMIN_STATE_UNCERTAIN: 'Current administrator access could not be verified. No new application decision was saved. Try again from the original application.',

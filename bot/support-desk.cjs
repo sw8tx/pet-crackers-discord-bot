@@ -154,7 +154,7 @@ function overwrites(guildId, botId, userId, closed = false) {
     { id: botId, type: OverwriteType.Member, allow: BOT, deny: 0n },
     ...(userId ? [{ id: userId, type: OverwriteType.Member, allow: READ | (closed ? 0n : WRITE), deny: THREADS | (closed ? WRITE : 0n) }] : [])];
 }
-function privateChannel(channel, context, userId, closed = false) {
+function privateChannel(channel, context, userId, closed = false, readOnly = false) {
   const expected = overwrites(context.guild.id, context.botId, userId, closed);
   const actual = channel?.permissionOverwrites?.cache;
   if (!channel || channel.guildId !== context.guild.id || channel.type !== (userId ? ChannelType.GuildText : ChannelType.GuildCategory) ||
@@ -163,7 +163,9 @@ function privateChannel(channel, context, userId, closed = false) {
     const found = actual.get(item.id);
     if (!found || found.type !== item.type || found.allow?.bitfield !== item.allow || found.deny?.bitfield !== item.deny) throw problem('SUPPORT_CHANNEL_CONFLICT');
   }
-  if (![P.ViewChannel, P.ReadMessageHistory, P.SendMessages, P.ManageChannels, P.ManageRoles].every(bit => channel.permissionsFor(context.guild.members.me)?.has(bit))) throw problem('MISSING_PERMISSIONS');
+  const required = readOnly ? [P.ViewChannel, P.ReadMessageHistory]
+    : [P.ViewChannel, P.ReadMessageHistory, P.SendMessages, P.ManageChannels, P.ManageRoles];
+  if (!required.every(bit => channel.permissionsFor(context.guild.members.me)?.has(bit))) throw problem('MISSING_PERMISSIONS');
   return channel;
 }
 async function freshChannels(context, requireSource = true) {
@@ -202,9 +204,9 @@ async function ensureCategory(client, dir) {
   });
 }
 const marker = record => 'Pet Crackers support ticket ' + record.nonce + ' | opener ' + record.userId;
-function ticketChannel(channel, record, context, closed = false) {
+function ticketChannel(channel, record, context, closed = false, readOnly = false) {
   if (!channel || channel.parentId !== context.state.categoryId || channel.topic !== marker(record)) throw problem('SUPPORT_CHANNEL_CONFLICT');
-  return privateChannel(channel, context, record.userId, closed);
+  return privateChannel(channel, context, record.userId, closed, readOnly);
 }
 async function loadTicket(client, dir, record, allowClosed = false) {
   const context = await bound(client, dir);
@@ -697,19 +699,61 @@ async function navigateHistory(interaction, dir, id, action, options, acknowledg
     });
   });
 }
-async function mine(interaction, dir) {
+async function discoverTicket(interaction, dir, id) {
+  return lock(ticketLock(dir, id), async () => {
+    const context = await bound(interaction.client, dir);
+    const record = await readRecord(dir, id, context.state);
+    if (record.userId !== interaction.user.id) throw problem('STATE_INVALID');
+    if (!record.channelId || !record.messageId) return {
+      text: 'Your support ticket is saved and its private channel is still being prepared. Use My Ticket again shortly.',
+    };
+    try {
+      const [category, initial] = await Promise.all([
+        context.guild.channels.fetch(context.state.categoryId, { force: true }),
+        context.guild.channels.fetch(record.channelId, { force: true }),
+      ]);
+      if (!category || !initial) throw problem('SAVED_CHANNEL_UNAVAILABLE');
+      if (category.id !== context.state.categoryId || initial.id !== record.channelId) throw problem('SUPPORT_CHANNEL_CONFLICT');
+      privateChannel(category, context, undefined, false, true);
+      const validate = channel => {
+        if (!channel) throw problem('SAVED_CHANNEL_UNAVAILABLE');
+        if (channel.id !== record.channelId) throw problem('SUPPORT_CHANNEL_CONFLICT');
+        try { return ticketChannel(channel, record, context, record.status === 'closed', true); }
+        catch (error) {
+          if (!['closing', 'reopening'].includes(record.status) || error.code !== 'SUPPORT_CHANNEL_CONFLICT') throw error;
+          return ticketChannel(channel, record, context, true, true);
+        }
+      };
+      validate(initial);
+      await summary(initial, record, context.botId);
+      // The message read may outlive the first overwrite snapshot. A changed
+      // private channel must not be offered as a verified destination.
+      validate(await context.guild.channels.fetch(record.channelId, { force: true }));
+      const status = record.status === 'open' ? (record.workflow?.stage === 'waiting_on_member' ? 'Waiting for member' : 'Waiting for team')
+        : ({ preparing: 'Preparing your private channel', closing: 'Closing', closed: 'Closed', reopening: 'Reopening' })[record.status];
+      const archiveHelp = record.status !== 'closed' ? '' : (record.workflow?.history.length || 0) >= SUPPORT_HISTORY_LIMIT - 1
+        ? '\nThis archive has reached its activity limit. Ticket History remains available; open a new support ticket for further help.'
+        : '\nUse Reopen in the ticket to continue, provided you have no other active support ticket.';
+      return { text: '**Your support ticket**\nArea: ' + AREAS[record.kind].label + '\nStatus: ' + status + archiveHelp,
+        channelId: record.channelId, active: record.status !== 'closed' };
+    } catch (error) {
+      const code = safeCode(error, EXTRA_CODES);
+      const text = code === 'SAVED_CHANNEL_UNAVAILABLE' || Number(error?.code) === 10003
+        ? 'Your saved support channel is no longer available. Your ticket record is preserved. Ask a server administrator to check it.'
+        : code === 'MESSAGE_UNAVAILABLE' ? 'The original support ticket message is no longer available. Your ticket record is preserved. Ask a server administrator to check it.'
+          : ['SUPPORT_CHANNEL_CONFLICT', 'MESSAGE_CONFLICT'].includes(code)
+            ? 'Your ticket’s original private channel or message has changed and could not be verified. Your record is preserved. Ask a server administrator to check its privacy and original message.'
+            : 'Your saved support ticket could not be checked right now. No ticket was changed. Try My Ticket again shortly, or ask a server administrator for help.';
+      return { text };
+    }
+  });
+}
+async function mine(interaction, dir, alreadyActive = false) {
   const context = await bound(interaction.client, dir); publicSource(interaction, context);
   const id = context.state.active[interaction.user.id] || context.state.latest[interaction.user.id];
   if (!id) { await answer(interaction, 'You have not opened a support ticket yet. Choose an area from the Support Desk menu.'); return; }
-  const record = await readRecord(dir, id, context.state);
-  if (record.userId !== interaction.user.id) throw problem('STATE_INVALID');
-  const status = record.status === 'open' ? (record.workflow?.stage === 'waiting_on_member' ? 'Waiting for member' : 'Waiting for team')
-    : ({ preparing: 'Preparing your private channel', closing: 'Closing', closed: 'Closed', reopening: 'Reopening' })[record.status];
-  const archiveHelp = record.status !== 'closed' ? '' : (record.workflow?.history.length || 0) >= SUPPORT_HISTORY_LIMIT - 1
-    ? '\nThis archive has reached its activity limit. Ticket History remains available; open a new support ticket for further help.'
-    : '\nUse Reopen in the ticket to continue, provided you have no other active support ticket.';
-  await answer(interaction, '**Your support ticket**\nArea: ' + AREAS[record.kind].label + '\nStatus: ' + status
-    + archiveHelp, record.channelId);
+  const result = await discoverTicket(interaction, dir, id);
+  await answer(interaction, (alreadyActive && result.active ? 'You already have an active support ticket.\n\n' : '') + result.text, result.channelId);
 }
 function route(interaction) {
   const id = interaction?.customId;
@@ -739,8 +783,11 @@ async function handleSupportInteraction(interaction, options = {}) {
     if (selected.action === 'select') {
       const { form, current } = await openForm(interaction, dir, options);
       acknowledgementStarted = true;
-      if (current) await answer(interaction, 'You already have an active support ticket. Continue there so the team has the full context.', current.channelId);
-      else await interaction.showModal(buildSupportModal(form));
+      if (current) {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        acknowledgementConfirmed = true;
+        await mine(interaction, dir, true);
+      } else await interaction.showModal(buildSupportModal(form));
       acknowledgementConfirmed = true;
       return true;
     }
@@ -782,7 +829,9 @@ async function handleSupportInteraction(interaction, options = {}) {
     // second initial response or mutate a ticket without confirmed ACK.
     if ((acknowledgementStarted && !acknowledgementConfirmed) || interaction.replied) return true;
     const code = safeCode(error, EXTRA_CODES);
-    const wording = code === 'SUPPORT_LIMIT' ? 'Only one support ticket can be active per person. Use My Ticket and close your current ticket before opening or reopening another.'
+    const wording = code === 'STATE_INVALID' && ['mine', 'select'].includes(selected.action)
+      ? 'Your saved support ticket reference could not be verified. No ticket was replaced or reset. Ask a server administrator to check it.'
+      : code === 'SUPPORT_LIMIT' ? 'Only one support ticket can be active per person. Use My Ticket and close your current ticket before opening or reopening another.'
       : code === 'SUPPORT_CAPACITY' ? 'The Support Desk has reached its current capacity. Existing tickets are preserved. Please ask a server administrator for help.'
       : code === 'SUPPORT_FORBIDDEN' ? 'Only the ticket opener or an administrator can close or reopen it. Claim controls are for administrators.'
       : code === 'ADMIN_REQUIRED' ? 'Current server administrator access is required for this action. Only the ticket opener or current administrators can access a private ticket.'

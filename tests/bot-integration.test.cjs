@@ -6,7 +6,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
-const { Events, GatewayIntentBits, ActivityType } = require('../bot/node_modules/discord.js');
+const { Events, GatewayIntentBits, ActivityType, Status } = require('../bot/node_modules/discord.js');
+const { isGatewayReady } = require('../bot/gateway-state.cjs');
 
 // Execute the actual entry point in a fresh process-shaped VM. Only external
 // modules, timers and process I/O are replaced; its real event handlers run.
@@ -45,6 +46,7 @@ function harness(overrides = {}) {
     constructor(options) {
       super(); this.options = options; this.ready = false; client = this;
       this.user = { id: '300000000000000001', tag: 'SyntheticBot#0000' }; this.guilds = { cache: new Map([['100000000000000001', {}]]) };
+      this.ws = { shards: new Map([[0, { id: 0, status: Status.Ready }]]) };
     }
     isReady() { return this.ready; }
     async login(token) { assert.equal(token, process.env.DISCORD_BOT_TOKEN); trace.push({ event: 'login' }); }
@@ -68,6 +70,7 @@ function harness(overrides = {}) {
     require(id) {
       if (id === 'discord.js') return { Client, Events, GatewayIntentBits, ActivityType };
       if (id === 'node:perf_hooks') return { performance: { now: () => clock.monotonic } };
+      if (id === './gateway-state.cjs') return { isGatewayReady };
       if (modules[id]) return modules[id];
       throw new Error('Unmocked entrypoint dependency: ' + id);
     },
@@ -272,4 +275,49 @@ test('safe error-log throttling recovers with elapsed time even when wall-clock 
   env.client.emit(Events.MessageCreate, { id: '400000000000000002' }); await flush();
   assert.equal(env.logs.filter(value => value.includes('XP-Verarbeitung')).length, 2);
   assert.ok(env.logs.every(value => !value.includes('private-error')));
+});
+
+test('partial shard ready or resume events cannot postpone the watchdog while the whole client remains unready', async () => {
+  for (const event of [Events.ShardReady, Events.ShardResume]) {
+    const env = harness();
+    env.clock.monotonic = 120000;
+    env.client.emit(event);
+    env.firePeriod(15000);
+    env.clock.monotonic = 180001;
+    env.client.emit(event);
+    env.firePeriod(15000);
+    await flush();
+    assert.deepEqual(env.trace.filter(item => item.event === 'exit').map(item => item.code), [1], event);
+    assert.equal(env.trace.some(item => item.type === 'bot-ready'), false, event);
+  }
+});
+
+test('the watchdog observes real recovery even if a resume notification was missed and never restarts a ready client', async () => {
+  const env = harness();
+  env.ready(); await flush();
+  env.client.ready = false;
+  env.client.emit(Events.ShardDisconnect);
+  env.clock.monotonic += 180001;
+  env.client.ready = true;
+  const readyBefore = env.trace.filter(item => item.type === 'bot-ready').length;
+  env.firePeriod(15000); await flush();
+  assert.equal(env.trace.some(item => item.event === 'exit'), false);
+  assert.equal(env.trace.filter(item => item.type === 'bot-ready').length, readyBefore + 1);
+  env.firePeriod(15000); await flush();
+  assert.equal(env.trace.filter(item => item.type === 'bot-ready').length, readyBefore + 1, 'One recovery notification, not one per tick.');
+});
+
+test('a still-initialized SDK manager and one ready shard cannot hide another reconnecting shard', async () => {
+  const env = harness();
+  env.ready(); await flush();
+  env.client.ws.shards.set(1, { id: 1, status: Status.Connecting });
+  assert.equal(env.client.isReady(), true, 'The pinned SDK manager can remain initialized during a reconnect.');
+  env.client.emit(Events.ShardReconnecting, 1);
+  env.clock.monotonic = 179999;
+  env.client.emit(Events.ShardReady, 0);
+  env.firePeriod(15000);
+  env.clock.monotonic = 180001;
+  env.firePeriod(15000); await flush();
+  assert.deepEqual(env.trace.filter(item => item.event === 'exit').map(item => item.code), [1]);
+  assert.equal(env.trace.filter(item => item.type === 'bot-ready').length, 1, 'Only the original full connection was ready.');
 });

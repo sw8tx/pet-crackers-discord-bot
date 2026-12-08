@@ -101,11 +101,12 @@ function validateState(state, context) {
     if (!snowflake(id) || id === state.botId || !object(member) || !integer(member.xp, MAX_XP) ||
         (member.lastMessageId !== null && !snowflake(member.lastMessageId)) || !integer(member.lastAwardAt) ||
         !Array.isArray(member.ownedRoleIds) || member.ownedRoleIds.length > MILESTONES.length ||
-        member.ownedRoleIds.some(roleId => !snowflake(roleId)) || new Set(member.ownedRoleIds).size !== member.ownedRoleIds.length ||
+        member.ownedRoleIds.some(roleId => !snowflake(roleId) || roleId === state.guildId) || new Set(member.ownedRoleIds).size !== member.ownedRoleIds.length ||
         typeof member.roleWork !== 'boolean' || !integer(member.nextRoleRetryAt) || !integer(member.roleFailures, 8)) throw problem('STATE_INVALID');
     if (member.roleAttempt !== null && (!object(member.roleAttempt) ||
         !['add', 'remove'].includes(member.roleAttempt.kind) || !snowflake(member.roleAttempt.roleId) ||
-        !integer(member.roleAttempt.issuedAt) || !member.roleWork)) throw problem('STATE_INVALID');
+        member.roleAttempt.roleId === state.guildId || !integer(member.roleAttempt.issuedAt) || !member.roleWork ||
+        (member.roleAttempt.kind === 'remove') !== member.ownedRoleIds.includes(member.roleAttempt.roleId))) throw problem('STATE_INVALID');
   }
   return state;
 }
@@ -117,6 +118,7 @@ async function getState(dir, context, timestamp, create = false) {
   const saved = await readJson(filename(dir), STATE_LIMIT);
   if (saved !== null) return validateState(saved, context);
   if (!create) throw problem('LAYOUT_PENDING');
+  await assertFreshInstall(context);
   const state = newState(context, timestamp);
   await saveState(dir, state);
   return state;
@@ -173,6 +175,23 @@ function commandSignature(command) {
 function commandBelongs(command, context) {
   return command && snowflake(command.id) && command.applicationId === context.botId && command.guildId === context.guild.id;
 }
+async function assertFreshInstall(context) {
+  const commands = await context.guild.commands.fetch();
+  if (!commands || typeof commands.entries !== 'function' || typeof commands.values !== 'function') throw problem('COMMAND_STATE_UNCERTAIN');
+  for (const [id, command] of commands.entries()) {
+    if (!snowflake(id) || command?.id !== id || !commandBelongs(command, context) ||
+        typeof command.name !== 'string' || !command.name.length) throw problem('COMMAND_STATE_UNCERTAIN');
+  }
+  // A surviving owned command is evidence that this feature was installed.
+  // Missing XP cannot be reconstructed as an empty index from command names.
+  for (const spec of COMMANDS) {
+    const matches = [...commands.values()].filter(command => command?.name === spec.name);
+    if (!matches.length) continue;
+    if (matches.length === 1 && commandBelongs(matches[0], context) &&
+        commandSignature(matches[0]) === commandSignature(spec)) throw problem('STATE_INVALID');
+    throw problem('COMMAND_NAME_CONFLICT');
+  }
+}
 async function reconcileCommands(dir, state, context) {
   const commands = await context.guild.commands.fetch();
   if (!commands || typeof commands.values !== 'function') throw problem('COMMAND_STATE_UNCERTAIN');
@@ -206,7 +225,7 @@ async function reconcileCommands(dir, state, context) {
   }
 }
 
-async function roleContext(dir, context) {
+async function readRoleBindings(dir, context) {
   const state = await readJson(path.join(dir, 'level-roles.json'), 32768);
   if (!state) throw problem('LEVEL_ROLES_PENDING');
   if (state.schema !== 1 || state.version !== LEVEL_ROLES_VERSION || !snowflake(state.guildId) || !object(state.roleIds) ||
@@ -216,6 +235,27 @@ async function roleContext(dir, context) {
   if (Object.keys(state.roleIds).length !== MILESTONES.length) throw problem('LEVEL_ROLES_PENDING');
   const ids = Object.values(state.roleIds);
   if (ids.some(id => !snowflake(id) || id === context.guild.id) || new Set(ids).size !== ids.length) throw problem('STATE_INVALID');
+  return state.roleIds;
+}
+function validatePendingRoleAttempt(record, roleIds) {
+  if (!record.roleAttempt) return;
+  const roleLevel = Object.entries(roleIds).find(([, id]) => id === record.roleAttempt.roleId)?.[0];
+  const earned = milestoneForLevel(levelForXp(record.xp));
+  // XP never decreases. An interrupted grant may belong to an older earned
+  // milestone, but can never justify a future reward. A removal always targets
+  // a lower role already owned by this module, never a manual or current role.
+  if (roleLevel === undefined || earned === null || Number(roleLevel) > earned ||
+      (record.roleAttempt.kind === 'remove' && Number(roleLevel) >= earned)) throw problem('STATE_INVALID');
+}
+async function validateSavedRoleAttempts(dir, context, state) {
+  const pending = Object.values(state.members).filter(member => member.roleAttempt);
+  if (!pending.length) return;
+  const roleIds = await readRoleBindings(dir, context);
+  for (const record of pending) validatePendingRoleAttempt(record, roleIds);
+}
+async function roleContext(dir, context) {
+  const roleIds = await readRoleBindings(dir, context);
+  const ids = Object.values(roleIds);
   const roles = await context.guild.roles.fetch();
   if (!roles || typeof roles.values !== 'function' || !roles.has(context.guild.id)) throw problem('ROLE_STATE_UNCERTAIN');
   const byId = new Map();
@@ -227,7 +267,7 @@ async function roleContext(dir, context) {
   const me = await context.guild.members.fetchMe({ force: true });
   if (!me || me.id !== context.botId || !me.permissions?.has(P.ManageRoles)) throw problem('MISSING_PERMISSIONS');
   for (const spec of LEVEL_ROLES) {
-    const role = byId.get(state.roleIds[String(spec.level)]);
+    const role = byId.get(roleIds[String(spec.level)]);
     if (!role) throw problem('SAVED_ROLE_UNAVAILABLE');
     const sameName = [...byId.values()].filter(candidate => candidate.name === spec.name);
     if (sameName.length !== 1 || sameName[0].id !== role.id || role.name !== spec.name ||
@@ -235,7 +275,7 @@ async function roleContext(dir, context) {
     if (typeof me.roles?.highest?.comparePositionTo !== 'function' || me.roles.highest.comparePositionTo(role) <= 0) throw problem('ROLE_HIERARCHY');
   }
   await assertRoleChannelSafety(context.guild, ids, [context.layout.channelIds.general, context.layout.channelIds.media].filter(snowflake));
-  return { ...context, me, roleIds: state.roleIds, byId };
+  return { ...context, me, roleIds, byId };
 }
 function desiredRole(member, roles) {
   const milestone = milestoneForLevel(levelForXp(member.xp));
@@ -245,6 +285,7 @@ async function reconcileMember(dir, state, roles, userId, timestamp) {
   const record = state.members[userId];
   const knownIds = new Set(Object.values(roles.roleIds));
   if (record.ownedRoleIds.some(id => !knownIds.has(id)) || (record.roleAttempt && !knownIds.has(record.roleAttempt.roleId))) throw problem('ROLE_STATE_UNCERTAIN');
+  validatePendingRoleAttempt(record, roles.roleIds);
   const member = await roles.guild.members.fetch({ user: userId, force: true, cache: false });
   if (!member || member.id !== userId || member.user?.bot || member.guild?.id !== roles.guild.id ||
       !member.roles?.cache || typeof member.roles.cache.has !== 'function') throw problem('MEMBER_UNAVAILABLE');
@@ -275,7 +316,7 @@ async function reconcileMember(dir, state, roles, userId, timestamp) {
     try { await member.roles[kind](roleId, 'Pet Crackers earned community level'); }
     catch (error) {
       // A definitive rejection cannot establish ownership on a later manual add.
-      if ([400, 401, 403, 404].includes(Number(error?.status))) {
+      if ([400, 401, 403, 404, 405, 413, 415, 422, 429].includes(Number(error?.status))) {
         record.roleAttempt = null;
         await saveState(dir, state);
       }
@@ -326,6 +367,7 @@ async function provisionLeveling(client, options = {}) {
       const context = await loadLayout(client, dir);
       result.guildId = context.guild.id;
       const state = await getState(dir, context, timestamp, true);
+      await validateSavedRoleAttempts(dir, context, state);
       await reconcileCommands(dir, state, context);
       const pending = Object.entries(state.members).filter(([, member]) => member.roleWork);
       const due = pending.filter(([, member]) => member.nextRoleRetryAt <= timestamp)
@@ -364,6 +406,7 @@ async function handleXpMessage(message, options = {}) {
       if (context.guild.id !== message.guildId ||
           ![context.layout.channelIds.general, context.layout.channelIds.media].includes(message.channelId)) { result = false; return; }
       const state = await getState(dir, context, timestamp);
+      await validateSavedRoleAttempts(dir, context, state);
       if (createdAt < state.activatedAt || message.author.id === state.botId) { result = false; return; }
       const record = state.members[message.author.id] || blankMember();
       if (record.lastMessageId && BigInt(message.id) <= BigInt(record.lastMessageId)) { result = false; return; }

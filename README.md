@@ -2,7 +2,19 @@
 
 Status: **🐾 Playing Pet Crackers**
 
-Dieses neue Projekt verbindet den Bot mit einem automatischen Updater. Der Discord-Token wird einmal auf deinem Windows-PC hinterlegt und bleibt bei Code-Updates erhalten. Für Updates ist kein GitHub-Token erforderlich.
+Dieses Projekt verbindet den Bot mit einem automatischen Updater. Der Discord-Token wird einmal auf deinem Windows-PC hinterlegt und bleibt bei Code-Updates erhalten. Für Updates ist kein GitHub-Token erforderlich.
+
+## Sichere Rollen und überprüfte Ticket-Verweise · 2026.12.08.2
+
+- **Rollenwahl:** Eine bestätigte Auswahl wird zusammen mit ihrem Formular-Kennzeichen gespeichert. Verlorene API-Antworten oder ein Neustart machen das alte Menü nicht erneut verwendbar. Für eine weitere Änderung öffnest du **Choose Roles** neu; alte Menüs aus der vorherigen Version bitten einmalig darum.
+- **Level-Rollen:** Beschädigte gespeicherte Aktionen können weder eine noch nicht verdiente Rolle vergeben noch eine manuell gehaltene Rolle entfernen. Ein fehlender XP-Index bei vorhandenen Rang-Befehlen wird als Fehler behandelt. Unklare Antworten auf eine Rollenerstellung führen zu keiner blinden zweiten Erstellung.
+- **My Ticket / My Applications / My Report:** Die Rückverweise prüfen den privaten Kanal, seine Kategorie, Berechtigungen und ursprüngliche Bot-Nachricht. Gelöschte oder veränderte Ziele liefern eine passende Erklärung. Vorhandene Daten und Anhänge werden dabei nicht geändert.
+- **Geschlossene Bug Reports:** **My Report** findet nach dem Schließen auch den zuletzt verwendeten archivierten Report; ein aktiver Report hat Vorrang. Die begrenzte Liste zuletzt verwendeter Reports betrifft nur diese Navigation, nicht die Aufbewahrung der Reports oder Dateien.
+- **Verbindung und Diagnose:** Die Überwachung prüft die tatsächlichen Discord-Verbindungen zusätzlich zum allgemeinen Initialisierungsstatus der Bibliothek. Teilweise Wiederverbindungen verschieben den Neustart-Wächter nicht unbegrenzt, und **/server-status** zeigt eine wiederverbindende Instanz nicht fälschlich als verbunden.
+- **Öffentliche Panels:** Nach langsamen Nachrichtenabfragen wird der Zielkanal erneut geprüft. Ein inzwischen privater, gelöschter oder anders zugeordneter Kanal wird nicht als gültiges Ziel zum Posten oder Aktualisieren behandelt.
+- **Server Guide:** Beschreibt die vorhandenen Buttons für Regeln, Rollen, Profil, Support, Bug Reports und Bewerbungen genauer. Fehlermeldungen nennen die jeweilige Ansicht und den passenden nächsten Schritt.
+
+Die Änderungen verwenden den vorhandenen Updater und gespeicherten Token. Das Spiel bleibt **Coming Soon**, das transparente Rules-Banner bleibt erhalten.
 
 ## Mitgliederprofil und verlässliche Schutzfälle · 2026.12.08.1
 

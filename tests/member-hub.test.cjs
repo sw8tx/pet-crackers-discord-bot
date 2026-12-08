@@ -407,6 +407,149 @@ test('lost single-role PUT and DELETE responses recover the persisted desired se
   }
 });
 
+test('a recovered lost role response cannot reuse the same picker nonce with a newer interaction and different choices', async t => {
+  for (const kind of ['add', 'remove']) {
+    const env = await environment(t); await run(env);
+    if (kind === 'remove') await select(env, ['pc']);
+    const form = await picker(env);
+    env.loseMutation = kind;
+    const wanted = kind === 'add' ? ['pc'] : [];
+    await handle(env, interaction(env, form.customId, { message: form.message, values: wanted }));
+    const pending = await readState(env);
+    assert.ok(pending.members[USER].pending);
+    const formFile = path.join(env.dataDir, 'member-hub', 'forms', USER + '.json');
+    assert.equal(JSON.parse(await fs.readFile(formFile, 'utf8')).usedAt, null);
+    env.clock = pending.members[USER].retryAt;
+    await run(env);
+    assert.equal((await readState(env)).members[USER].pending, null);
+    const mutations = env.mutations.length;
+    const replay = interaction(env, form.customId, { message: form.message, values: ['mobile'] });
+    await handle(env, replay);
+    assert.equal(env.mutations.length, mutations, 'A newer interaction must not reuse an already accepted picker.');
+    assert.deepEqual((await readState(env)).members[USER].selection, wanted);
+    assert.match(content(replay.calls.at(-1).payload), /already handled|already used/i);
+  }
+});
+
+test('lost final form consumption cannot replay a completed choice or undo later manual membership and rules acknowledgement', async t => {
+  const env = await environment(t); await run(env);
+  const form = await picker(env);
+  const formFile = path.join(env.dataDir, 'member-hub', 'forms', USER + '.json');
+  const rename = fs.rename;
+  let lost = false;
+  const failure = t.mock.method(fs, 'rename', async (source, destination) => {
+    if (!lost && destination === formFile && JSON.parse(await fs.readFile(source, 'utf8')).usedAt !== null) {
+      lost = true; throw Object.assign(new Error('Lost form consumption write'), { code: 'EIO' });
+    }
+    return rename(source, destination);
+  });
+  await handle(env, interaction(env, form.customId, { message: form.message, values: ['pc'] }));
+  failure.mock.restore();
+  assert.equal(lost, true);
+  const saved = await readState(env);
+  assert.equal(saved.members[USER].pending, null);
+  assert.deepEqual(saved.members[USER].selection, ['pc']);
+  assert.equal(JSON.parse(await fs.readFile(formFile, 'utf8')).usedAt, null);
+  env.members.get(USER).add(saved.roleIds.console);
+  await handle(env, interaction(env, IDS.rules));
+  const mutations = env.mutations.length;
+  await handle(env, interaction(env, form.customId, { message: form.message, values: ['mobile'] }));
+  assert.equal(env.mutations.length, mutations);
+  const after = await readState(env);
+  assert.deepEqual(after.members[USER].selection, ['pc']);
+  assert.equal(after.members[USER].rulesReadAt, TIME);
+  assert.ok(env.members.get(USER).has(saved.roleIds.console), 'A replay must not remove a later manual role.');
+  assert.ok(env.members.get(USER).has(saved.roleIds.member));
+  await select(env, ['mobile']);
+  assert.deepEqual((await readState(env)).members[USER].selection, ['mobile'], 'A newly opened picker still permits an explicit new choice.');
+});
+
+test('accepted picker consumption is durable before role I/O and recovery cannot clobber a newer picker', async t => {
+  const env = await environment(t); await run(env);
+  const original = await picker(env);
+  const acceptedNonce = original.customId.slice(IDS.select.length);
+  let release; let entered;
+  const started = new Promise(resolve => { entered = resolve; });
+  const waiting = new Promise(resolve => { release = resolve; });
+  env.loseMutation = 'add';
+  env.beforeRoleMutation = async () => {
+    const saved = await readState(env);
+    assert.equal(saved.members[USER].consumedFormNonce, acceptedNonce);
+    assert.deepEqual(saved.members[USER].pending.selection, ['pc']);
+    entered(); await waiting;
+  };
+  const first = interaction(env, original.customId, { message: original.message, values: ['pc'] });
+  const accepting = handle(env, first);
+  await started;
+  const duplicate = interaction(env, original.customId, { message: original.message, values: ['console'] });
+  const replaying = handle(env, duplicate);
+  const newer = picker(env);
+  assert.equal(duplicate.deferred, true, 'A queued choice is acknowledged before the older role write completes.');
+  release();
+  await Promise.all([accepting, replaying]);
+  env.beforeRoleMutation = null;
+  const latest = await newer;
+  const formFile = path.join(env.dataDir, 'member-hub', 'forms', USER + '.json');
+  const formBefore = await fs.readFile(formFile, 'utf8');
+  assert.equal(JSON.parse(formBefore).nonce, latest.customId.slice(IDS.select.length));
+  assert.equal(JSON.parse(formBefore).usedAt, null);
+  assert.equal((await readState(env)).members[USER].consumedFormNonce, acceptedNonce);
+  assert.deepEqual((await readState(env)).members[USER].pending.selection, ['pc']);
+  assert.match(content(duplicate.calls.at(-1).payload), /already handled/);
+  env.clock = (await readState(env)).members[USER].retryAt;
+  await run(env);
+  assert.equal(await fs.readFile(formFile, 'utf8'), formBefore, 'Old recovery must not consume or overwrite the fresh menu.');
+  assert.equal(env.mutations.length, 1);
+  await handle(env, interaction(env, latest.customId, { message: latest.message, values: ['mobile'] }));
+  const after = (await readState(env)).members[USER];
+  assert.deepEqual(after.selection, ['mobile']);
+  assert.equal(after.consumedFormNonce, latest.customId.slice(IDS.select.length));
+});
+
+test('legacy picker forms reopen safely while already accepted legacy role intent still recovers', async t => {
+  for (const pending of [false, true]) {
+    const env = await environment(t); await run(env);
+    const old = await picker(env);
+    if (pending) {
+      env.loseMutation = 'add';
+      await handle(env, interaction(env, old.customId, { message: old.message, values: ['pc'] }));
+      const saved = await readState(env);
+      delete saved.members[USER].consumedFormNonce;
+      await fs.writeFile(statePath(env), JSON.stringify(saved));
+      env.clock = saved.members[USER].retryAt;
+    }
+    const formFile = path.join(env.dataDir, 'member-hub', 'forms', USER + '.json');
+    const legacy = JSON.parse(await fs.readFile(formFile, 'utf8')); legacy.schema = 1;
+    await fs.writeFile(formFile, JSON.stringify(legacy));
+    await run(env);
+    if (pending) {
+      assert.equal((await readState(env)).members[USER].pending, null);
+      assert.deepEqual((await readState(env)).members[USER].selection, ['pc']);
+    }
+    const before = env.mutations.length;
+    const replay = interaction(env, old.customId, { message: old.message, values: ['mobile'] });
+    await handle(env, replay);
+    assert.equal(env.mutations.length, before);
+    assert.match(content(replay.calls.at(-1).payload), /Open \*\*Choose Roles\*\* again/);
+    await select(env, ['mobile']);
+    assert.deepEqual((await readState(env)).members[USER].selection, ['mobile']);
+  }
+});
+
+test('corrupt consumed picker evidence fails closed without resetting preferences or changing roles', async t => {
+  for (const broken of ['not-a-nonce', null, 1, {}]) {
+    const env = await environment(t); await run(env); await select(env, ['pc']);
+    const saved = await readState(env); saved.members[USER].consumedFormNonce = broken;
+    const bytes = JSON.stringify(saved); await fs.writeFile(statePath(env), bytes);
+    const mutations = env.mutations.length;
+    assert.equal((await run(env)).code, 'STATE_INVALID');
+    const opening = interaction(env, IDS.roles); await handle(env, opening);
+    assert.match(content(opening.calls.at(-1).payload), /role picker could not be opened/);
+    assert.equal(env.mutations.length, mutations);
+    assert.equal(await fs.readFile(statePath(env), 'utf8'), bytes);
+  }
+});
+
 test('a deleted public hub does not block a previously consented role-change retry or recreate the panel', async t => {
   const env = await environment(t);
   await run(env);
@@ -688,5 +831,25 @@ test('profile ACK precedes slow role reads and uncertain acknowledgements or for
   await handle(env, foreign);
   assert.match(content(foreign.calls.at(-1).payload), /current welcome panel/);
   assert.doesNotMatch(content(foreign.calls.at(-1).payload), /105 XP/); assert.equal(env.fetches, fetches);
+  assert.deepEqual(env.mutations, []);
+});
+
+test('guide and icon failures describe read-only pages and a stale rules action points back to the actual rules control', async t => {
+  const env = await environment(t); await run(env);
+  const goodState = await fs.readFile(statePath(env), 'utf8');
+  await fs.writeFile(statePath(env), '{broken');
+  for (const [id, title] of [[IDS.guide, 'Server Guide'], [IDS.icons, 'Icon Pack'], [IDS.profile, 'Community Profile']]) {
+    const opened = interaction(env, id); await handle(env, opened);
+    const text = content(opened.calls.at(-1).payload);
+    assert.ok(text.includes(title));
+    assert.match(text, /could not be loaded/);
+    assert.doesNotMatch(text, /profile change|Saved changes|retried automatically|Choose Roles/);
+  }
+  await fs.writeFile(statePath(env), goodState);
+  const staleRules = interaction(env, IDS.rules, { message: { ...env.channel.messages.cache.first(), author: { id: OTHER } } });
+  await handle(env, staleRules);
+  const text = content(staleRules.calls.at(-1).payload);
+  assert.match(text, /Server Rules/); assert.match(text, /I've Read the Rules/);
+  assert.doesNotMatch(text, /Choose Roles|Saved changes|retried automatically/);
   assert.deepEqual(env.mutations, []);
 });

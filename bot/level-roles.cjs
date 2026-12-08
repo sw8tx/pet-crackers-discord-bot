@@ -20,7 +20,7 @@ const LEVEL_KEYS = new Set(LEVEL_ROLES.map(spec => String(spec.level)));
 const SAFE_CODES = new Set([
   'STATE_INVALID', 'STATE_WRITE_FAILED', 'LAYOUT_PENDING', 'GUILD_BINDING_CONFLICT',
   'SAVED_GUILD_UNAVAILABLE', 'MISSING_PERMISSIONS', 'SAVED_ROLE_UNAVAILABLE',
-  'ROLE_NAME_CONFLICT', 'ROLE_STATE_UNCERTAIN', 'ROLE_CAPACITY',
+  'ROLE_NAME_CONFLICT', 'ROLE_STATE_UNCERTAIN', 'ROLE_CAPACITY', 'ROLE_CREATE_UNCERTAIN',
   'DISCORD_PERMISSION_DENIED', 'LEVEL_ROLES_RATE_LIMITED', 'LEVEL_ROLES_RETRY_PENDING',
 ]);
 
@@ -82,6 +82,8 @@ function validateState(state) {
     ids.add(id);
   }
   if (state.completedVersion && ids.size !== LEVEL_ROLES.length) throw problem('STATE_INVALID');
+  if (state.pendingCreate !== undefined && state.pendingCreate !== null &&
+      (!LEVEL_KEYS.has(state.pendingCreate) || state.roleIds[state.pendingCreate] || state.completedVersion)) throw problem('STATE_INVALID');
   return state;
 }
 
@@ -164,10 +166,10 @@ async function provisionLevelRoles(client, options = {}) {
       result.alreadyComplete = true;
       return result;
     }
-    const me = guild.members.me || await guild.members.fetchMe();
+    let me = await guild.members.fetchMe({ force: true });
     if (!me?.permissions?.has(P.ManageRoles)) throw problem('MISSING_PERMISSIONS');
     if (!state) {
-      state = { schema: 1, version: LEVEL_ROLES_VERSION, guildId: guild.id, roleIds: {}, completedVersion: null };
+      state = { schema: 1, version: LEVEL_ROLES_VERSION, guildId: guild.id, roleIds: {}, completedVersion: null, pendingCreate: null };
     }
     const save = async () => {
       state.updatedAt = new Date().toISOString();
@@ -180,17 +182,34 @@ async function provisionLevelRoles(client, options = {}) {
       // saved IDs and names again if another administrator changed the guild.
       const roles = await fetchRoles(guild);
       const existing = preflight(roles, state);
+      // No response, or no role visible yet, does not prove the POST failed.
+      // Reconcile a pending name from the authoritative list before any new
+      // creation. Never turn an uncertain absence into a repeated POST.
+      if (state.pendingCreate && !existing.has(Number(state.pendingCreate))) throw problem('ROLE_CREATE_UNCERTAIN');
       for (const [level, role] of existing) state.roleIds[level] = role.id;
+      if (state.pendingCreate) state.pendingCreate = null;
       result.reused = existing.size - result.created;
       // Bind the guild and every recovered ID before the first/next mutation.
       await save();
       const next = [...LEVEL_ROLES].reverse().find(spec => !existing.has(spec.level));
       if (!next) break;
-      if (!me.permissions.has(P.ManageRoles)) throw problem('MISSING_PERMISSIONS');
-      const role = await guild.roles.create({
-        name: next.name, colors: { primaryColor: next.color }, permissions: 0n,
-        mentionable: false, hoist: false, reason: 'Requested Pet Crackers level roles',
-      });
+      me = await guild.members.fetchMe({ force: true });
+      if (!me?.permissions?.has(P.ManageRoles)) throw problem('MISSING_PERMISSIONS');
+      state.pendingCreate = String(next.level);
+      await save();
+      let role;
+      try {
+        role = await guild.roles.create({
+          name: next.name, colors: { primaryColor: next.color }, permissions: 0n,
+          mentionable: false, hoist: false, reason: 'Requested Pet Crackers level roles',
+        });
+      } catch (error) {
+        if ([400, 401, 403, 404, 405, 413, 415, 422, 429].includes(Number(error?.status))) {
+          state.pendingCreate = null;
+          await save();
+        }
+        throw error;
+      }
       if (!role || !isSnowflake(role.id) || role.name !== next.name || roles.has(role.id) ||
           !safeRole(role, guild.id) || role.hoist !== false || role.mentionable !== false ||
           (role.guild?.id !== undefined && role.guild.id !== guild.id) ||
@@ -198,6 +217,7 @@ async function provisionLevelRoles(client, options = {}) {
       // No explicit position is sent. Creating highest levels first uses
       // Discord's default bottom placement without reordering existing roles.
       state.roleIds[next.level] = role.id;
+      state.pendingCreate = null;
       result.created++;
       await save();
     }

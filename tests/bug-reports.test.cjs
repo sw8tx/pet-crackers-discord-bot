@@ -482,7 +482,7 @@ test('an inconsistent active-user binding never reveals another member’s priva
     const click = interaction(env, 'pc:bugs:' + action, { user: { id: OTHER_USER_ID } });
     await handle(env, click);
     assert.equal(JSON.stringify(click.calls).includes('<#' + report.channelId + '>'), false);
-    assert.ok(JSON.stringify(click.calls).includes('could not be completed'));
+    assert.ok(JSON.stringify(click.calls).includes('could not be verified'));
     assert.equal(click.calls.some(call => call.method === 'modal'), false);
   }
   assert.equal(env.guild.mutations.length, before);
@@ -1338,5 +1338,196 @@ test('already durable staff close and reopen transitions recover after reviewer 
     const events = saved.workflow.history.filter(event => event.kind === (action === 'close' ? 'closed' : 'reopened') && event.actorId === OTHER_USER_ID);
     assert.equal(events.length, 1);
     assert.equal(env.guild.authorityReads.length, reads);
+  }
+});
+
+test('My Report returns the verified most recent closed archive across restart and gives priority to a new active report', async t => {
+  const env = await prepared(t); const first = await openTicket(env);
+  await handle(env, ticketInteraction(env, first, 'close'));
+  let state = await readState(env);
+  assert.equal(state.active[USER_ID], undefined);
+  assert.equal(state.latest[USER_ID].nonce, first.nonce);
+  env.client = makeClient([env.guild]);
+  env.guild.members.me.permissions.remove(P.ManageRoles);
+  const before = env.guild.mutations.length;
+  const originalRecord = await fs.readFile(path.join(env.dataDir, 'bug-reports', 'reports', first.nonce + '.json'), 'utf8');
+  let writes = 0;
+  const write = t.mock.method(fs, 'writeFile', async () => { writes++; throw new Error('Discovery must not write.'); });
+  const closed = interaction(env, 'pc:bugs:mine'); env.guild.ioGuard = () => assert.equal(closed.deferred, true);
+  await handle(env, closed);
+  const text = closed.calls.map(call => messageText(call.payload)).join('\n');
+  assert.match(text, /most recent bug report is closed/);
+  assert.match(text, /Reopen Report/);
+  assert.match(text, new RegExp(first.channelId));
+  assert.equal(writes, 0); assert.equal(env.guild.mutations.length, before);
+  assert.equal(await fs.readFile(path.join(env.dataDir, 'bug-reports', 'reports', first.nonce + '.json'), 'utf8'), originalRecord);
+  write.mock.restore(); env.guild.ioGuard = null; env.guild.members.me.permissions.add(P.ManageRoles);
+  const second = await openTicket(env);
+  const active = interaction(env, 'pc:bugs:mine'); await handle(env, active);
+  const activeText = active.calls.map(call => messageText(call.payload)).join('\n');
+  assert.match(activeText, new RegExp(second.channelId));
+  assert.doesNotMatch(activeText, new RegExp(first.channelId));
+});
+
+test('My Report withholds deleted or changed private destinations and summary ownership without mutating saved evidence', async t => {
+  for (const change of ['channel', 'category', 'summary', 'privacy', 'topic', 'message-owner', 'message-id', 'network']) {
+    const env = await prepared(t); const record = await openTicket(env); const state = await readState(env);
+    const channel = env.guild.channels.cache.get(record.channelId);
+    const filename = path.join(env.dataDir, 'bug-reports', 'reports', record.nonce + '.json');
+    const originalRecord = await fs.readFile(filename, 'utf8');
+    const originalIndex = await fs.readFile(path.join(env.dataDir, 'bug-reports.json'), 'utf8');
+    if (change === 'channel') env.guild.channels.cache.delete(channel.id);
+    if (change === 'category') env.guild.channels.cache.delete(state.categoryId);
+    if (change === 'summary') channel.messages.cache.clear();
+    if (change === 'privacy') channel.permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel);
+    if (change === 'topic') channel.topic = 'A different private issue';
+    if (change === 'message-owner') channel.messages.cache.get(record.messageId).author.id = OTHER_USER_ID;
+    if (change === 'message-id') {
+      const message = channel.messages.cache.get(record.messageId);
+      channel.messages.fetch = async () => ({ ...message, id: '400000000000000999' });
+    }
+    if (change === 'network') env.guild.channelFetchError = new Error('Private connection details');
+    const before = env.guild.mutations.length;
+    const click = interaction(env, 'pc:bugs:mine'); env.guild.ioGuard = () => assert.equal(click.deferred, true);
+    await handle(env, click);
+    const text = click.calls.map(call => messageText(call.payload)).join('\n');
+    assert.doesNotMatch(text, new RegExp(record.channelId), change);
+    assert.doesNotMatch(text, /Your private bug report is here|Private connection details/, change);
+    assert.match(text, /no longer available|changed and could not be verified|could not be checked/, change);
+    assert.equal(env.guild.mutations.length, before, change);
+    assert.equal(await fs.readFile(filename, 'utf8'), originalRecord);
+    assert.equal(await fs.readFile(path.join(env.dataDir, 'bug-reports.json'), 'utf8'), originalIndex);
+  }
+});
+
+test('an already-active Report a Bug lookup defers first, rechecks privacy after reading the summary and stops after an uncertain ACK', async t => {
+  const env = await prepared(t); const report = await openTicket(env); const channel = env.guild.channels.cache.get(report.channelId);
+  const fetch = channel.messages.fetch;
+  channel.messages.fetch = async query => {
+    const message = await fetch(query);
+    channel.permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel);
+    return message;
+  };
+  const click = interaction(env, 'pc:bugs:report'); env.guild.ioGuard = () => assert.equal(click.deferred, true);
+  await handle(env, click);
+  assert.deepEqual(click.calls.map(call => call.method), ['defer', 'edit']);
+  const text = click.calls.map(call => messageText(call.payload)).join('\n');
+  assert.match(text, /changed and could not be verified/);
+  assert.doesNotMatch(text, new RegExp(report.channelId));
+  let reads = 0; env.guild.ioGuard = () => { reads++; };
+  const uncertain = interaction(env, 'pc:bugs:report', { async deferReply(payload) {
+    this.calls.push({ method: 'defer-attempt', payload }); throw new Error('Lost response');
+  } });
+  await handle(env, uncertain);
+  assert.deepEqual(uncertain.calls.map(call => call.method), ['defer-attempt']);
+  assert.equal(reads, 0);
+});
+
+test('recent-report migration preserves the newest confirmed action despite equal or corrected creation times', async t => {
+  const env = await prepared(t); const first = await openTicket(env);
+  await handle(env, ticketInteraction(env, first, 'close'));
+  const second = await openTicket(env);
+  await handle(env, ticketInteraction(env, second, 'close'));
+  await handle(env, ticketInteraction(env, first, 'reopen'));
+  await handle(env, ticketInteraction(env, first, 'close'));
+  const reopened = await readReport(env, first.nonce);
+  let state = await readState(env);
+  assert.equal(state.latest[USER_ID].nonce, first.nonce);
+  assert.equal(state.latest[USER_ID].order, reopened.workflow.lastActionId);
+  delete state.latest; state.reportScanAfter = null;
+  await fs.writeFile(path.join(env.dataDir, 'bug-reports.json'), JSON.stringify(state));
+  const older = await readReport(env, second.nonce);
+  older.createdAt = new Date(env.time + 3600000).toISOString();
+  await fs.writeFile(path.join(env.dataDir, 'bug-reports', 'reports', second.nonce + '.json'), JSON.stringify(older));
+  const before = env.guild.mutations.length;
+  assert.equal((await run(env)).status, 'complete');
+  state = await readState(env);
+  assert.equal(state.latest[USER_ID].nonce, first.nonce, 'Discord action order is independent of a corrected wall clock or random filename order.');
+  assert.equal(env.guild.mutations.length, before);
+  const click = interaction(env, 'pc:bugs:mine'); await handle(env, click);
+  assert.match(click.calls.map(call => messageText(call.payload)).join('\n'), new RegExp(first.channelId));
+});
+
+test('the recent-report index enforces metadata and byte limits without deleting archives or blocking another report', async t => {
+  const env = await prepared(t); const existing = await openTicket(env);
+  const filename = path.join(env.dataDir, 'bug-reports.json');
+  const state = await readState(env);
+  const oldestUser = '500000000000000000';
+  for (let index = 0; index < 9999; index++) {
+    state.latest[String(500000000000000000n + BigInt(index))] = {
+      nonce: index.toString(16).padStart(24, '0'), order: String(100000000000000000n + BigInt(index)),
+    };
+  }
+  const encoded = JSON.stringify(state);
+  assert.ok(Buffer.byteLength(encoded) < 1024 * 1024);
+  await fs.writeFile(filename, encoded);
+  const original = await fs.readFile(path.join(env.dataDir, 'bug-reports', 'reports', existing.nonce + '.json'), 'utf8');
+  const other = await openTicket(env, { userId: OTHER_USER_ID });
+  const updated = await readState(env);
+  assert.ok(Object.keys(updated.latest).length <= 10000);
+  assert.ok(Buffer.byteLength(await fs.readFile(filename, 'utf8')) <= 1024 * 1024);
+  assert.equal(updated.latest[oldestUser], undefined);
+  assert.equal(updated.latest[USER_ID].nonce, existing.nonce, 'Active users are kept before optional inactive pointers.');
+  assert.equal(updated.active[OTHER_USER_ID], other.nonce);
+  assert.equal(await fs.readFile(path.join(env.dataDir, 'bug-reports', 'reports', existing.nonce + '.json'), 'utf8'), original);
+  assert.equal(ticketCreates(env).length, 2);
+});
+
+test('dangling, foreign and malformed recent-report pointers never reveal another report or reset the saved index', async t => {
+  for (const change of ['foreign', 'dangling', 'malformed']) {
+    const env = await prepared(t); const other = await openTicket(env, { userId: OTHER_USER_ID });
+    await handle(env, ticketInteraction(env, other, 'close', { user: { id: OTHER_USER_ID } }));
+    const state = await readState(env);
+    delete state.latest[OTHER_USER_ID];
+    state.latest[USER_ID] = change === 'malformed' ? { nonce: 'broken', order: other.channelId }
+      : { nonce: change === 'dangling' ? 'f'.repeat(24) : other.nonce, order: other.channelId };
+    const bytes = JSON.stringify(state); const filename = path.join(env.dataDir, 'bug-reports.json');
+    await fs.writeFile(filename, bytes);
+    const before = env.guild.mutations.length;
+    const click = interaction(env, 'pc:bugs:mine'); await handle(env, click);
+    assert.doesNotMatch(click.calls.map(call => messageText(call.payload)).join('\n'), new RegExp(other.channelId));
+    assert.equal(await fs.readFile(filename, 'utf8'), bytes);
+    assert.equal(env.guild.mutations.length, before);
+  }
+});
+
+test('a missing Bug Reports index with retained records cannot start a replacement setup', async t => {
+  const env = await prepared(t); const report = await openTicket(env);
+  const filename = path.join(env.dataDir, 'bug-reports.json');
+  const original = await fs.readFile(path.join(env.dataDir, 'bug-reports', 'reports', report.nonce + '.json'), 'utf8');
+  const before = env.guild.mutations.length;
+  await fs.unlink(filename);
+  assert.equal((await run(env)).code, 'STATE_INVALID');
+  await assert.rejects(fs.access(filename), { code: 'ENOENT' });
+  assert.equal(env.guild.mutations.length, before);
+  assert.equal(await fs.readFile(path.join(env.dataDir, 'bug-reports', 'reports', report.nonce + '.json'), 'utf8'), original);
+});
+
+test('all private Bug actions require the exact fetched summary ID and preserve uncertain or contradictory fetch outcomes', async t => {
+  for (const change of ['null', 'wrong-id', 'contradictory-unknown']) {
+    const env = await prepared(t); const report = await openTicket(env);
+    const channel = env.guild.channels.cache.get(report.channelId);
+    const original = channel.messages.cache.get(report.messageId);
+    const recordFile = path.join(env.dataDir, 'bug-reports', 'reports', report.nonce + '.json');
+    const indexFile = path.join(env.dataDir, 'bug-reports.json');
+    const recordBytes = await fs.readFile(recordFile, 'utf8'); const indexBytes = await fs.readFile(indexFile, 'utf8');
+    channel.messages.fetch = async () => {
+      if (change === 'null') return null;
+      if (change === 'wrong-id') return { ...original, id: '400000000000000999' };
+      throw Object.assign(new Error('Contradictory private transport result'), { code: 10008, status: 503 });
+    };
+    const before = env.guild.mutations.length;
+    const claim = ticketInteraction(env, report, 'claim', { user: { id: SECOND_ADMIN_ID }, memberPermissions: new PermissionsBitField([P.Administrator]) });
+    await handle(env, claim);
+    assert.equal(env.guild.mutations.length, before, change);
+    assert.equal(await fs.readFile(recordFile, 'utf8'), recordBytes, change);
+    assert.equal(await fs.readFile(indexFile, 'utf8'), indexBytes, change);
+    const mine = interaction(env, 'pc:bugs:mine'); await handle(env, mine);
+    const text = mine.calls.map(call => messageText(call.payload)).join('\n');
+    assert.doesNotMatch(text, new RegExp(report.channelId));
+    if (change === 'contradictory-unknown') {
+      assert.match(text, /could not be checked/);
+      assert.doesNotMatch(text, /no longer available|Contradictory|503/);
+    }
   }
 });

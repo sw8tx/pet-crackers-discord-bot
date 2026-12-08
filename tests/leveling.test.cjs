@@ -265,6 +265,35 @@ test('lost command POST response recovers the exact command without duplication 
   assert.equal(env.commands.size, 2);
 });
 
+test('a missing XP index with surviving owned commands cannot initialize empty progress', async t => {
+  for (const retained of ['both', 'rank', 'leaderboard']) {
+    const env = await environment(t);
+    await seedXp(env, 12345, { roleWork: true });
+    if (retained !== 'both') for (const [id, command] of env.commands) if (command.name !== retained) env.commands.delete(id);
+    await fs.unlink(statePath(env));
+    const commandMutations = env.commandMutations.length;
+    assert.equal((await run(env)).code, 'STATE_INVALID', retained);
+    await assert.rejects(fs.stat(statePath(env)), { code: 'ENOENT' });
+    assert.equal(env.commandMutations.length, commandMutations, retained);
+    assert.equal(env.mutations.length, 0, retained);
+  }
+});
+
+test('uncertain first-install command lookup leaves the missing XP index untouched', async t => {
+  const env = await environment(t, { provision: false });
+  env.commandFetchError = Object.assign(new Error('Lookup unavailable'), { code: 'ECONNRESET' });
+  assert.equal((await run(env)).status, 'pending');
+  await assert.rejects(fs.stat(statePath(env)), { code: 'ENOENT' });
+  assert.equal(env.commandMutations.length, 0);
+  env.commandFetchError = null;
+  const fetchCommands = env.guild.commands.fetch;
+  env.guild.commands.fetch = async () => new Collection([['600000000000000001', null]]);
+  assert.equal((await run(env)).code, 'COMMAND_STATE_UNCERTAIN');
+  await assert.rejects(fs.stat(statePath(env)), { code: 'ENOENT' });
+  env.guild.commands.fetch = fetchCommands;
+  assert.equal((await run(env)).status, 'complete');
+});
+
 test('real SDK commands normalize API null localizations and omitted optional defaults without accepting changed options', async t => {
   const env = await environment(t, { provision: false });
   env.apiDefaultFields = true;
@@ -592,6 +621,26 @@ test('a definitely rejected PUT cannot later claim a manual role; retry work is 
   assert.equal((await run(env)).status, 'complete');
 });
 
+test('rate-limited or invalid role PUTs cannot claim a later manual milestone', async t => {
+  for (const status of [422, 429]) {
+    const env = await environment(t);
+    await seedXp(env, 90);
+    env.rejectRoleOnce = { kind: 'add', error: Object.assign(new Error('Rejected'), { status }) };
+    await xp(env, message(env));
+    let record = (await readState(env)).members[USER_ID];
+    assert.equal(record.roleAttempt, null, String(status));
+    env.members.get(USER_ID).add(env.roleIds[1]);
+    env.clock = record.nextRoleRetryAt;
+    assert.equal((await run(env)).status, 'complete');
+    record = (await readState(env)).members[USER_ID];
+    assert.deepEqual(record.ownedRoleIds, [], String(status));
+    await seedXp(env, 2500, { roleWork: true });
+    assert.equal((await run(env)).status, 'complete');
+    assert.equal(env.members.get(USER_ID).has(env.roleIds[1]), true, String(status));
+    assert.equal(env.members.get(USER_ID).has(env.roleIds[5]), true, String(status));
+  }
+});
+
 test('malformed/cross-bound state never resets XP, registers commands or changes roles', async t => {
   for (const source of ['{broken', 'null', '[]']) {
     const env = await environment(t);
@@ -623,6 +672,41 @@ test('max XP remains capped, while independent users earn on independent cooldow
   env.clock += 60_000;
   assert.equal((await xp(env, message(env))).awarded, 0);
   assert.equal((await readState(env)).members[USER_ID].xp, 1_000_000);
+});
+
+test('damaged role attempts cannot remove manual milestones or grant unearned ones', async t => {
+  for (const scenario of ['remove-unowned', 'remove-current', 'remove-higher', 'add-unearned', 'add-owned', 'default-role']) {
+    const env = await environment(t);
+    const roleId = scenario === 'add-unearned' || scenario === 'remove-higher' ? env.roleIds[100]
+      : scenario === 'remove-current' ? env.roleIds[5] : scenario === 'default-role' ? GUILD_ID : env.roleIds[1];
+    const remove = scenario.startsWith('remove');
+    const ownedRoleIds = ['remove-current', 'remove-higher', 'add-owned'].includes(scenario) ? [roleId] : [];
+    if (remove) env.members.get(USER_ID).add(roleId);
+    await seedXp(env, 2500, { ownedRoleIds, roleWork: true,
+      roleAttempt: { kind: remove ? 'remove' : 'add', roleId, issuedAt: TIME } });
+    const bytes = await fs.readFile(statePath(env), 'utf8');
+    const mutations = env.commandMutations.length;
+    assert.equal((await run(env)).code, 'STATE_INVALID', scenario);
+    assert.equal(env.mutations.length, 0, scenario);
+    assert.equal(env.commandMutations.length, mutations, scenario);
+    assert.equal(await fs.readFile(statePath(env), 'utf8'), bytes, scenario);
+    const event = message(env);
+    assert.equal((await xp(env, event)).code, 'STATE_INVALID', scenario + ' message');
+    assert.equal(env.mutations.length, 0, scenario + ' message');
+    assert.equal(await fs.readFile(statePath(env), 'utf8'), bytes, scenario + ' message');
+  }
+});
+
+test('a valid interrupted lower milestone grant still reconciles after XP advances', async t => {
+  const env = await environment(t);
+  await seedXp(env, 2500, { roleWork: true,
+    roleAttempt: { kind: 'add', roleId: env.roleIds[1], issuedAt: TIME - 60000 } });
+  assert.equal((await run(env)).status, 'complete');
+  const record = (await readState(env)).members[USER_ID];
+  assert.equal(record.roleAttempt, null);
+  assert.deepEqual(record.ownedRoleIds, [env.roleIds[5]]);
+  assert.equal(env.members.get(USER_ID).has(env.roleIds[1]), false);
+  assert.equal(env.members.get(USER_ID).has(env.roleIds[5]), true);
 });
 
 test('slash commands acknowledge ephemerally before I/O, bind exact command/guild IDs and support another member', async t => {

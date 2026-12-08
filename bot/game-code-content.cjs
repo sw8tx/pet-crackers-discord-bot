@@ -127,7 +127,7 @@ function buildGameCodeHistory({ records = [], filter = 'active', emojiIds = {} }
       + '\n[Open original listing](' + url + ')';
   });
   return message([text(`## ${icon(emojiIds, 'pc_key', '🔑')} ${filter === 'active' ? 'Active Game Codes' : 'Game Code Archive'}`),
-    text(rows.length ? rows.join('\n\n') : filter === 'active' ? 'No active codes are published right now. Choose Archive to browse expired and withdrawn listings.' : 'No archived code listings have been saved yet.'),
+    text(rows.length ? rows.join('\n\n') : filter === 'active' ? 'No active codes are published right now. Choose **Expired & Withdrawn** to browse previous listings.' : 'No archived code listings have been saved yet.'),
     text('-# Only you can see this browser. Codes keep their exact original letter case. The team supplies listings; the bot does not verify redemption or award rewards.')], true);
 }
 module.exports = { CODE_VERSION, CODE_IDS, CODE_LIMITS, gameCodeCardIds, buildGameCodePanel, buildGameCodeModal,

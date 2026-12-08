@@ -64,8 +64,8 @@ function buildRolePicker({ nonce, selected = [], emojiIds = {} }) {
     text('-# This menu belongs to you and expires after 15 minutes. Open Choose Roles again to change your preferences later.'),
   ], true);
 }
-function buildMemberStatus(content, emojiIds = {}) {
-  return message([text('## ' + icon(emojiIds, 'pc_paw', '🐾') + ' Community Profile'), text(content)], true);
+function buildMemberStatus(content, emojiIds = {}, title = 'Community Profile') {
+  return message([text('## ' + icon(emojiIds, 'pc_paw', '🐾') + ' ' + title), text(content)], true);
 }
 function safeRoleName(value) {
   let output = '';
@@ -140,14 +140,23 @@ function buildServerGuide({ channels = {}, emojiIds = {} } = {}) {
   const i = (name, fallback) => icon(emojiIds, name, fallback);
   return message([
     text('## ' + i('pc_scroll', '📜') + ' Find Your Way'),
-    text(`${i('pc_book', '📖')} **Rules & useful links** — ${channel(channels, 'rules')}\n`
-      + `${i('pc_bell', '🔔')} **News & game stats** — ${channel(channels, 'announcements')} · ${channel(channels, 'updates')}\n`
+    text(`${i('pc_paw', '🐾')} **Start Here**\n`
+      + `1. Read **Server Rules** in ${channel(channels, 'rules')}. The same panel contains useful links, perks and community information.\n`
+      + `2. In ${channel(channels, 'welcome')}, press **I've Read the Rules** for your **Community Member** badge.\n`
+      + '3. Use **Choose Roles** to select notification and platform roles. Select every role you want to keep, or none to opt out.\n'
+      + '4. Open **My Profile** for your saved XP, current roles and any pending change. Use **/rank** and **/leaderboard** to follow community progress.'),
+    sep(),
+    text(`${i('pc_bell', '🔔')} **News & game status** — ${channel(channels, 'announcements')} · ${channel(channels, 'updates')}\n`
       + `${i('pc_chat', '💬')} **Community** — ${channel(channels, 'general')} · ${channel(channels, 'media')} · ${channel(channels, 'hangout')}\n`
       + `${i('pc_gift', '🎁')} **Giveaways & game codes** — ${channel(channels, 'giveaways')} · ${channel(channels, 'codes')}\n`
-      + `${i('pc_sparkles', '✨')} **Ideas & voting** — ${channel(channels, 'suggestions')}\n`
-      + `${i('pc_ticket', '🎟️')} **Support & applications** — ${channel(channels, 'support')}\n`
-      + `${i('pc_alert', '⚠️')} **Private bug reports** — ${channel(channels, 'bug-reports')}`),
-    sep(), text('🌟 **Community levels**\nChat in general or media to earn 15 XP at most once per minute. Use **/rank** and **/leaderboard** to follow your progress.\n\n🛡️ **Safety**\nStaff never need your password or bot token. The marked do-not-interact channel is reserved for security checks.'),
+      + `${i('pc_sparkles', '✨')} **Ideas & voting** — ${channel(channels, 'suggestions')}`),
+    sep(),
+    text(`${i('pc_ticket', '🎟️')} **Need a Hand?**\n`
+      + `In ${channel(channels, 'support')}, find **Pet Crackers Support Desk** and choose **General Help**, **Player Report**, **Appeal** or **Partnership**. Return to an open request with **My Ticket**.\n\n`
+      + `For a game bug, use **Report a Bug** in ${channel(channels, 'bug-reports')}. Add up to three evidence files in the form, then use **My Report** to return to your private report.`),
+    text(`${i('pc_crown', '👑')} **Want to Help Build Pet Crackers?**\n`
+      + `The separate **Join the Pet Crackers Team** panel is also in ${channel(channels, 'support')}. Choose **Apply for Tester** or **Apply as Creator**, then use **My Applications** to follow your application. Game access and rewards are announced separately.`),
+    sep(), text('🌟 **Community levels**\nChat in general or media to earn 15 XP at most once per minute. These levels are separate from in-game progress.\n\n🛡️ **Safety**\nStaff never need your password or bot token. The marked do-not-interact channel is reserved for security checks.'),
   ], true);
 }
 function buildIconGuide(emojiIds = {}) {

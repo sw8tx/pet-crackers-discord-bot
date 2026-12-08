@@ -9,6 +9,7 @@ if (!token || /\s/.test(token)) {
 
 const { Client, Events, GatewayIntentBits, ActivityType } = require('discord.js');
 const { performance } = require('node:perf_hooks');
+const { isGatewayReady } = require('./gateway-state.cjs');
 const { provisionServerLayout } = require('./server-layout.cjs');
 const { provisionEmojis } = require('./emoji-import.cjs');
 const { provisionLevelRoles } = require('./level-roles.cjs');
@@ -173,7 +174,12 @@ async function setupLayout() {
   } finally { layoutBusy = false; }
 }
 
-function online() { if (!stopping) offlineSince = null; }
+function online() {
+  if (stopping || !isGatewayReady(client)) return false;
+  const recovered = offlineSince !== null;
+  offlineSince = null;
+  return recovered;
+}
 function report(type) {
   if (process.send && process.connected) {
     try { process.send({ type }, () => {}); } catch { /* Launcher already stopped. */ }
@@ -288,12 +294,15 @@ client.on(Events.MessageCreate, message => {
     }
   });
 });
-client.on(Events.ShardReady, online);
+client.on(Events.ShardReady, () => {
+  if (online()) report('bot-ready');
+});
 client.on(Events.ShardResume, () => {
   if (stopping) return;
-  online();
-  if (client.isReady()) report('bot-ready');
-  log('Discord-Verbindung wiederhergestellt.');
+  if (online()) {
+    report('bot-ready');
+    log('Discord-Verbindung wiederhergestellt.');
+  }
 });
 client.on(Events.ShardDisconnect, () => { offline(); log('Discord-Verbindung getrennt; Reconnect laeuft.'); });
 client.on(Events.ShardReconnecting, offline);
@@ -303,7 +312,11 @@ client.on(Events.ShardError, () => { log('Gateway-Fehler; Verbindung wird ueberw
 // discord.js versucht Reconnects selbst. Der Watchdog greift nur ein,
 // wenn der Client ueber mehrere Minuten nicht wieder bereit wird.
 const watchdog = setInterval(() => {
-  if (!client.isReady()) offline();
+  if (isGatewayReady(client)) {
+    if (online()) report('bot-ready');
+    return;
+  }
+  offline();
   if (offlineSince !== null && performance.now() - offlineSince > 180000) {
     log('Seit ueber 3 Minuten offline. Automatischer Prozessneustart.');
     stop(1);

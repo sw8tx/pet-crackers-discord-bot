@@ -128,6 +128,7 @@ test('creates exactly the seven requested harmless roles and persists their guil
     assert.equal(state.guildId, GUILD_ID);
     assert.equal(state.version, LEVEL_ROLES_VERSION);
     assert.equal(Object.keys(state.roleIds).length, savedChecks, 'Persist each successful role before creating the next one.');
+    assert.equal(state.pendingCreate, String([...EXPECTED_LEVELS].reverse()[savedChecks]), 'Persist this exact creation intent before POST.');
     savedChecks++;
   };
   const result = await run(env);
@@ -223,11 +224,11 @@ test('a lost role-create response is reconciled from fresh server roles without 
   assert.ok(env.guild.fetchCount >= 2);
 });
 
-test('an interrupted partial setup resumes from saved IDs and creates only the remaining roles', async t => {
+test('a definitively rejected partial setup resumes from saved IDs and creates only the remaining roles', async t => {
   const env = await environment(t);
   let created = 0;
   env.guild.afterCreate = async () => {
-    if (++created === 2) env.guild.failNextCreate = Object.assign(new Error('Discord unavailable.'), { status: 503 });
+    if (++created === 2) env.guild.failNextCreate = Object.assign(new Error('Discord rejected the request.'), { status: 403 });
   };
   assert.equal((await run(env)).status, 'pending');
   const partial = await readState(env);
@@ -339,4 +340,77 @@ test('completed setup preserves later manual role renames, deletions, colors, an
   assert.equal(renamed.permissions.bitfield, P.ManageMessages);
   assert.equal(env.guild.authoritative.has(saved.roleIds['5']), false);
   assert.deepEqual(env.guild.forbiddenCalls, []);
+});
+
+test('an unknown role-create result is never repeated while its role is absent', async t => {
+  const env = await environment(t);
+  env.guild.failNextCreate = Object.assign(new Error('Unknown request outcome'), { code: 'ECONNRESET' });
+  assert.equal((await run(env)).status, 'pending');
+  const first = await readState(env);
+  assert.equal(first.pendingCreate, '100');
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.equal((await run(env)).code, 'ROLE_CREATE_UNCERTAIN');
+    assert.equal(env.guild.mutations.length, 1);
+    assert.equal((await readState(env)).pendingCreate, '100');
+  }
+  // A delayed authoritative appearance resolves the intent; only the six
+  // genuinely different remaining roles may then be created.
+  const appeared = env.guild.addExisting(env.guild.mutations[0].options);
+  assert.equal((await run(env)).status, 'complete');
+  const completed = await readState(env);
+  assert.equal(completed.roleIds['100'], appeared.id);
+  assert.equal(completed.pendingCreate, null);
+  assert.equal(env.guild.mutations.filter(item => item.options.name === 'Level 100').length, 1);
+  assert.equal(requestedRoles(env.guild).length, 7);
+});
+
+test('a definitively rejected role create remains retryable without retaining uncertain intent', async t => {
+  for (const status of [400, 403, 429]) {
+    const env = await environment(t);
+    env.guild.failNextCreate = Object.assign(new Error('Rejected request'), { status });
+    assert.equal((await run(env)).status, 'pending');
+    assert.equal((await readState(env)).pendingCreate, null, String(status));
+    assert.equal((await run(env)).status, 'complete', String(status));
+    assert.equal(requestedRoles(env.guild).length, 7);
+  }
+});
+
+test('a server-side role-create failure retains uncertain intent instead of retrying its POST', async t => {
+  const env = await environment(t);
+  env.guild.failNextCreate = Object.assign(new Error('Server-side failure'), { status: 503 });
+  assert.equal((await run(env)).status, 'pending');
+  assert.equal((await readState(env)).pendingCreate, '100');
+  assert.equal((await run(env)).code, 'ROLE_CREATE_UNCERTAIN');
+  assert.equal(env.guild.mutations.length, 1);
+  assert.equal(requestedRoles(env.guild).length, 0);
+});
+
+test('legacy partial role state without the additive create marker preserves its saved IDs', async t => {
+  const env = await environment(t);
+  const role = env.guild.addExisting({ name: 'Level 100' });
+  await fs.writeFile(statePath(env), JSON.stringify({ schema: 1, version: LEVEL_ROLES_VERSION, guildId: GUILD_ID,
+    roleIds: { 100: role.id }, completedVersion: null }));
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal((await readState(env)).roleIds['100'], role.id);
+  assert.equal(env.guild.mutations.length, 6);
+  assert.equal(env.guild.mutations.some(item => item.options.name === 'Level 100'), false);
+});
+
+test('damaged pending role-create bindings are preserved without Discord mutations', async t => {
+  for (const scenario of ['unknown-level', 'already-bound', 'completed-pending']) {
+    const env = await environment(t);
+    const state = { schema: 1, version: LEVEL_ROLES_VERSION, guildId: GUILD_ID,
+      roleIds: {}, completedVersion: null, pendingCreate: '100' };
+    if (scenario === 'unknown-level') state.pendingCreate = '2';
+    if (scenario === 'already-bound') state.roleIds['100'] = env.guild.addExisting({ name: 'Level 100' }).id;
+    if (scenario === 'completed-pending') {
+      for (const spec of LEVEL_ROLES) state.roleIds[String(spec.level)] = env.guild.addExisting({ name: spec.name }).id;
+      state.completedVersion = LEVEL_ROLES_VERSION;
+    }
+    const bytes = JSON.stringify(state);
+    await fs.writeFile(statePath(env), bytes);
+    assert.equal((await run(env)).code, 'STATE_INVALID', scenario);
+    assert.equal(env.guild.mutations.length, 0, scenario);
+    assert.equal(await fs.readFile(statePath(env), 'utf8'), bytes, scenario);
+  }
 });

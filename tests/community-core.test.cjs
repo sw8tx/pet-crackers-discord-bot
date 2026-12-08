@@ -140,6 +140,89 @@ test('public panel refuses private destinations, ambiguous history and mismatche
   assert.equal(env.edits, 0);
 });
 
+test('public panel rechecks the destination after history reads and an unsent attempt stays retryable', async t => {
+  for (const change of ['privacy', 'permissions', 'deleted', 'binding']) {
+    const env = await environment(t);
+    const fetch = env.channel.messages.fetch;
+    const channels = env.guild.channels.fetch;
+    env.channel.messages.fetch = async options => {
+      const result = await fetch(options);
+      if (change === 'privacy') env.private = true;
+      if (change === 'permissions') env.guild.members.me.permissions = new PermissionsBitField([P.ViewChannel]);
+      if (change === 'deleted') env.guild.channels.fetch = async () => null;
+      if (change === 'binding') {
+        const layoutFile = path.join(env.dataDir, 'server-layout.json');
+        const layout = await core.readJson(layoutFile);
+        layout.channelIds.support = '200000000000000002';
+        await core.writeJson(layoutFile, layout);
+        env.guild.channels.fetch = async () => ({ ...env.channel, id: layout.channelIds.support });
+      }
+      return result;
+    };
+    await assert.rejects(env.run());
+    assert.equal(env.sends, 0, change);
+    assert.equal(env.edits, 0, change);
+    const state = await core.readJson(path.join(env.dataDir, 'test-panel.json'));
+    assert.equal(state.sendAttempted, false, change);
+    assert.equal(state.messageId, null, change);
+    env.channel.messages.fetch = fetch;
+    env.guild.channels.fetch = channels;
+    env.private = false;
+    env.guild.members.me.permissions = new PermissionsBitField([P.ViewChannel, P.SendMessages, P.ReadMessageHistory]);
+    if (change !== 'binding') assert.equal((await env.run()).created, true, change);
+  }
+});
+
+test('a private destination discovered after the exact message read cannot be edited or reported complete', async t => {
+  for (const changedPayload of [false, true]) {
+    const env = await environment(t);
+    const initial = await env.run();
+    const original = await fs.readFile(path.join(env.dataDir, 'test-panel.json'), 'utf8');
+    const fetch = env.channel.messages.fetch;
+    env.channel.messages.fetch = async options => {
+      const result = await fetch(options);
+      env.private = true;
+      return result;
+    };
+    await assert.rejects(env.run(changedPayload ? { payload: payload('New text') } : {}), { code: 'PRIVATE_CHANNEL_CONFLICT' });
+    assert.equal(env.edits, 0);
+    assert.equal(env.sends, 1);
+    assert.equal(await fs.readFile(path.join(env.dataDir, 'test-panel.json'), 'utf8'), original);
+    assert.equal(env.channel.messages.cache.get(initial.messageId).components[0].content, 'Applications');
+  }
+});
+
+test('privacy is checked after the send marker is durable and a failed marker retirement never authorizes another POST', async t => {
+  for (const retirementFails of [false, true]) {
+    const env = await environment(t);
+    const stateFile = path.join(env.dataDir, 'test-panel.json');
+    const rename = fs.rename;
+    let attempted = false;
+    fs.rename = async (from, to) => {
+      if (to === stateFile) {
+        const state = JSON.parse(await fs.readFile(from, 'utf8'));
+        if (state.sendAttempted) {
+          await rename(from, to);
+          attempted = true;
+          env.private = true;
+          return;
+        }
+        if (attempted && retirementFails) throw Object.assign(new Error('Synthetic disk failure'), { code: 'EIO' });
+      }
+      return rename(from, to);
+    };
+    try { await assert.rejects(env.run(), { code: retirementFails ? 'STATE_WRITE_FAILED' : 'PRIVATE_CHANNEL_CONFLICT' }); }
+    finally { fs.rename = rename; }
+    assert.equal(env.sends, 0);
+    assert.equal((await core.readJson(stateFile)).sendAttempted, retirementFails);
+    env.private = false;
+    if (retirementFails) {
+      await assert.rejects(env.run(), { code: 'MESSAGE_CREATE_UNCERTAIN' });
+      assert.equal(env.sends, 0);
+    } else assert.equal((await env.run()).created, true);
+  }
+});
+
 test('ownership walks section accessories and rejects duplicate custom IDs and webhooks', () => {
   const message = { id: '400000000000000001', author: { id: BOT }, components: [
     { type: 9, components: [{ type: 10, content: 'Test' }], accessory: { type: 2, custom_id: IDS[0] } },

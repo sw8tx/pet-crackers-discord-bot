@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const {
   ApplicationCommand, ApplicationCommandManager, ChannelType, Client, Collection, ComponentType, Message, MessageFlags, MessageFlagsBitField,
-  PermissionsBitField, PermissionFlagsBits: P, createComponentBuilder,
+  PermissionsBitField, PermissionFlagsBits: P, Status, createComponentBuilder,
 } = require('../bot/node_modules/discord.js');
 const { provisionServerHealth, handleServerHealthInteraction, readHealthSnapshot, COMMAND, STATUS_FILES } = require('../bot/server-health.cjs');
 const { HEALTH_PREFIX: PREFIX, HEALTH_PERMISSIONS_PREFIX: PERMISSIONS_PREFIX,
@@ -45,7 +45,7 @@ async function environment(t) {
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const guild = { id: GUILD, ownerId: ADMIN, available: true, emojis: { cache: new Collection() } };
   const client = { user: { id: BOT }, application: { id: BOT }, guilds: { cache: new Collection([[GUILD, guild]]) },
-    isReady: () => true, ws: { ping: 38.25 }, uptime: 90061000 };
+    isReady: () => true, ws: { ping: 38.25, shards: new Collection([[0, { id: 0, status: Status.Ready }]]) }, uptime: 90061000 };
   guild.client = client;
   const commands = new Collection();
   const env = { dir, guild, client, commands, time: TIME, mutations: [], messages: new Collection(), nextInteraction: 500000000000000000n, nextMessage: 600000000000000000n };
@@ -456,6 +456,22 @@ test('only the current launcher process can report a running version; invalid ru
   assert.equal(snapshot.runner.version, '2026.12.07.13');
   assert.equal(snapshot.ping, null);
   assert.equal(snapshot.uptime, null);
+});
+
+test('actual SDK initialized status cannot make a reconnecting gateway appear connected in health', async t => {
+  const env = await prepared(t);
+  const client = new Client({ intents: [] });
+  t.after(() => client.destroy());
+  client.ws.status = Status.Ready;
+  client.ws.shards.set(0, { id: 0, status: Status.Connecting, ping: 25 });
+  assert.equal(client.isReady(), true, 'isReady describes initialization in the pinned SDK, not each current shard connection.');
+  assert.equal((await readHealthSnapshot(client, env.dir, { guild: env.guild }, opts(env))).connected, false);
+  client.ws.shards.get(0).status = Status.Ready;
+  assert.equal((await readHealthSnapshot(client, env.dir, { guild: env.guild }, opts(env))).connected, true);
+  client.ws.shards.set(1, { id: 1, status: Status.Resuming, ping: 35 });
+  assert.equal((await readHealthSnapshot(client, env.dir, { guild: env.guild }, opts(env))).connected, false);
+  client.ws.shards.clear();
+  assert.equal((await readHealthSnapshot(client, env.dir, { guild: env.guild }, opts(env))).connected, false);
 });
 
 test('a matching child PID during update startup never labels the previous release as running', async t => {

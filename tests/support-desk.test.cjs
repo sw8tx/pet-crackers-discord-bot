@@ -664,8 +664,8 @@ test('uncertain support modal and existing-ticket responses never trigger a seco
     const id = (await readState(env)).forms[USER_ID].nonce;
     await handle(env, submit(env, id)); assert.equal((await readRecord(env, id)).status, 'open');
     const existing = interaction(env, IDS.select, { values: ['appeal'], isButton: () => false, isStringSelectMenu: () => true,
-      async reply(payload) { this.calls.push({ method: 'reply', payload }); this.replied = repliedFlag; throw new Error('Lost existing-ticket response'); } });
-    await handle(env, existing); assert.deepEqual(existing.calls.map(call => call.method), ['reply']);
+      async deferReply(payload) { this.calls.push({ method: 'defer', payload }); this.deferred = repliedFlag; throw new Error('Lost existing-ticket response'); } });
+    await handle(env, existing); assert.deepEqual(existing.calls.map(call => call.method), ['defer']);
     assert.equal((await readState(env)).active[USER_ID], id);
   }
 });
@@ -1071,5 +1071,68 @@ test('a stored close retains its authorized intent when final-record budget bloc
   assert.equal((await readState(env)).active[USER_ID], record.nonce);
   assert.equal(env.guild.mutations.length, mutations, 'No permission or summary write may precede the recovery preflight.');
   assert.equal(env.guild.channels.cache.get(record.channelId).permissionOverwrites.cache.get(USER_ID).allow.has(P.SendMessages), true);
+});
+
+test('My Ticket verifies its exact saved private destination and reports deleted, changed or unavailable surfaces without links', async t => {
+  for (const change of ['channel', 'category', 'summary', 'privacy', 'topic', 'message-owner', 'message-id', 'network']) {
+    const env = await prepared(t); const record = await ticket(env);
+    const state = await readState(env); const channel = env.guild.channels.cache.get(record.channelId);
+    const originalRecord = await fs.readFile(path.join(env.dataDir, 'support-desk', 'tickets', record.nonce + '.json'), 'utf8');
+    const originalIndex = await fs.readFile(path.join(env.dataDir, 'support-desk.json'), 'utf8');
+    if (change === 'channel') env.guild.channels.cache.delete(channel.id);
+    if (change === 'category') env.guild.channels.cache.delete(state.categoryId);
+    if (change === 'summary') channel.messages.cache.clear();
+    if (change === 'privacy') channel.permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel);
+    if (change === 'topic') channel.topic = 'A different private conversation';
+    if (change === 'message-owner') channel.messages.cache.get(record.messageId).author.id = OTHER_USER_ID;
+    if (change === 'message-id') {
+      const message = channel.messages.cache.get(record.messageId);
+      channel.messages.fetch = async () => ({ ...message, id: '400000000000000999' });
+    }
+    if (change === 'network') env.guild.channelFetchError = new Error('Private transport details must stay private');
+    const before = env.guild.mutations.length;
+    const click = interaction(env, IDS.mine); env.guild.ioGuard = () => assert.equal(click.deferred, true);
+    await handle(env, click);
+    const text = allText(click);
+    assert.doesNotMatch(text, new RegExp(record.channelId), change);
+    assert.doesNotMatch(text, /Waiting for team|Private transport|Please help me understand/, change);
+    assert.match(text, /no longer available|changed and could not be verified|could not be checked/, change);
+    assert.equal(env.guild.mutations.length, before, change);
+    assert.equal(await fs.readFile(path.join(env.dataDir, 'support-desk', 'tickets', record.nonce + '.json'), 'utf8'), originalRecord);
+    assert.equal(await fs.readFile(path.join(env.dataDir, 'support-desk.json'), 'utf8'), originalIndex);
+  }
+});
+
+test('My Ticket rechecks privacy after its summary read and remains a read-only operation without role-management rights', async t => {
+  const env = await prepared(t); const record = await ticket(env); const channel = env.guild.channels.cache.get(record.channelId);
+  env.guild.members.me.permissions.remove(P.ManageRoles);
+  let writes = 0;
+  t.mock.method(fs, 'writeFile', async () => { writes++; throw new Error('Discovery may not write state.'); });
+  const click = interaction(env, IDS.mine); await handle(env, click);
+  assert.match(allText(click), new RegExp(record.channelId)); assert.equal(writes, 0);
+  const fetch = channel.messages.fetch;
+  channel.messages.fetch = async query => {
+    const message = await fetch(query);
+    channel.permissionOverwrites.cache.get(GUILD_ID).deny.remove(P.ViewChannel);
+    return message;
+  };
+  const changed = interaction(env, IDS.mine); await handle(env, changed);
+  assert.doesNotMatch(allText(changed), new RegExp(record.channelId));
+  assert.match(allText(changed), /changed and could not be verified/);
+  assert.equal(writes, 0);
+});
+
+test('the support area menu defers its existing-ticket lookup and never offers a deleted destination', async t => {
+  const env = await prepared(t); const record = await ticket(env);
+  env.guild.channels.cache.delete(record.channelId);
+  const click = interaction(env, IDS.select, { values: ['appeal'], isButton: () => false, isStringSelectMenu: () => true });
+  env.guild.ioGuard = () => assert.equal(click.deferred, true);
+  const before = env.guild.mutations.length;
+  await handle(env, click);
+  assert.deepEqual(click.calls.map(call => call.method), ['defer', 'edit']);
+  assert.match(allText(click), /no longer available/);
+  assert.doesNotMatch(allText(click), new RegExp(record.channelId));
+  assert.equal(env.guild.mutations.length, before);
+  assert.equal((await readState(env)).active[USER_ID], record.nonce);
 });
 
