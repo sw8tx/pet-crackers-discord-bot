@@ -268,4 +268,4 @@ async function provisionEmojis(client, options = {}) {
   return lock(dataDir + ':emoji-import', () => provisionEmojisPass(client, { ...options, dataDir }));
 }
 
-module.exports = { provisionEmojis, validateManifest, ASSET_ROOT, MAX_EMOJI_BYTES };
+module.exports = { provisionEmojis, validateManifest, validateEmojiImportState: validateState, ASSET_ROOT, MAX_EMOJI_BYTES };

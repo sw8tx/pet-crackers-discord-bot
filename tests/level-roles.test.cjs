@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
-const { Collection, PermissionsBitField, PermissionFlagsBits: P } = require('../bot/node_modules/discord.js');
+const { Client, Collection, PermissionsBitField, PermissionFlagsBits: P } = require('../bot/node_modules/discord.js');
 const { LEVEL_ROLES_VERSION, LEVEL_ROLES, provisionLevelRoles } = require('../bot/level-roles.cjs');
 
 const GUILD_ID = '100000000000000001';
@@ -188,6 +188,44 @@ test('missing layout binding, unavailable saved guild, and missing Manage Roles 
   assert.equal((await run(env)).code, 'MISSING_PERMISSIONS');
   assert.equal(env.guild.mutations.length, 0);
   assert.deepEqual(env.guild.forbiddenCalls, []);
+});
+
+test('real SDK setup sees a newly granted Manage Roles permission before deciding whether it can recover', async t => {
+  const env = await environment(t); const client = new Client({ intents: [] });
+  const botRoleId = '310000000000000001'; let sequence = 400000000000000000n;
+  client.user = client.users._add({ id: BOT_ID, bot: true, username: 'Pet Crackers', discriminator: '0', avatar: null });
+  const definitions = new Map([
+    [GUILD_ID, { id: GUILD_ID, name: '@everyone', permissions: '0', position: 0, managed: false }],
+    [botRoleId, { id: botRoleId, name: 'Bot', permissions: '0', position: 10, managed: true }],
+  ]);
+  const guild = client.guilds._add({ id: GUILD_ID, name: 'Pet Crackers', owner_id: '300000000000000099',
+    roles: [...definitions.values()], channels: [], emojis: [], features: [], members: [], unavailable: false,
+    verification_level: 0, explicit_content_filter: 0, default_message_notifications: 0 });
+  const requests = []; let creates = 0;
+  client.rest.get = async route => {
+    requests.push(route);
+    if (route === '/guilds/' + GUILD_ID + '/roles') return [...definitions.values()].map(role => ({ ...role }));
+    if (route === '/guilds/' + GUILD_ID + '/members/' + BOT_ID) return {
+      user: { id: BOT_ID, bot: true, username: 'Pet Crackers', discriminator: '0', avatar: null },
+      roles: [botRoleId], joined_at: '2026-01-01T00:00:00Z', deaf: false, mute: false,
+    };
+    assert.fail('Unexpected read: ' + route);
+  };
+  client.rest.post = async (route, { body }) => {
+    assert.equal(route, '/guilds/' + GUILD_ID + '/roles'); creates++;
+    const role = { ...body, id: (++sequence).toString(), permissions: '0', managed: false, position: 1 };
+    definitions.set(role.id, role); return role;
+  };
+  definitions.set(botRoleId, { ...definitions.get(botRoleId), permissions: String(P.ManageRoles) });
+  assert.equal(guild.roles.cache.get(botRoleId).permissions.has(P.ManageRoles), false);
+  env.client = client; env.guild = guild;
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal(creates, 7);
+  assert.equal(requests[0], '/guilds/' + GUILD_ID + '/roles', 'Refresh definitions before SDK member permission getters.');
+  const before = requests.length;
+  definitions.set(botRoleId, { ...definitions.get(botRoleId), permissions: '0' });
+  assert.equal((await run(env)).alreadyComplete, true);
+  assert.equal(requests.length, before, 'Completed setup still preserves later manual changes without another role check.');
 });
 
 test('reuses unique harmless exact-name roles unchanged and never touches unrelated roles or members', async t => {

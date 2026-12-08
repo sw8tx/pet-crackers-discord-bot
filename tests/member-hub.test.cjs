@@ -221,6 +221,47 @@ test('provisions exactly eight harmless roles and one saved-guild panel, then re
   assert.equal(env.edits, 0);
 });
 
+test('hub status stays pending while a saved preference waits for its retry deadline', async t => {
+  const env = await environment(t); await run(env);
+  const state = await readState(env);
+  state.members[USER] = memberRecord({
+    lastInteractionId: '800000000000000001', retryAt: env.clock + 60_000, failures: 1,
+    pending: { kind: 'preferences', selection: ['pc'], interactionId: '800000000000000001', requestedAt: env.clock },
+  });
+  await fs.writeFile(statePath(env), JSON.stringify(state));
+  const result = await run(env);
+  assert.equal(result.status, 'pending');
+  assert.equal(result.code, 'ROLE_CHANGE_PENDING');
+  assert.equal(result.pendingRoles, 1);
+  assert.equal(env.mutations.length, 0, 'Waiting on backoff must not cause another mutation.');
+  const report = JSON.parse(await fs.readFile(path.join(env.dataDir, 'member-hub-status.json'), 'utf8'));
+  assert.equal(report.pendingRoles, 1);
+  assert.equal(JSON.stringify(report).includes(USER), false, 'Health metadata contains no member identities.');
+});
+
+test('hub reports the remaining pending work after its bounded retry batch then clears it on completion', async t => {
+  const env = await environment(t); await run(env);
+  const state = await readState(env);
+  for (let index = 0; index < 6; index++) {
+    const userId = (900000000000000001n + BigInt(index)).toString();
+    const interactionId = (800000000000000001n + BigInt(index)).toString();
+    env.members.set(userId, new Set([GUILD]));
+    state.members[userId] = memberRecord({ lastInteractionId: interactionId,
+      pending: { kind: 'preferences', selection: ['pc'], interactionId, requestedAt: env.clock } });
+  }
+  await fs.writeFile(statePath(env), JSON.stringify(state));
+  const first = await run(env);
+  assert.equal(env.mutations.length, 5, 'One provision pass retains the five-member retry bound.');
+  assert.equal(first.status, 'pending');
+  assert.equal(first.code, 'ROLE_CHANGE_PENDING');
+  assert.equal(first.pendingRoles, 1);
+  const second = await run(env);
+  assert.equal(second.status, 'complete');
+  assert.equal(second.code ?? null, null);
+  assert.equal(second.pendingRoles, 0);
+  assert.equal(env.mutations.length, 6);
+});
+
 test('reuses unique existing harmless roles without renaming, recoloring or rewriting the hierarchy', async t => {
   const env = await environment(t);
   const existing = ROLE_SPECS.map(spec => env.addRole(spec.name, { color: 0x123456, hoist: true, mentionable: true }));

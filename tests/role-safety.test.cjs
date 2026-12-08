@@ -51,7 +51,9 @@ const check = env => assertRoleMutationSafety(env.guild, {
 
 test('real SDK decorative-role checks accept fresh zero-permission roles below the bot', async () => {
   const env = environment();
-  await check(env);
+  const checked = await check(env);
+  assert.equal(checked.channels.get(CHANNEL), env.guild.channels.cache.get(CHANNEL));
+  assert.equal(checked.me.id, BOT);
   assert.equal(env.requested.length, 3);
 });
 
@@ -71,4 +73,30 @@ test('role mutations reject privileges, hierarchy and authority changes during t
     };
     await assert.rejects(check(env), { code });
   });
+});
+
+test('real SDK channel creation invalidates a prepared role check before later dispatch', async () => {
+  const env = environment(); const checked = await check(env);
+  const id = '200000000000000002';
+  env.client.actions.ChannelCreate.handle({ id, guild_id: GUILD, type: ChannelType.GuildText,
+    name: 'new-private-area', parent_id: null, position: 1,
+    permission_overwrites: [{ id: TARGET, type: 0, allow: String(P.ViewChannel), deny: '0' }] });
+  assert.equal(checked.channels.has(id), false, 'The completed REST collection predates this gateway event.');
+  assert.equal(env.guild.channels.cache.has(id), true);
+  assert.throws(() => checked.assertCurrent(), { code: 'ROLE_STATE_UNCERTAIN' });
+  assert.equal(env.requested.length, 3, 'Invalidation must not add another network round trip.');
+});
+
+test('real SDK channel replacement and later overwrites invalidate the older collected channel object', async () => {
+  const env = environment(); const checked = await check(env);
+  const data = { id: CHANNEL, guild_id: GUILD, type: ChannelType.GuildAnnouncement,
+    name: 'welcome', parent_id: null, position: 0, permission_overwrites: [] };
+  env.client.actions.ChannelUpdate.handle(data);
+  assert.notEqual(env.guild.channels.cache.get(CHANNEL), checked.channels.get(CHANNEL),
+    'A real text-to-announcement update replaces the SDK channel object.');
+  env.client.actions.ChannelUpdate.handle({ ...data,
+    permission_overwrites: [{ id: TARGET, type: 0, allow: String(P.ViewChannel), deny: '0' }] });
+  assert.equal(checked.channels.get(CHANNEL).permissionOverwrites.cache.has(TARGET), false);
+  assert.throws(() => checked.assertCurrent(), { code: 'ROLE_STATE_UNCERTAIN' });
+  assert.equal(env.requested.length, 3);
 });

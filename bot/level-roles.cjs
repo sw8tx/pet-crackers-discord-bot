@@ -160,8 +160,6 @@ async function provisionLevelRoles(client, options = {}) {
       result.alreadyComplete = true;
       return result;
     }
-    let me = await guild.members.fetchMe({ force: true });
-    if (!me?.permissions?.has(P.ManageRoles)) throw problem('MISSING_PERMISSIONS');
     if (!state) {
       state = { schema: 1, version: LEVEL_ROLES_VERSION, guildId: guild.id, roleIds: {}, completedVersion: null, pendingCreate: null };
     }
@@ -175,6 +173,11 @@ async function provisionLevelRoles(client, options = {}) {
       // Refresh before every create, including each retry, and preflight all
       // saved IDs and names again if another administrator changed the guild.
       const roles = await fetchRoles(guild);
+      // Fetching a member alone does not refresh its SDK role definitions. A
+      // previously missing permission must become recoverable after staff grant
+      // it, without requiring an unrelated gateway event or process restart.
+      const me = await guild.members.fetchMe({ force: true });
+      if (!me?.permissions?.has(P.ManageRoles)) throw problem('MISSING_PERMISSIONS');
       const existing = preflight(roles, state);
       // No response, or no role visible yet, does not prove the POST failed.
       // Reconcile a pending name from the authoritative list before any new
@@ -187,8 +190,6 @@ async function provisionLevelRoles(client, options = {}) {
       await save();
       const next = [...LEVEL_ROLES].reverse().find(spec => !existing.has(spec.level));
       if (!next) break;
-      me = await guild.members.fetchMe({ force: true });
-      if (!me?.permissions?.has(P.ManageRoles)) throw problem('MISSING_PERMISSIONS');
       state.pendingCreate = String(next.level);
       await save();
       let role;
@@ -226,4 +227,4 @@ async function provisionLevelRoles(client, options = {}) {
   return result;
 }
 
-module.exports = { LEVEL_ROLES_VERSION, LEVEL_ROLES, provisionLevelRoles };
+module.exports = { LEVEL_ROLES_VERSION, LEVEL_ROLES, provisionLevelRoles, validateLevelRoleState: validateState };

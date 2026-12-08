@@ -71,7 +71,11 @@ function validateState(state, context) {
     if (record.action !== null && (!object(record.action) || !['timeout', 'clear'].includes(record.action.kind) ||
         !snowflake(record.action.actorId) || !snowflake(record.action.interactionId) || !timestamp(record.action.at) ||
         !timestamp(record.action.until) || typeof record.action.attempted !== 'boolean')) throw problem('STATE_INVALID');
-    if (['timed_out', 'cleared', 'expired'].includes(record.stage) && (!timestamp(record.timeoutUntil) || !snowflake(record.timeoutActorId))) throw problem('STATE_INVALID');
+    const confirmedTimeout = ['timed_out', 'cleared', 'expired'].includes(record.stage);
+    if (confirmedTimeout && (!record.timeoutAttempted || !timestamp(record.timeoutUntil) || !snowflake(record.timeoutActorId))) throw problem('STATE_INVALID');
+    // Review/dismissal metadata cannot establish ownership of a timeout set by
+    // someone else. Never let a damaged stage or attempt marker authorize clear.
+    if (!confirmedTimeout && (record.timeoutUntil !== null || record.timeoutActorId !== null)) throw problem('STATE_INVALID');
     if (record.action !== null) {
       const action = record.action;
       // Recovery may resume a saved action, but damaged fields must never turn

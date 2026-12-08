@@ -233,6 +233,11 @@ async function provisionMemberHub(client, options = {}) {
         const code = await lock(dir + ':member-hub-user:' + userId, () => retryPending(client, dir, userId, options));
         result.code ||= code;
       }
+      // A quiet retry pass is not proof that every saved choice has finished:
+      // later deadlines and the bounded five-member batch may leave work queued.
+      const current = await bound(client, dir);
+      result.pendingRoles = Object.values(current.state.members).filter(member => member.pending).length;
+      if (result.pendingRoles) result.code ||= 'ROLE_CHANGE_PENDING';
       result.status = result.code ? 'pending' : 'complete';
     } catch (error) { result.status = 'pending'; result.code = safeCode(error, EXTRA_CODES); }
     await writeJson(path.join(dir, 'member-hub-status.json'), { ...result, updatedAt: new Date(now(options)).toISOString() }).catch(() => {});

@@ -39,6 +39,16 @@ Updater/PowerShell changes require a launcher update/reinstallation; ordinary bo
 
 Final private-output checks must follow the last message/history read or durable first-send marker. Accepted records remain durable if privacy changes; do not reset an uncertain POST merely because a later privacy check fails. Role mutation guards return their fresh channel/bot snapshot so private callers can synchronously verify the source immediately before the role PUT without inserting another network gap.
 
+After persisting an XP role intent, run the returned synchronous `assertCurrent()` immediately before dispatch. Current channel cache changes invalidate the earlier complete REST evidence; the cache never establishes completeness or authorizes a role by itself. Keep an older uncertain intent when a fresh definitely-unsent attempt is retired.
+
+### Read-only setup diagnosis
+
+`setup-diagnostics.cjs` reads only the root layout, Level Role and Emoji Import bindings. It performs at most four bounded fresh server reads within one six-second deadline and never creates, renames, repairs or writes resources. Return only fixed issue codes and bounded counts, never IDs, names, API errors or private ticket records. Unknown evidence is not a zero or confirmed deletion.
+
+The explicit private Health **Setup Checks** page requires a valid actor/source view and current Administrator before and after the inspection. Cache only the safe result for 30 seconds; never cache the caller's authority. A missing/corrupt root layout may be diagnosed through an existing validated Health command/bot/server binding, with no initialization or fallback to another server. Preserve legacy short-lived refresh views. Restricted emojis with uncached role IDs must still use Unicode fallbacks.
+
+Guard ownership validation must reject confirmed timeout stages without a saved attempt marker, and reject confirmed timeout fields on review/dismissed/unconfirmed stages. Preserve valid legacy completed decisions and uncertain-action recovery; no contradictory state may authorize clearing another moderator's timeout.
+
 ## Automatic emoji import
 
 `bot/emoji-import.cjs` installs the requested icon pack after the bot is connected. Use the same guild binding as the channel layout. Preserve `rest.retries: 0`: blind SDK retries of a successful POST with a lost response can create duplicates. The importer reconciles authoritative server state before its next attempt; normal Discord rate-limit waiting still applies.

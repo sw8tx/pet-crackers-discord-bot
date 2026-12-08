@@ -862,6 +862,37 @@ test('an unconfirmed record cannot also claim confirmed timeout ownership', asyn
   assert.equal(await fs.readFile(path.join(env.dataDir, 'server-guard.json'), 'utf8'), corrupt);
 });
 
+test('a damaged ownership marker cannot turn an unrelated timeout into a clearable guard decision', async t => {
+  const env = await environment(t); await post(env);
+  const manualUntil = TIME + 900000;
+  env.timeouts.set(USER, manualUntil);
+  const state = await read(env); const record = Object.values(state.cases)[0];
+  record.stage = 'timed_out'; record.timeoutUntil = manualUntil; record.timeoutActorId = ADMIN;
+  assert.equal(record.timeoutAttempted, false);
+  const bytes = JSON.stringify(state);
+  await fs.writeFile(path.join(env.dataDir, 'server-guard.json'), bytes);
+  const before = env.mutations.length;
+  const event = await interaction(env, 'clear'); await act(env, event);
+  assert.equal(env.timeouts.get(USER), manualUntil, 'No timeout ever attempted by this case can become its owned timeout.');
+  assert.equal(env.mutations.length, before);
+  assert.match(JSON.stringify(event.responses), /STATE_INVALID/);
+  assert.equal((await run(env)).code, 'STATE_INVALID');
+  assert.equal(await fs.readFile(path.join(env.dataDir, 'server-guard.json'), 'utf8'), bytes);
+});
+
+test('review and dismissed records cannot carry a contradictory confirmed timeout', async t => {
+  for (const stage of ['review', 'dismissed']) {
+    const env = await environment(t); await post(env);
+    const state = await read(env); const record = Object.values(state.cases)[0];
+    record.stage = stage; record.timeoutUntil = TIME + 600000; record.timeoutActorId = ADMIN;
+    const bytes = JSON.stringify(state); await fs.writeFile(path.join(env.dataDir, 'server-guard.json'), bytes);
+    const before = env.mutations.length;
+    assert.equal((await run(env)).code, 'STATE_INVALID', stage);
+    assert.equal(env.mutations.length, before);
+    assert.equal(await fs.readFile(path.join(env.dataDir, 'server-guard.json'), 'utf8'), bytes);
+  }
+});
+
 test('damaged pending moderation intent cannot change its original deadline, decision or ownership', async t => {
   const cases = [
     { name: 'extended timeout', kind: 'timeout', damage: record => { record.action.until += 600000; } },

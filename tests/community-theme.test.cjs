@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
-const { Collection, ComponentType, createComponentBuilder } = require('../bot/node_modules/discord.js');
+const { Client, Collection, ComponentType, createComponentBuilder } = require('../bot/node_modules/discord.js');
 const { readEmojiIds, icon, emoji, brandedHeader } = require('../bot/community-theme.cjs');
 const manifest = require('../bot/emoji-manifest.json');
 const GUILD_ID = '100000000000000001';
@@ -52,6 +52,24 @@ test('removed, renamed, restricted, foreign or unavailable artwork falls back wi
     assert.equal(icon(ids, 'pc_paw', '🐾'), '🐾');
     assert.deepEqual(emoji(ids, 'pc_paw', '🐾'), { name: '🐾' });
   }
+});
+
+test('real SDK emoji restrictions with uncached role IDs use Unicode without another API request', async t => {
+  const env = await environment(t);
+  const client = new Client({ intents: [] });
+  t.after(() => client.destroy());
+  const guild = client.guilds._add({ id: GUILD_ID, name: 'Private server name', unavailable: false,
+    roles: [{ id: GUILD_ID, name: '@everyone', permissions: '0', position: 0 }], emojis: [] });
+  const current = guild.emojis._add({ id: EMOJI_ID, name: 'pc_paw', available: true, animated: false,
+    managed: false, roles: ['700000000000000001'] });
+  assert.equal(current.roles.cache.size, 0, 'Uncached roles disappear from the SDK manager cache.');
+  client.rest.get = () => assert.fail('Optional UI icons must not add API requests.');
+  let ids = await readEmojiIds(env.dataDir, guild);
+  assert.deepEqual(ids, {});
+  assert.equal(icon(ids, 'pc_paw', '🐾'), '🐾');
+  current._patch({ roles: [] });
+  ids = await readEmojiIds(env.dataDir, guild);
+  assert.deepEqual(ids, { pc_paw: EMOJI_ID }, 'A later unrestricted gateway update can restore the icon.');
 });
 
 test('invalid, oversized or mismatched import state cannot substitute another icon', async t => {

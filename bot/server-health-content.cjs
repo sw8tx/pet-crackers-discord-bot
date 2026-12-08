@@ -2,11 +2,13 @@
 
 const { ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags, SeparatorBuilder, TextDisplayBuilder } = require('discord.js');
 const { icon, emoji } = require('./community-theme.cjs');
+const { SETUP_ISSUE_TEXT } = require('./setup-diagnostics.cjs');
 
 const HEALTH_VERSION = 'pet-crackers-server-health-1';
 const HEALTH_PREFIX = 'pc:health:refresh:';
 const HEALTH_PERMISSIONS_PREFIX = 'pc:health:permissions:';
 const HEALTH_OVERVIEW_PREFIX = 'pc:health:overview:';
+const HEALTH_SETUP_PREFIX = 'pc:health:setup:';
 const text = value => new TextDisplayBuilder().setContent(value);
 function message(components) {
   const serialized = components.map(component => component.toJSON());
@@ -32,13 +34,17 @@ function featureLine(feature) {
     + `-# ${feature.phase === 'configured' ? 'Recorded' : 'Checked'}: ${date(feature.checkedAt)}`;
 }
 function controls(nonce, page, emojiIds) {
-  return new ActionRowBuilder().addComponents(
+  const row = new ActionRowBuilder().addComponents(
     new ButtonBuilder().setCustomId(HEALTH_PREFIX + nonce).setLabel('Refresh Status')
       .setStyle(ButtonStyle.Secondary).setEmoji(emoji(emojiIds, 'pc_refresh', '🔄')),
-    new ButtonBuilder().setCustomId((page === 'permissions' ? HEALTH_OVERVIEW_PREFIX : HEALTH_PERMISSIONS_PREFIX) + nonce)
-      .setLabel(page === 'permissions' ? 'Back to Overview' : 'Permission Checks')
-      .setStyle(ButtonStyle.Secondary).setEmoji(emoji(emojiIds, page === 'permissions' ? 'pc_book' : 'pc_key', page === 'permissions' ? '📖' : '🔑')),
   );
+  for (const [key, prefix, label, name, fallback] of [
+    ['overview', HEALTH_OVERVIEW_PREFIX, 'Back to Overview', 'pc_book', '📖'],
+    ['permissions', HEALTH_PERMISSIONS_PREFIX, 'Permission Checks', 'pc_key', '🔑'],
+    ['setup', HEALTH_SETUP_PREFIX, 'Setup Checks', 'pc_check', '✅'],
+  ]) if (key !== page) row.addComponents(new ButtonBuilder().setCustomId(prefix + nonce).setLabel(label)
+    .setStyle(ButtonStyle.Secondary).setEmoji(emoji(emojiIds, name, fallback)));
+  return row;
 }
 function buildPermissionDashboard({ snapshot, nonce, emojiIds }) {
   const checks = snapshot.permissions;
@@ -68,9 +74,42 @@ function buildPermissionDashboard({ snapshot, nonce, emojiIds }) {
     text('-# Administrator view · Only you can see this response. Refresh is available for 15 minutes; run /server-status for a new view.'));
   return message(sections);
 }
+function setupSection(label, row, expected) {
+  const states = { verified: '✅ Verified', incomplete: '🕓 Incomplete', attention: '⚠️ Needs attention', unavailable: '❔ Unable to verify' };
+  const state = typeof row?.state === 'string' && Object.hasOwn(states, row.state) ? row.state : 'unavailable';
+  const validCount = value => Number.isSafeInteger(value) && value >= 0 && value <= expected;
+  const count = value => validCount(value) ? String(value) : 'Unknown';
+  const lines = [`### ${label} · ${states[state]}`,
+    `**Saved:** ${count(row?.saved)}/${expected} · **Present:** ${count(row?.present)} · **Checks passed:** ${count(row?.ready)}`];
+  const issues = Array.isArray(row?.issues) ? [...new Map(row.issues.filter(item => item &&
+    typeof item.code === 'string' && Object.hasOwn(SETUP_ISSUE_TEXT, item.code)).map(item => [item.code, item])).values()] : [];
+  if (!row || !Object.hasOwn(states, row.state) || (row.state === 'unavailable' && !issues.length)) {
+    lines.push('Current setup evidence is unavailable. Try Refresh Status shortly.');
+  }
+  for (const item of issues.slice(0, 8)) lines.push('• ' + SETUP_ISSUE_TEXT[item.code]
+    + (validCount(item.count) && item.count > 0 ? ` (${item.count})` : ''));
+  if (issues.length > 8) lines.push(`• ${issues.length - 8} further checks need attention. Resolve the listed issues, then refresh.`);
+  return text(lines.join('\n'));
+}
+function buildSetupDashboard({ snapshot, nonce, emojiIds }) {
+  const checks = snapshot.setup;
+  return message([
+    text(`## ${icon(emojiIds, 'pc_check', '✅')} Setup Checks`),
+    text('Review the saved channel layout, seven level roles and 25 Pet Crackers icons against Discord’s current response.'),
+    setupSection('Channels & categories', checks?.layout, 16),
+    setupSection('Level roles', checks?.roles, 7),
+    setupSection('Custom emoji pack', checks?.emojis, 25),
+    text('-# Checked: ' + date(checks?.checkedAt) + (checks?.cached ? ' · Shared result from the last 30 seconds.' : '')),
+    new SeparatorBuilder().setDivider(true),
+    text('These checks preserve saved IDs and manual changes. They do not create, rename or repair resources. Role checks include hierarchy and channel overrides; no member roles are changed.'),
+    controls(nonce, 'setup', emojiIds),
+    text('-# Administrator view · Only you can see this response. Refresh is available for 15 minutes; run /server-status for a new view.'),
+  ]);
+}
 function buildHealthDashboard({ snapshot, nonce, emojiIds = {}, page = 'overview' } = {}) {
   if (typeof nonce !== 'string' || !/^[a-f0-9]{24}$/.test(nonce) || !snapshot || !Array.isArray(snapshot.features)) throw new TypeError('Invalid health dashboard.');
   if (page === 'permissions') return buildPermissionDashboard({ snapshot, nonce, emojiIds });
+  if (page === 'setup') return buildSetupDashboard({ snapshot, nonce, emojiIds });
   const version = typeof snapshot.runner?.version === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(snapshot.runner.version)
     ? '`' + snapshot.runner.version + '`' : 'Not reported for this instance';
   const runnerLabels = { online: 'Online', offline: 'Reconnecting', starting: 'Starting', preparing: 'Preparing an update',
@@ -98,4 +137,4 @@ function buildHealthDashboard({ snapshot, nonce, emojiIds = {}, page = 'overview
 }
 function buildHealthNotice(content) { return message([text('## 🛡️ Server Health'), text(content)]); }
 
-module.exports = { HEALTH_VERSION, HEALTH_PREFIX, HEALTH_PERMISSIONS_PREFIX, HEALTH_OVERVIEW_PREFIX, buildHealthDashboard, buildHealthNotice };
+module.exports = { HEALTH_VERSION, HEALTH_PREFIX, HEALTH_PERMISSIONS_PREFIX, HEALTH_OVERVIEW_PREFIX, HEALTH_SETUP_PREFIX, buildHealthDashboard, buildHealthNotice };

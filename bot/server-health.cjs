@@ -7,8 +7,9 @@ const { dataDirectory, readJson, writeJson, lock, problem, safeCode, snowflake, 
 const { readEmojiIds } = require('./community-theme.cjs');
 const { assertCurrentAdministrator } = require('./admin-authority.cjs');
 const { isGatewayReady } = require('./gateway-state.cjs');
+const { inspectSetup, SETUP_TIMEOUT_MS } = require('./setup-diagnostics.cjs');
 const { HEALTH_VERSION: VERSION, HEALTH_PREFIX: PREFIX, HEALTH_PERMISSIONS_PREFIX: PERMISSIONS_PREFIX,
-  HEALTH_OVERVIEW_PREFIX: OVERVIEW_PREFIX, buildHealthDashboard, buildHealthNotice } = require('./server-health-content.cjs');
+  HEALTH_OVERVIEW_PREFIX: OVERVIEW_PREFIX, HEALTH_SETUP_PREFIX: SETUP_PREFIX, buildHealthDashboard, buildHealthNotice } = require('./server-health-content.cjs');
 
 const COMMAND = Object.freeze({ type: ApplicationCommandType.ChatInput, name: 'server-status',
   description: 'View private Pet Crackers bot and server-system health.', defaultMemberPermissions: P.Administrator,
@@ -33,6 +34,7 @@ const VIEW_TTL = 15 * 60_000;
 const PERMISSION_CACHE_MS = 30_000;
 const PERMISSION_TIMEOUT_MS = 6000;
 const permissionCache = new WeakMap();
+const setupCache = new WeakMap();
 const PERMISSION_ERRORS = new Set(['MISSING_PERMISSIONS', 'DISCORD_PERMISSION_DENIED', 'AUTOMOD_PERMISSION_DENIED']);
 const PUBLIC_PERMISSIONS = [P.ViewChannel, P.SendMessages, P.ReadMessageHistory];
 const TICKET_PERMISSIONS = [...PUBLIC_PERMISSIONS, P.AttachFiles, P.ManageChannels, P.ManageRoles,
@@ -89,6 +91,7 @@ const HELP = Object.freeze({
   EMOJI_CREATE_UNCERTAIN: 'Checking an uncertain emoji upload; no duplicate is created.',
   EMOJI_STATE_UNCERTAIN: 'Discord emoji evidence is incomplete; the saved icon pack is preserved.',
   ROLE_CREATE_UNCERTAIN: 'Checking an uncertain role creation; no duplicate is created.',
+  ROLE_CHANGE_PENDING: 'Saved role selections are waiting for their next safe retry.',
   HISTORY_UNCERTAIN: 'Discord history could not be verified; retrying safely.',
   STATE_INVALID: 'Saved setup data needs review; it has not been reset.',
   STATE_WRITE_FAILED: 'Persistent storage could not be updated; retrying safely.',
@@ -121,11 +124,13 @@ function viewPath(dir, userId) {
   return path.join(dir, 'server-health', 'views', userId + '.json');
 }
 function viewMessageIds(id, page) {
-  return [PREFIX + id, (page === 'permissions' ? OVERVIEW_PREFIX : PERMISSIONS_PREFIX) + id];
+  return [PREFIX + id, ...[['overview', OVERVIEW_PREFIX], ['permissions', PERMISSIONS_PREFIX], ['setup', SETUP_PREFIX]]
+    .filter(([key]) => key !== page).map(([, prefix]) => prefix + id)];
 }
 function isHealthMessage(message, botId, id) {
   // Old refresh-only views remain usable through their existing short expiry.
-  return [[PREFIX + id], viewMessageIds(id, 'overview'), viewMessageIds(id, 'permissions')]
+  return [[PREFIX + id], [PREFIX + id, PERMISSIONS_PREFIX + id], [PREFIX + id, OVERVIEW_PREFIX + id],
+    ...['overview', 'permissions', 'setup'].map(page => viewMessageIds(id, page))]
     .some(ids => isOwnedInteractionReply(message, botId, ids));
 }
 function isoDate(value) {
@@ -184,6 +189,23 @@ async function bound(client, dir, create = false) {
   } else state = validateState(raw, context);
   return { ...context, state };
 }
+async function dashboardContext(client, dir) {
+  try { return await bound(client, dir); }
+  catch (error) {
+    if (!['LAYOUT_PENDING', 'STATE_INVALID'].includes(error?.code)) throw error;
+    // Diagnostics must stay usable when the very setup being diagnosed is
+    // missing or corrupt. Only an existing independently validated health
+    // command binding may supply a read-only context; never create or repair it.
+    const raw = await readJson(statePath(dir), 8192);
+    if (!object(raw) || !snowflake(raw.guildId) || !snowflake(client.user?.id)) throw problem('STATE_INVALID');
+    const guild = client.guilds.cache.get(raw.guildId);
+    if (!guild || guild.id !== raw.guildId || guild.available === false) throw problem('SAVED_GUILD_UNAVAILABLE');
+    const context = { layout: null, guild, botId: client.user.id };
+    const state = validateState(raw, context);
+    if (!state.commandId || !state.commandSignature) throw problem('LAYOUT_PENDING');
+    return { ...context, state, layoutIssue: error.code };
+  }
+}
 function commandBelongs(command, context) {
   return command && snowflake(command.id) && command.applicationId === context.botId && command.guildId === context.guild.id;
 }
@@ -237,6 +259,10 @@ async function statusProjection(dir, filename, label, guildId, timestamp) {
   if (['giveaways-status.json', 'game-codes-status.json'].includes(filename) && raw.code === 'INTEGRITY_CHECK_PENDING' &&
       Number.isSafeInteger(raw.integrityRemaining) && raw.integrityRemaining >= 0 && raw.integrityRemaining <= 1000) {
     row.help = `Checking saved entries: ${raw.integrityRemaining} remaining. New entries resume after verification.`;
+  }
+  if (filename === 'member-hub-status.json' && raw.code === 'ROLE_CHANGE_PENDING' &&
+      Number.isSafeInteger(raw.pendingRoles) && raw.pendingRoles > 0 && raw.pendingRoles <= 1000) {
+    row.help = `Saved role selections awaiting a safe retry: ${raw.pendingRoles}. Existing selections are preserved.`;
   }
   if (filename === 'server-guard-status.json') {
     const protection = typeof raw.mentionProtection === 'string' ? raw.mentionProtection : null;
@@ -372,6 +398,14 @@ async function readHealthSnapshot(client, dir, context, options = {}) {
   const timestamp = now(options);
   const projections = await Promise.all(STATUS_FILES.map(([filename, label]) => statusProjection(dir, filename, label, context.guild.id, timestamp)));
   const features = projections.map(projection => projection.row);
+  if (['LAYOUT_PENDING', 'STATE_INVALID'].includes(context.layoutIssue)) {
+    // A previous successful setup report must not conceal a current root-state
+    // failure. Do not copy any contents of the invalid file into this view.
+    features[0] = { label: 'Channel layout', phase: 'attention', checkedAt: new Date(timestamp).toISOString(),
+      help: context.layoutIssue === 'LAYOUT_PENDING'
+        ? 'The saved channel setup is missing. Restore the existing setup file; no new setup was created.'
+        : 'The saved channel setup is invalid. Review or restore the existing file; it has not been reset.' };
+  }
   let runner = null;
   try {
     const raw = await readJson(path.join(dir, 'runner-status.json'), MAX_STATUS_BYTES);
@@ -391,10 +425,26 @@ async function readHealthSnapshot(client, dir, context, options = {}) {
   const rawUptime = client.uptime;
   const permissions = options.includePermissions === true
     ? await readPermissionChecks(client, dir, context, projections.map(projection => projection.probe).filter(Boolean), options) : null;
+  const setup = options.includeSetup === true ? await readSetupChecks(client, dir, context, options) : null;
   return { connected: isGatewayReady(client),
     ping: Number.isFinite(rawPing) && rawPing >= 0 && rawPing <= 600000 ? rawPing : null,
     uptime: Number.isSafeInteger(rawUptime) && rawUptime >= 0 ? rawUptime : null,
-    runner, features, ...(permissions ? { permissions } : {}), checkedAt: new Date(now(options)).toISOString() };
+    runner, features, ...(permissions ? { permissions } : {}), ...(setup ? { setup } : {}), checkedAt: new Date(now(options)).toISOString() };
+}
+async function readSetupChecks(client, dir, context, options) {
+  const timeoutMs = options.setupTimeoutMs ?? SETUP_TIMEOUT_MS;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > SETUP_TIMEOUT_MS) throw problem('STATE_INVALID');
+  const signature = JSON.stringify({ dir, guildId: context.guild.id, botId: context.botId });
+  return lock(dir + ':server-health-setup', async () => {
+    const timestamp = now(options);
+    const cached = setupCache.get(context.guild);
+    if (cached?.signature === signature && timestamp >= cached.timestamp && timestamp - cached.timestamp < PERMISSION_CACHE_MS) {
+      return { ...JSON.parse(JSON.stringify(cached.result)), cached: true };
+    }
+    const result = await inspectSetup(client, dir, context, { now: options.now, timeoutMs });
+    setupCache.set(context.guild, { signature, timestamp, result });
+    return { ...JSON.parse(JSON.stringify(result)), cached: false };
+  });
 }
 function validateView(view, interaction, context, id, options) {
   if (!object(view) || view.schema !== 1 || view.nonce !== id || !nonce(id) ||
@@ -404,7 +454,7 @@ function validateView(view, interaction, context, id, options) {
       !Number.isSafeInteger(view.expiresAt) || !snowflake(view.lastInteractionId) ||
       !isHealthMessage(interaction.message, context.botId, id) ||
       !(Number(interaction.message.flags?.bitfield ?? interaction.message.flags ?? 0) & MessageFlags.Ephemeral)) throw problem('VIEW_INVALID');
-  if (view.page !== undefined && !['overview', 'permissions'].includes(view.page)) throw problem('VIEW_INVALID');
+  if (view.page !== undefined && !['overview', 'permissions', 'setup'].includes(view.page)) throw problem('VIEW_INVALID');
   if (view.expiresAt <= now(options)) throw problem('VIEW_EXPIRED');
   return view;
 }
@@ -412,7 +462,7 @@ async function showDashboard(dir, interaction, options, acknowledgement, id = nu
   return lock(dir + ':server-health-view:' + interaction.user.id, async () => {
     const ack = await acknowledgement;
     if (!ack.ok) throw ack.error;
-    const context = await bound(interaction.client, dir);
+    const context = await dashboardContext(interaction.client, dir);
     if (interaction.guildId !== context.guild.id) throw problem('GUILD_BINDING_CONFLICT');
     if (!administrator(interaction, context.guild)) throw problem('ACTION_FORBIDDEN');
     let view;
@@ -429,8 +479,12 @@ async function showDashboard(dir, interaction, options, acknowledgement, id = nu
         guildId: context.guild.id, botId: context.botId, channelId: interaction.channelId, messageId: null,
         lastInteractionId: interaction.id, expiresAt: now(options) + VIEW_TTL, page: 'overview' };
     }
+    // Setup inspection is explicit and can enumerate server resources. Check
+    // current caller authority before starting it and again before its result.
+    if (view.page === 'setup') await assertCurrentAdministrator(context.guild, interaction.user.id);
     const [snapshot, emojiIds] = await Promise.all([
-      readHealthSnapshot(interaction.client, dir, context, { ...options, includePermissions: view.page === 'permissions' }), readEmojiIds(dir, context.guild),
+      readHealthSnapshot(interaction.client, dir, context, { ...options, includePermissions: view.page === 'permissions',
+        includeSetup: view.page === 'setup' }), readEmojiIds(dir, context.guild),
     ]);
     // A permission probe or queued refresh can outlive the interaction's old
     // administrator snapshot. Validate current authority immediately before
@@ -450,7 +504,7 @@ async function showDashboard(dir, interaction, options, acknowledgement, id = nu
 async function handleServerHealthInteraction(interaction, options = {}) {
   const command = interaction?.isChatInputCommand?.() && interaction.commandName === COMMAND.name;
   const action = interaction?.isButton?.() && typeof interaction.customId === 'string'
-    ? [[PREFIX, null], [PERMISSIONS_PREFIX, 'permissions'], [OVERVIEW_PREFIX, 'overview']].find(([prefix]) =>
+    ? [[PREFIX, null], [PERMISSIONS_PREFIX, 'permissions'], [OVERVIEW_PREFIX, 'overview'], [SETUP_PREFIX, 'setup']].find(([prefix]) =>
       interaction.customId.startsWith(prefix) && nonce(interaction.customId.slice(prefix.length))) : null;
   const refresh = !!action;
   if ((!command && !refresh) || ![interaction.id, interaction.guildId, interaction.channelId, interaction.user?.id].every(snowflake) ||

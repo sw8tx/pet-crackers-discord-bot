@@ -11,7 +11,8 @@ const {
 } = require('../bot/node_modules/discord.js');
 const { provisionServerHealth, handleServerHealthInteraction, readHealthSnapshot, COMMAND, STATUS_FILES } = require('../bot/server-health.cjs');
 const { HEALTH_PREFIX: PREFIX, HEALTH_PERMISSIONS_PREFIX: PERMISSIONS_PREFIX,
-  HEALTH_OVERVIEW_PREFIX: OVERVIEW_PREFIX, buildHealthDashboard } = require('../bot/server-health-content.cjs');
+  HEALTH_OVERVIEW_PREFIX: OVERVIEW_PREFIX, HEALTH_SETUP_PREFIX: SETUP_PREFIX, buildHealthDashboard } = require('../bot/server-health-content.cjs');
+const { SETUP_ISSUE_TEXT } = require('../bot/setup-diagnostics.cjs');
 
 const GUILD = '100000000000000001';
 const OTHER_GUILD = '100000000000000002';
@@ -185,6 +186,24 @@ async function permissionFailure(env, filename, changes = {}) {
   await fs.writeFile(path.join(env.dir, filename), JSON.stringify({ status: 'pending', code: 'MISSING_PERMISSIONS',
     guildId: GUILD, updatedAt: new Date(env.time).toISOString(), ...changes }));
 }
+function prepareSetupReads(env) {
+  env.setupReads = [];
+  const everyone = { id: GUILD, guild: env.guild, name: '@everyone', managed: false, rawPosition: 0,
+    permissions: new PermissionsBitField(P.ViewChannel) };
+  env.guild.roles.everyone = everyone;
+  env.guild.roles.cache = new Collection([[GUILD, everyone]]);
+  env.guild.roles.fetch = async () => {
+    env.setupReads.push('roles');
+    await env.setupGuard?.('roles');
+    return new Collection(env.guild.roles.cache);
+  };
+  env.guild.channels = { fetch: async (...args) => {
+    assert.deepEqual(args, []);
+    env.setupReads.push('channels');
+    await env.setupGuard?.('channels');
+    return new Collection();
+  } };
+}
 function permissionSnapshot(env, changes = {}) {
   return readHealthSnapshot(env.client, env.dir, { guild: env.guild, layout: env.layout, botId: BOT },
     { ...opts(env), includePermissions: true, ...changes });
@@ -316,6 +335,54 @@ test('unavailable current administrator evidence exposes no dashboard, raw error
   assert.match(responseText(event), /administrator access could not be verified/i);
   assert.doesNotMatch(responseText(event), /PRIVATE_DISCORD_ERROR|Connected|XP & ranks/);
   await assert.rejects(readView(env), { code: 'ENOENT' });
+});
+
+test('a saved health binding keeps root-layout failures diagnosable without repairing setup', async t => {
+  for (const kind of ['missing', 'invalid-json', 'duplicate-id', 'unknown-key']) {
+    const env = await prepared(t);
+    await writeStatuses(env);
+    const file = path.join(env.dir, 'server-layout.json');
+    let bytes;
+    if (kind === 'missing') await fs.unlink(file);
+    else {
+      const state = JSON.parse(await fs.readFile(file, 'utf8'));
+      if (kind === 'duplicate-id') state.channelIds.rules = CHANNEL;
+      if (kind === 'unknown-key') state.channelIds.secret = '200000000000000099';
+      bytes = kind === 'invalid-json' ? '{broken-private-detail' : JSON.stringify(state);
+      await fs.writeFile(file, bytes);
+    }
+    const event = await dashboard(env);
+    assert.match(responseText(event), /Server Health/, kind);
+    assert.match(responseText(event), kind === 'missing' ? /saved channel setup is missing/i : /saved channel setup is invalid/i, kind);
+    assert.match(responseText(event), /XP & ranks/, kind);
+    assert.doesNotMatch(responseText(event), /broken-private-detail|200000000000000099/);
+    assert.equal(env.mutations.length, 1, 'Only the initial command registration is allowed.');
+    if (kind === 'missing') await assert.rejects(fs.readFile(file), { code: 'ENOENT' });
+    else assert.equal(await fs.readFile(file, 'utf8'), bytes);
+    const view = await readView(env);
+    const repeated = refresh(env, view); await handle(env, repeated);
+    assert.match(responseText(repeated), /Server Health/);
+  }
+});
+
+test('layout-independent diagnosis still requires the exact saved command, server, bot and current administrator', async t => {
+  for (const kind of ['missing-health', 'invalid-health', 'wrong-bot', 'wrong-command', 'wrong-server', 'revoked']) {
+    const env = await prepared(t);
+    await fs.unlink(path.join(env.dir, 'server-layout.json'));
+    const health = path.join(env.dir, 'server-health.json');
+    if (kind === 'missing-health') await fs.unlink(health);
+    if (['invalid-health', 'wrong-bot', 'wrong-server'].includes(kind)) {
+      const state = await readState(env);
+      if (kind === 'wrong-bot') state.botId = OTHER;
+      if (kind === 'wrong-server') state.guildId = OTHER_GUILD;
+      await fs.writeFile(health, kind === 'invalid-health' ? '[]' : JSON.stringify(state));
+    }
+    if (kind === 'revoked') { env.guild.ownerId = OTHER; env.currentAdmin = false; }
+    const event = await dashboard(env, kind === 'wrong-command' ? { commandId: '700000000000000099' } : {});
+    assert.doesNotMatch(responseText(event), /XP & ranks|Running release/, kind);
+    await assert.rejects(readView(env), { code: 'ENOENT' });
+    assert.equal(env.mutations.length, 1);
+  }
 });
 
 test('uncertain initial health acknowledgements never trigger another response or change the saved private view', async t => {
@@ -866,4 +933,102 @@ test('old refresh-only private views upgrade within their original binding and p
   const payload = buildHealthDashboard({ snapshot, nonce: view.nonce, page: 'permissions' });
   validateV2(payload);
   assert.ok(payloadText(payload).length < 3000);
+});
+
+test('Setup Checks is an explicit private page and current authority surrounds its resource reads', async t => {
+  const env = await prepared(t); prepareSetupReads(env);
+  await writeStatuses(env);
+  await dashboard(env);
+  assert.equal(env.setupReads.includes('channels'), false, 'Overview must not enumerate channels.');
+  const view = await readView(env);
+  const event = refresh(env, view, { customId: SETUP_PREFIX + view.nonce });
+  env.setupReads.length = 0;
+  env.setupGuard = async () => assert.equal(event.deferred, true);
+  const layoutBytes = await fs.readFile(path.join(env.dir, 'server-layout.json'), 'utf8');
+  await handle(env, event);
+  assert.equal((await readView(env)).page, 'setup');
+  assert.deepEqual(env.setupReads, ['roles', 'roles', 'channels', 'roles']);
+  assert.match(responseText(event), /Setup Checks|Channels & categories|Level roles|Custom emoji pack/);
+  assert.match(responseText(event), /No saved setup binding/);
+  assert.doesNotMatch(responseText(event), new RegExp([GUILD, CHANNEL, BOT].join('|')));
+  assert.equal(env.mutations.length, 1);
+  assert.equal(await fs.readFile(path.join(env.dir, 'server-layout.json'), 'utf8'), layoutBytes);
+  const cachedView = await readView(env);
+  const cached = refresh(env, cachedView); await handle(env, cached);
+  assert.match(responseText(cached), /Shared result from the last 30 seconds/);
+  assert.equal(env.setupReads.filter(stage => stage === 'channels').length, 1);
+  const back = refresh(env, await readView(env), { customId: OVERVIEW_PREFIX + view.nonce });
+  await handle(env, back);
+  assert.equal((await readView(env)).page, 'overview');
+  assert.equal(env.setupReads.filter(stage => stage === 'channels').length, 1);
+});
+
+test('concurrent Setup Checks share their bounded cache and clock changes cannot extend it', async t => {
+  const env = await prepared(t); prepareSetupReads(env);
+  const context = { guild: env.guild, botId: BOT };
+  const read = () => readHealthSnapshot(env.client, env.dir, context, { ...opts(env), includeSetup: true });
+  const [first, second] = await Promise.all([read(), read()]);
+  assert.equal([first, second].filter(item => item.setup.cached).length, 1);
+  assert.deepEqual(env.setupReads, ['roles', 'channels']);
+  first.setup.layout.issues.push({ code: 'SECRET_MUTATED_PROJECTION' });
+  const third = await read();
+  assert.doesNotMatch(JSON.stringify(third), /SECRET_MUTATED_PROJECTION/);
+  env.time += 30_000; await read();
+  assert.equal(env.setupReads.length, 4);
+  env.time -= 31_000; await read();
+  assert.equal(env.setupReads.length, 6);
+});
+
+test('administrator revocation during Setup Checks withholds the result and preserves the existing view', async t => {
+  const env = await prepared(t); prepareSetupReads(env);
+  await dashboard(env);
+  const view = await readView(env);
+  env.setupGuard = async stage => {
+    if (stage === 'channels') { env.guild.ownerId = OTHER; env.currentAdmin = false; }
+  };
+  const event = refresh(env, view, { customId: SETUP_PREFIX + view.nonce });
+  await handle(env, event);
+  assert.match(responseText(event), /Only server administrators/);
+  assert.doesNotMatch(responseText(event), /Channels & categories|Saved resources|Checks passed/);
+  assert.deepEqual(await readView(env), view);
+  assert.equal(event.calls.some(call => call.action === 'edit'), false);
+});
+
+test('untrusted Setup Checks sources cannot enumerate resources or consume an existing view', async t => {
+  for (const kind of ['expired', 'other-user', 'foreign-message', 'not-admin', 'revoked']) {
+    const env = await prepared(t); prepareSetupReads(env);
+    await dashboard(env);
+    const view = await readView(env);
+    env.setupReads.length = 0;
+    const event = refresh(env, view, { customId: SETUP_PREFIX + view.nonce });
+    if (kind === 'expired') env.time += 15 * 60_000;
+    if (kind === 'other-user') event.user = { id: OTHER, bot: false };
+    if (kind === 'foreign-message') event.message = { ...event.message, id: '600000000000000099' };
+    if (kind === 'not-admin') { env.guild.ownerId = OTHER; event.memberPermissions = new PermissionsBitField(); }
+    if (kind === 'revoked') { env.guild.ownerId = OTHER; env.currentAdmin = false; }
+    await handle(env, event);
+    assert.equal(env.setupReads.includes('channels'), false, kind);
+    assert.deepEqual(await readView(env), view);
+    assert.equal(event.calls.some(call => call.action === 'edit'), false, kind);
+  }
+});
+
+test('Setup Checks uses safe empty states for damaged root bindings and bounded fixed-text rendering', async t => {
+  const env = await prepared(t); prepareSetupReads(env);
+  await dashboard(env);
+  const view = await readView(env);
+  await fs.writeFile(path.join(env.dir, 'server-layout.json'), '{PRIVATE_RAW_STATE');
+  const event = refresh(env, view, { customId: SETUP_PREFIX + view.nonce });
+  await handle(env, event);
+  assert.match(responseText(event), /Saved setup data could not be validated/);
+  assert.doesNotMatch(responseText(event), /PRIVATE_RAW_STATE/);
+  assert.equal(env.setupReads.includes('channels'), false);
+  const invalid = { state: 'attention', saved: -4, present: 'PRIVATE_COUNT', ready: 100000,
+    issues: [{ code: 'PRIVATE_RAW_ERROR' }, ...Object.keys(SETUP_ISSUE_TEXT).map(code => ({ code, count: 100000 }))] };
+  const payload = buildHealthDashboard({ snapshot: { features: [], setup: { checkedAt: new Date(TIME).toISOString(),
+    layout: invalid, roles: invalid, emojis: invalid } }, nonce: view.nonce, page: 'setup' });
+  validateV2(payload);
+  assert.doesNotMatch(payloadText(payload), /PRIVATE_|100000|-4/);
+  assert.ok(payloadText(payload).length < 4000);
+  assert.match(payloadText(payload), /further checks need attention/);
 });

@@ -306,13 +306,23 @@ async function reconcileMember(dir, state, roles, userId, timestamp) {
   const mutate = async (kind, roleId) => {
     // A grant or lower-role cleanup must not use a channel snapshot from an
     // earlier member in the retry batch, or from before the previous mutation.
-    await assertRoleMutationSafety(roles.guild, { botId: roles.botId,
+    const safety = await assertRoleMutationSafety(roles.guild, { botId: roles.botId,
       roles: LEVEL_ROLES.map(spec => ({ id: roles.roleIds[String(spec.level)], name: spec.name })),
       sourceIds: [roles.layout.channelIds.general, roles.layout.channelIds.media].filter(snowflake) });
     // Every attempted mutation is durable before dispatch; singular roles use
     // Discord's idempotent PUT/DELETE routes, never member.roles.set().
+    const previousAttempt = record.roleAttempt;
     record.roleAttempt = { kind, roleId, issuedAt: timestamp };
     await saveState(dir, state);
+    try { safety.assertCurrent(); }
+    catch (error) {
+      // Gateway role/channel changes can arrive while the intent is written.
+      // This attempt has not been sent. Retain any older uncertain attempt,
+      // without claiming a fresh PUT/DELETE which never left this process.
+      record.roleAttempt = previousAttempt;
+      await saveState(dir, state);
+      throw error;
+    }
     try { await member.roles[kind](roleId, 'Pet Crackers earned community level'); }
     catch (error) {
       // A definitive rejection cannot establish ownership on a later manual add.

@@ -550,6 +550,104 @@ test('fresh guild permission and hierarchy checks after member lookup prevent un
   }
 });
 
+test('a role privilege change while saving the XP grant intent stops its unsent PUT and retains the earned XP', async t => {
+  const env = await environment(t); await seedXp(env, 90);
+  const target = env.roles.get(env.roleIds[1]);
+  const rename = fs.rename; let changed = false;
+  t.mock.method(fs, 'rename', async (from, to) => {
+    const result = await rename(from, to);
+    if (!changed && to === statePath(env)) {
+      const saved = (await readState(env)).members[USER_ID];
+      if (saved?.roleAttempt?.kind === 'add') { target.permissions.add(P.Administrator); changed = true; }
+    }
+    return result;
+  });
+  const result = await xp(env, message(env));
+  assert.equal(changed, true);
+  assert.equal(result.awarded, 15);
+  assert.equal(result.code, 'ROLE_NAME_CONFLICT');
+  assert.equal(env.mutations.length, 0, 'No role PUT may use the permissions from before intent persistence.');
+  const pending = (await readState(env)).members[USER_ID];
+  assert.equal(pending.xp, 105); assert.equal(pending.roleWork, true); assert.equal(pending.roleAttempt, null);
+  target.permissions.remove(P.Administrator); env.clock = pending.nextRoleRetryAt;
+  assert.equal((await run(env)).status, 'complete');
+  assert.deepEqual(env.mutations.map(({ kind, id }) => ({ kind, id })), [{ kind: 'add', id: target.id }]);
+});
+
+test('a channel deny observed while saving lower-role cleanup stops its DELETE and preserves owned recovery', async t => {
+  const env = await environment(t); await seedXp(env, 2490);
+  env.members.get(USER_ID).add(env.roleIds[1]);
+  const saved = await readState(env); saved.members[USER_ID].ownedRoleIds = [env.roleIds[1]]; await writeState(env, saved);
+  const channel = env.channels.get(GENERAL_ID); const rename = fs.rename; let changed = false;
+  t.mock.method(fs, 'rename', async (from, to) => {
+    const result = await rename(from, to);
+    if (!changed && to === statePath(env)) {
+      const record = (await readState(env)).members[USER_ID];
+      if (record?.roleAttempt?.kind === 'remove') {
+        channel.permissionOverwrites.cache.set(env.roleIds[1], { id: env.roleIds[1], type: OverwriteType.Role,
+          allow: new PermissionsBitField(), deny: new PermissionsBitField(P.ViewChannel) });
+        changed = true;
+      }
+    }
+    return result;
+  });
+  const result = await xp(env, message(env));
+  assert.equal(changed, true); assert.equal(result.code, 'ROLE_ACCESS_CONFLICT');
+  assert.deepEqual(env.mutations.map(({ kind, id }) => ({ kind, id })), [{ kind: 'add', id: env.roleIds[5] }]);
+  const pending = (await readState(env)).members[USER_ID];
+  assert.equal(pending.roleAttempt, null); assert.equal(pending.roleWork, true);
+  assert.deepEqual(pending.ownedRoleIds, [env.roleIds[1], env.roleIds[5]]);
+  channel.permissionOverwrites.cache.clear(); env.clock = pending.nextRoleRetryAt;
+  assert.equal((await run(env)).status, 'complete');
+  assert.deepEqual(env.mutations.map(({ kind, id }) => ({ kind, id })), [
+    { kind: 'add', id: env.roleIds[5] }, { kind: 'remove', id: env.roleIds[1] },
+  ]);
+});
+
+test('a stopped unsent retry preserves the exact older uncertain XP-role attempt', async t => {
+  const env = await environment(t); await seedXp(env, 105);
+  const prior = { kind: 'add', roleId: env.roleIds[1], issuedAt: env.clock - 60_000 };
+  const state = await readState(env);
+  Object.assign(state.members[USER_ID], { roleWork: true, roleAttempt: prior });
+  await writeState(env, state);
+  const target = env.roles.get(prior.roleId); const rename = fs.rename; let changed = false;
+  t.mock.method(fs, 'rename', async (from, to) => {
+    const result = await rename(from, to);
+    if (!changed && to === statePath(env)) {
+      const current = (await readState(env)).members[USER_ID].roleAttempt;
+      if (current?.issuedAt === env.clock) { target.permissions.add(P.Administrator); changed = true; }
+    }
+    return result;
+  });
+  assert.equal((await run(env)).code, 'ROLE_NAME_CONFLICT');
+  assert.equal(changed, true); assert.equal(env.mutations.length, 0);
+  assert.deepEqual((await readState(env)).members[USER_ID].roleAttempt, prior,
+    'No new REST call was sent, but earlier uncertain ownership evidence must remain recoverable.');
+});
+
+test('a newly observed private-access channel during XP intent persistence invalidates the old complete snapshot', async t => {
+  const env = await environment(t); await seedXp(env, 90);
+  const id = '200000000000000099'; let created = false; const rename = fs.rename;
+  const channel = { id, guildId: GUILD_ID, type: ChannelType.GuildText,
+    permissionOverwrites: { cache: new Collection([[env.roleIds[1], { id: env.roleIds[1], type: OverwriteType.Role,
+      allow: new PermissionsBitField(P.ViewChannel), deny: new PermissionsBitField() }]]) } };
+  t.mock.method(fs, 'rename', async (from, to) => {
+    const result = await rename(from, to);
+    if (!created && to === statePath(env) && (await readState(env)).members[USER_ID]?.roleAttempt?.kind === 'add') {
+      created = true; env.channels.set(id, channel); env.guild.channels.cache.set(id, channel);
+    }
+    return result;
+  });
+  const result = await xp(env, message(env));
+  assert.equal(created, true); assert.equal(result.code, 'ROLE_STATE_UNCERTAIN');
+  assert.equal(env.mutations.length, 0);
+  const pending = (await readState(env)).members[USER_ID];
+  assert.equal(pending.roleAttempt, null); assert.equal(pending.xp, 105); assert.equal(pending.roleWork, true);
+  channel.permissionOverwrites.cache.clear(); env.clock = pending.nextRoleRetryAt;
+  assert.equal((await run(env)).status, 'complete');
+  assert.equal(env.mutations.length, 1);
+});
+
 test('uncertain successful PUT recovers from fresh member state after restart without duplicate XP or role mutation', async t => {
   const env = await environment(t);
   await seedXp(env, 90);

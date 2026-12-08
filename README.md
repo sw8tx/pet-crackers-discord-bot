@@ -4,6 +4,16 @@ Status: **🐾 Playing Pet Crackers**
 
 Dieses Projekt verbindet den Bot mit einem automatischen Updater. Der Discord-Token wird einmal auf deinem Windows-PC hinterlegt und bleibt bei Code-Updates erhalten. Für Updates ist kein GitHub-Token erforderlich.
 
+## Setup-Diagnose und zuverlässige Rollenaufträge · 2026.12.08.5
+
+- **Setup Checks:** `/server-status` hat eine zusätzliche private Administrator-Ansicht für die vier Kategorien, zwölf Kanäle, sieben Level-Rollen und 25 Custom-Emojis. Sie unterscheidet gespeicherte, aktuell gefundene und erfolgreich geprüfte Ressourcen. Fehlende Belege bleiben als unbekannt erkennbar. Manuelle Namen, Berechtigungen und gelöschte Ressourcen werden nicht automatisch repariert.
+- **Konkrete Hinweise:** Die Diagnose erkennt unpassende Kanaltypen und Kategorien, private statt öffentliche Ziele, Rollenrechte, Hierarchie, kanalbezogene Rollenüberschreibungen sowie eingeschränkte oder nicht verfügbare Emojis. Aufrufe teilen für 30 Sekunden ein Ergebnis; die eigentliche Bestandsabfrage hat eine gemeinsame Grenze von sechs Sekunden. Der aktuelle Administratorzugriff wird vor und nach dieser Abfrage geprüft.
+- **Beschädigte Einrichtung:** Ein bereits korrekt registrierter Statusbefehl bleibt zur Diagnose einer fehlenden oder beschädigten Kanalbindung nutzbar. Er verwendet ausschließlich seine bestehende Bot-/Server-/Befehlsbindung und legt keine neue Einrichtung an.
+- **Rollenfortschritt:** Der Member Hub zeigt noch ausstehende gespeicherte Rollenauswahlen als wartend an. Neu erteiltes Manage Roles wird bei der Level-Einrichtung frisch erkannt. Die XP-Rollenvergabe prüft außerdem nach dem dauerhaften Speichern ihres Auftrags, ob zwischenzeitlich beobachtete Rollen- oder Kanaländerungen den Vorgang unsicher machen.
+- **Icons und Schutzfälle:** Nicht allgemein nutzbare Custom-Emojis wechseln auf passende Unicode-Symbole, auch wenn ihre Einschränkungsrolle nicht im SDK-Cache liegt. Widersprüchliche Honeypot-Daten können keinen fremden Timeout als eigenen ausgeben und dadurch zum Löschen freigeben.
+
+Diese Änderungen werden als normales Bot-Update ausgeliefert. Vorhandene Tokens, Profile, Entscheidungen, Kanal-IDs und manuelle Einstellungen bleiben erhalten.
+
 ## Sichere Übergänge und private Ausgaben · 2026.12.08.4
 
 - **Sauberer Bot-Stopp:** Wenn der Launcher unerwartet verschwindet und die Prozessverbindung abbricht, nimmt der Bot keine neuen Aufgaben mehr an. Bereits laufende Arbeit nutzt dieselbe begrenzte Abschlussphase wie ein regulärer Neustart.

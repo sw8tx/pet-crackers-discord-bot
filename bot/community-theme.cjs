@@ -20,7 +20,10 @@ async function readEmojiIds(dataDir, guild) {
       if (!spec || !object(item) || !snowflake(item.id) || item.sha256 !== spec.sha256) continue;
       const current = guild.emojis?.cache?.get(item.id);
       if (!current || current.name !== name || current.available === false || current.animated || current.managed ||
-          (current.guild?.id && current.guild.id !== guild.id) || current.roles?.cache?.size) continue;
+          (current.guild?.id && current.guild.id !== guild.id) || current.roles?.cache?.size ||
+          // GuildEmojiRoleManager filters its public cache to known roles. A
+          // restricted but uncached role still prevents universal icon use.
+          (current._roles !== undefined && (!Array.isArray(current._roles) || current._roles.length))) continue;
       result[name] = item.id;
     }
     return result;
