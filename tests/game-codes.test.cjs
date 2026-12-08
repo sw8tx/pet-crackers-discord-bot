@@ -321,24 +321,45 @@ test('a code terminal write concurrent with its local integrity read neither dea
   const filename = path.join(env.dataDir, 'game-codes', 'items', record.nonce + '.json');
   const indexFile = path.join(env.dataDir, 'game-codes.json'); const index = await readIndex(env);
   delete index.records[record.nonce].queued; await fs.writeFile(indexFile, JSON.stringify(index));
-  const open = fs.open; let paused = false; let resume; let entered; let terminal;
+  const open = fs.open; const rename = fs.rename;
+  let paused = false; let replacing = false; let resume; let entered; let atRename; let closed;
+  let oldSnapshot; let durableEdits = 0;
   const gate = new Promise(resolve => { resume = resolve; });
   const reading = new Promise(resolve => { entered = resolve; });
-  const saved = new Promise(resolve => { terminal = resolve; });
+  const writing = new Promise(resolve => { atRename = resolve; });
+  const readClosed = new Promise(resolve => { closed = resolve; });
   t.mock.method(fs, 'open', async (file, ...args) => {
     const handle = await open(file, ...args);
     if (file === filename && !paused) {
-      paused = true; const read = handle.readFile.bind(handle);
-      handle.readFile = async (...readArgs) => { entered(); await gate; return read(...readArgs); };
+      paused = true; const read = handle.readFile.bind(handle); const close = handle.close.bind(handle);
+      handle.readFile = async (...readArgs) => {
+        entered(); await gate;
+        const source = await read(...readArgs); oldSnapshot = JSON.parse(source); return source;
+      };
+      handle.close = async () => { await close(); closed(); };
     }
     return handle;
   });
-  env.guild.beforeEdit = async message => { if (message.id === record.messageId) terminal(); };
+  t.mock.method(fs, 'rename', async (source, destination, ...args) => {
+    if (destination === filename && !replacing) {
+      replacing = true;
+      assert.equal(JSON.parse(await fs.readFile(source, 'utf8')).status, 'withdrawn');
+      // Windows may reject replacing an open destination. Signal the local
+      // writer, then let the old read close before the actual atomic replace.
+      atRename(); await readClosed;
+    }
+    return rename(source, destination, ...args);
+  });
+  env.guild.beforeEdit = async message => {
+    if (message.id !== record.messageId) return;
+    assert.equal((await readRecord(env, record.nonce)).status, 'withdrawn'); durableEdits++;
+  };
   const audit = run(env); await reading;
   const closing = handle(env, withdrawal(env, record, form));
-  try { await saved; } finally { resume(); }
+  try { await writing; } finally { resume(); }
   const [result] = await Promise.all([audit, closing]);
   assert.equal(result.status, 'complete');
+  assert.equal(oldSnapshot.status, 'listed'); assert.ok(durableEdits > 0);
   const final = await readRecord(env, record.nonce);
   assert.equal(final.status, 'withdrawn'); assert.equal(final.code, 'Launch_Code');
   const current = await readIndex(env);

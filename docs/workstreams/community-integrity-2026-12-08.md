@@ -94,3 +94,28 @@ This batch is limited to `bot/giveaways.cjs`, `bot/game-codes.cjs`, their two te
 files and this note. It requires independent review and root-managed release
 validation. No live Discord instance was accessed; no commit or publication was
 made by this workstream.
+
+## Windows CI test follow-up
+
+The published `.08.3` Linux run passed, but the two concurrent terminal-write
+tests timed out on Windows. Their artificial read gate held a record handle
+open until the later Discord card edit. That edit first required the terminal
+record's atomic replacement, which Windows can reject while the old handle is
+still open. The test therefore introduced a circular dependency absent from the
+normal bounded local audit.
+
+A deterministic Linux reproduction rejected replacements with `EBUSY` while the
+audit handle was open. Both original tests exhausted all five writer attempts
+and reached their unchanged five-second timeouts. The corrected tests release
+the held read when the writer reaches its atomic rename, and wait for the actual
+read handle to close before replacing the destination. They still overlap the
+state audit and record writer, verify the old open/listed snapshot, and assert a
+durable terminal result before any public edit, with the same saved winner/code
+and atomic queue release.
+
+Both corrected tests pass under the same sharing-conflict simulation, with no
+blocked replacement attempt. The ordinary feature suites still pass **88/88**.
+Neither test was skipped and neither timeout was increased. This follow-up
+changes only those two tests and this note; runtime files, immutable release
+contents and the update pointer are unchanged. Actual Windows confirmation
+remains the root-managed CI rerun.
