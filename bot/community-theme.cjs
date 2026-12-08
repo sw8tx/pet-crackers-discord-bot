@@ -28,6 +28,9 @@ const BANNERS = Object.freeze({
   'leaderboard': ['leaderboard.webp', 'Pet Crackers Leaderboard'],
   'playtest': ['playtest.webp', 'Pet Crackers Playtester'],
   'icon-pack': ['icon-pack.webp', 'Pet Crackers Icon Pack'],
+  general: ['general.webp', 'Pet Crackers General Chat'],
+  media: ['media.webp', 'Pet Crackers Media Gallery'],
+  updates: ['updates.webp', 'Pet Crackers Game Updates'],
 });
 
 // Decorative banners use fixed, versioned project assets. All headings,
@@ -36,7 +39,7 @@ function brandedBanner(name) {
   if (typeof name !== 'string' || !Object.hasOwn(BANNERS, name)) throw new TypeError('Unknown Pet Crackers banner.');
   const [filename, description] = BANNERS[name];
   return new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder()
-    .setURL('https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-1/' + filename)
+    .setURL('https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-2/' + filename)
     .setDescription(description));
 }
 function brandedPanelHeader(title, description, bannerName) {

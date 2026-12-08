@@ -33,6 +33,13 @@ const LIST = Object.freeze([
   { name: 'game-status', channel: 'updates', file: 'game-stats-panel.json' },
   { name: 'server-safety', file: 'server-guard.json', nested: true, guard: true, mutex: 'server-guard' },
   { name: 'announcements', channel: 'announcements', announcement: true },
+  // One verified, durable welcome/instructions post per other public text area.
+  // Voice and private moderation channels are never banner destinations.
+  { name: 'welcome-intro', channel: 'welcome', announcement: true, static: true },
+  { name: 'rules-intro', channel: 'rules', announcement: true, static: true },
+  { name: 'updates-intro', channel: 'updates', announcement: true, static: true },
+  { name: 'general-intro', channel: 'general', announcement: true, static: true },
+  { name: 'media-intro', channel: 'media', announcement: true, static: true },
 ]);
 const statusFile = dir => path.join(dir, 'repost-panels.json');
 const same = (a, b) => a && a === b;
@@ -76,6 +83,17 @@ async function destination(client, dir, row, context) {
   }
   return channel;
 }
+function simpleBannerMessage(title, banner, details) {
+  return {
+    flags: MessageFlags.IsComponentsV2,
+    components: [
+      new TextDisplayBuilder().setContent('## ' + title).toJSON(),
+      brandedBanner(banner).toJSON(),
+      new TextDisplayBuilder().setContent(details).toJSON(),
+    ],
+    allowedMentions: { parse: [], repliedUser: false },
+  };
+}
 async function content(row, context, dir, emojiIds) {
   const channels = context.layout.channelIds;
   switch (row.name) {
@@ -100,6 +118,16 @@ async function content(row, context, dir, emojiIds) {
       return buildGameStatsPanel({ state: data, timestamp: Date.now(), emojiIds });
     }
     case 'server-safety': return buildGuardPanel({ generalId: channels.general, emojiIds });
+    case 'welcome-intro': return simpleBannerMessage('Welcome to Pet Crackers', 'welcome',
+      'Welcome to our community! Read the server rules, select your roles using the Member Hub, and get ready for the game launch.');
+    case 'rules-intro': return simpleBannerMessage('Server Rules', 'rules',
+      'Be respectful, keep everyone safe, avoid spam and scams, and follow Discord and Roblox rules. Use the Server Rules button for the full guidance.');
+    case 'updates-intro': return simpleBannerMessage('Game Updates', 'updates',
+      'Official development updates, previews and patch notes will appear here. The Roblox experience is Coming Soon; no live game statistics are available yet.');
+    case 'general-intro': return simpleBannerMessage('General Chat', 'general',
+      'Meet the community, be kind to other players and keep conversations appropriate. For private help, use the Support Desk.');
+    case 'media-intro': return simpleBannerMessage('Media Gallery', 'media',
+      'Share your Pet Crackers screenshots, fan art and clips here. Keep posts safe, original and respectful of other creators.');
     case 'announcements': return {
       flags: MessageFlags.IsComponentsV2,
       components: [
@@ -290,6 +318,7 @@ async function refreshAnnouncement(client, dir, context, row, item) {
   const permitted = new Set([
     'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-v3/game-status.webp',
     'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-1/game-status.webp',
+    'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-1/announcements.webp',
   ]);
   if (!permitted.has(oldUrl)) throw problem('MESSAGE_CONFLICT');
   const sameChannel = await destination(client, dir, row, context);
@@ -316,7 +345,7 @@ async function repostPanels(client, options = {}) {
     let pending = 0;
     for (const row of LIST) {
       if (receipt.items[row.name]?.done) {
-        if (row.announcement) {
+        if (row.announcement && !row.static) {
           try { await refreshAnnouncement(client, dir, context, row, receipt.items[row.name]); }
           catch { pending++; }
         }

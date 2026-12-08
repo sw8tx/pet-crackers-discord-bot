@@ -109,11 +109,11 @@ test('full-width banners accept only fixed project artwork and leave native inst
   assert.equal(description.content, 'Choose a support area.');
   assert.equal(banner.type, ComponentType.MediaGallery);
   assert.equal(banner.items.length, 1);
-  assert.deepEqual(banner.items[0].media, { url: 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-1/support.webp' });
+  assert.deepEqual(banner.items[0].media, { url: 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-2/support.webp' });
   assert.equal(banner.items[0].description, 'Pet Crackers Support Desk');
   assert.deepEqual(createComponentBuilder(banner).toJSON(), banner);
   assert.equal(brandedBanner('levels').toJSON().items[0].media.url,
-    'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-1/levels.webp');
+    'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-2/levels.webp');
   for (const invalid of ['../support', 'https://example.com/image.webp', '__proto__', 'constructor', null, { toString: () => 'support' }]) {
     assert.throws(() => brandedBanner(invalid), /Unknown Pet Crackers banner/);
   }

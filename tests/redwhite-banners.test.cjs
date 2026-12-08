@@ -13,8 +13,8 @@ const { buildIconGuide } = require('../bot/member-hub-content.cjs');
 const names = ['welcome','rules','warning','links','creator','codes','giveaways',
   'levels','boosters','member-hub','support','applications','suggestions',
   'game-status','server-health','server-safety','bug-reports','announcements',
-  'profile','leaderboard','playtest','icon-pack'];
-const root = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-1/';
+  'profile','leaderboard','playtest','icon-pack','general','media','updates'];
+const root = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-2/';
 
 function galleryUrls(payload) {
   const values = [];
@@ -30,10 +30,10 @@ function galleryUrls(payload) {
   return values;
 }
 
-test('22 individual red/white banners are real nonempty WebP files with unique contents', async () => {
+test('25 individual red/white banners are real nonempty WebP files with unique contents', async () => {
   const hashes = new Set();
   for (const name of names) {
-    const data = await fs.readFile(path.join(__dirname, '../assets/panels/community-red-1', name + '.webp'));
+    const data = await fs.readFile(path.join(__dirname, '../assets/panels/community-red-2', name + '.webp'));
     assert.ok(data.length > 3000 && data.length < 150000, name);
     assert.equal(data.toString('ascii', 0, 4), 'RIFF');
     assert.equal(data.toString('ascii', 8, 12), 'WEBP');

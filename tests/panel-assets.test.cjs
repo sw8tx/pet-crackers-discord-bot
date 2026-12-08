@@ -8,12 +8,12 @@ const crypto = require('node:crypto');
 const { buildWelcomePanel, buildInfoReply } = require('../bot/panel-content.cjs');
 const { buildBugReportPanel, BUG_REPORT_BANNER_URL } = require('../bot/bug-report-content.cjs');
 
-const ASSET_ROOT = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-1/';
-const BANNER_URL = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-1/welcome.webp';
+const ASSET_ROOT = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-2/';
+const BANNER_URL = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-2/welcome.webp';
 const INFO_TOPICS = ['rules', 'levels', 'boosters', 'creator', 'links', 'codes', 'giveaways'];
-const ASSET_DIRECTORY = path.resolve(__dirname, '../assets/panels/community-red-1');
-const BANNER_FILE = path.resolve(__dirname, '../assets/panels/community-red-1/welcome.webp');
-const BUG_BANNER_FILE = path.resolve(__dirname, '../assets/panels/community-red-1/bug-reports.webp');
+const ASSET_DIRECTORY = path.resolve(__dirname, '../assets/panels/community-red-2');
+const BANNER_FILE = path.resolve(__dirname, '../assets/panels/community-red-2/welcome.webp');
+const BUG_BANNER_FILE = path.resolve(__dirname, '../assets/panels/community-red-2/bug-reports.webp');
 
 function mediaUrls(payload) {
   const found = [];
@@ -74,7 +74,7 @@ test('the welcome and private information panels use their unique new red-and-wh
   }
   assert.deepEqual(mediaUrls(buildInfoReply('visit_game')), []);
   assert.deepEqual(mediaUrls(buildBugReportPanel()), [BUG_REPORT_BANNER_URL]);
-  assert.equal(BUG_REPORT_BANNER_URL, 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-1/bug-reports.webp');
+  assert.equal(BUG_REPORT_BANNER_URL, 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-2/bug-reports.webp');
 });
 
 test('all nine referenced headers exist as distinct compact and structurally valid WebP banners', async () => {
@@ -88,7 +88,7 @@ test('all nine referenced headers exist as distinct compact and structurally val
     assert.ok(height >= 150 && height <= 1600, name + ' must have a usable banner height.');
     assert.ok(width / height >= 2 && width / height <= 6, name + ' must retain a wide banner composition.');
     if (name === 'bugs') {
-      assert.deepEqual({ width, height }, { width: 1200, height: 400 });
+      assert.deepEqual({ width, height }, { width: 1200, height: 480 });
       assert.ok(bytes.length > 3000, 'The new Bugs banner is a real image, not a placeholder.');
     }
     digests.add(crypto.createHash('sha256').update(bytes).digest('hex'));
