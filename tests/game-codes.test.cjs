@@ -412,7 +412,7 @@ test('real SDK emits bounded flat V2 cards, key artwork and native publish/withd
   const banner = custom.components.find(component => component.type === ComponentType.MediaGallery);
   assert.equal(banner.items.length, 1);
   assert.equal(banner.items[0].media.url,
-    'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-v2/codes.webp');
+    'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-1/codes.webp');
   for (const kind of ['add', 'withdraw']) {
     const modal = buildGameCodeModal({ nonce: id, recordNonce: 'b'.repeat(24), kind }).toJSON();
     assert.ok(modal.custom_id.length <= 100);

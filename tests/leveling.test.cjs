@@ -201,13 +201,16 @@ test('cumulative curve, all seven milestones, cap and clean SDK Components V2 ra
   assert.equal(rank.content, undefined);
   assert.equal(rank.embeds, undefined);
   assert.ok(rank.components.every(component => [10, 12, 14].includes(component.type)), 'Use flat native text, gallery and separators without a filled card.');
-  for (const payload of [rank, buildLeaderboard({})]) {
+  for (const [payload, asset, description] of [
+    [rank, 'levels', 'Pet Crackers Level Perks'],
+    [buildLeaderboard({}), 'leaderboard', 'Pet Crackers Leaderboard'],
+  ]) {
     assert.equal(payload.components[0].type, 10, 'Keep the heading readable independently of the artwork.');
     const galleries = payload.components.filter(component => component.type === 12);
     assert.equal(galleries.length, 1);
     assert.equal(galleries[0].items[0].media.url,
-      'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-v2/levels.webp');
-    assert.equal(galleries[0].items[0].description, 'Pet Crackers Community Levels');
+      'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-1/' + asset + '.webp');
+    assert.equal(galleries[0].items[0].description, description);
   }
   assert.match(allText(rank), /Level 1.*105 XP/);
   assert.match(allText(rank), /295 XP until Level 2/);
