@@ -209,7 +209,7 @@ test('cumulative curve, all seven milestones, cap and clean SDK Components V2 ra
     const galleries = payload.components.filter(component => component.type === 12);
     assert.equal(galleries.length, 1);
     assert.equal(galleries[0].items[0].media.url,
-      'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-1/' + asset + '.webp');
+      'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-2/' + asset + '.webp');
     assert.equal(galleries[0].items[0].description, description);
   }
   assert.match(allText(rank), /Level 1.*105 XP/);
