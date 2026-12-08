@@ -125,8 +125,10 @@ test('explicit one-time repost publishes eleven full native panels, binds new so
   const e=await env(t);
   assert.equal(REQUEST,'repost-2026-12-08-1');
   const first=await repostPanels(e.client,{dataDir:e.dir});
+  const receipt=JSON.parse(await fs.readFile(path.join(e.dir,'repost-panels.json'),'utf8'));
+  const missed=specs.filter(row=>!receipt.items[row[0]]?.done).map(row=>row[0]);
   assert.deepEqual({status:first.status,completed:first.completed,newlySent:first.newlySent},
-    {status:'complete',completed:11,newlySent:11});
+    {status:'complete',completed:11,newlySent:11}, 'Missing panel: '+missed.join(','));
   assert.equal(e.sends.length,11);
   for(const [name,key,file,nested] of specs){
     const hits=e.sends.filter(row=>row.channel===key);
@@ -154,7 +156,9 @@ test('a successfully posted panel with a lost network response is recovered once
   e.control.loseResponseOnce=true;
   const first=await repostPanels(e.client,{dataDir:e.dir});
   assert.equal(first.status,'pending');
-  assert.equal(first.pending,1);
+  const receipt=JSON.parse(await fs.readFile(path.join(e.dir,'repost-panels.json'),'utf8'));
+  const missed=specs.filter(row=>!receipt.items[row[0]]?.done).map(row=>row[0]);
+  assert.equal(first.pending,1,'Missing panels: '+missed.join(','));
   assert.equal(e.sends.length,11);
   const next=await repostPanels(e.client,{dataDir:e.dir});
   assert.equal(next.status,'complete');
