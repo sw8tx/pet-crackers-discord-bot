@@ -7,24 +7,36 @@ if (!token || /\s/.test(token)) {
   process.exit(78);
 }
 
+// A cloud move may connect before the private Windows records can be imported.
+// Only this explicit mode permits that connection; a typo must never silently
+// enable a fresh server setup. Switching mode requires a controlled restart.
+const migrationMode = process.env.PET_CRACKERS_MIGRATION_MODE || '';
+if (migrationMode !== '' && migrationMode !== 'pending') {
+  console.error('MIGRATION_MODE_INVALID: use pending or leave the setting empty.');
+  process.exit(78);
+}
+const migrationPending = migrationMode === 'pending';
+
 const { Client, Events, GatewayIntentBits, ActivityType } = require('discord.js');
 const { performance } = require('node:perf_hooks');
 const { isGatewayReady } = require('./gateway-state.cjs');
-const { provisionServerLayout } = require('./server-layout.cjs');
-const { provisionEmojis } = require('./emoji-import.cjs');
-const { provisionLevelRoles } = require('./level-roles.cjs');
-const { provisionCommunityPanel, handlePanelInteraction } = require('./community-panel.cjs');
-const { provisionBugReports, handleBugReportInteraction } = require('./bug-reports.cjs');
-const { provisionApplications, handleApplicationInteraction } = require('./applications.cjs');
-const { provisionSuggestions, handleSuggestionInteraction } = require('./suggestions.cjs');
-const { provisionLeveling, handleXpMessage, handleLevelInteraction } = require('./leveling.cjs');
-const { provisionMemberHub, handleMemberHubInteraction } = require('./member-hub.cjs');
-const { provisionGameStats, handleGameStatsInteraction } = require('./game-stats.cjs');
-const { provisionGiveaways, handleGiveawayInteraction } = require('./giveaways.cjs');
-const { provisionServerGuard, handleGuardMessage, handleGuardInteraction } = require('./server-guard.cjs');
-const { provisionSupportDesk, handleSupportInteraction } = require('./support-desk.cjs');
-const { provisionServerHealth, handleServerHealthInteraction } = require('./server-health.cjs');
-const { provisionGameCodes, handleGameCodeInteraction } = require('./game-codes.cjs');
+// Do not even initialize a feature module while its saved state is missing.
+const loadFeature = name => migrationPending ? {} : require(name);
+const { provisionServerLayout } = loadFeature('./server-layout.cjs');
+const { provisionEmojis } = loadFeature('./emoji-import.cjs');
+const { provisionLevelRoles } = loadFeature('./level-roles.cjs');
+const { provisionCommunityPanel, handlePanelInteraction } = loadFeature('./community-panel.cjs');
+const { provisionBugReports, handleBugReportInteraction } = loadFeature('./bug-reports.cjs');
+const { provisionApplications, handleApplicationInteraction } = loadFeature('./applications.cjs');
+const { provisionSuggestions, handleSuggestionInteraction } = loadFeature('./suggestions.cjs');
+const { provisionLeveling, handleXpMessage, handleLevelInteraction } = loadFeature('./leveling.cjs');
+const { provisionMemberHub, handleMemberHubInteraction } = loadFeature('./member-hub.cjs');
+const { provisionGameStats, handleGameStatsInteraction } = loadFeature('./game-stats.cjs');
+const { provisionGiveaways, handleGiveawayInteraction } = loadFeature('./giveaways.cjs');
+const { provisionServerGuard, handleGuardMessage, handleGuardInteraction } = loadFeature('./server-guard.cjs');
+const { provisionSupportDesk, handleSupportInteraction } = loadFeature('./support-desk.cjs');
+const { provisionServerHealth, handleServerHealthInteraction } = loadFeature('./server-health.cjs');
+const { provisionGameCodes, handleGameCodeInteraction } = loadFeature('./game-codes.cjs');
 const client = new Client({
   // XP uses message metadata only. All three intents are standard; neither
   // Message Content nor Guild Members needs enabling in the Developer Portal.
@@ -40,6 +52,7 @@ const client = new Client({
     }],
   },
 });
+const handleMigrationInteraction = migrationPending ? require('./migration-mode.cjs').createMigrationHandler(client) : null;
 // Reconnect deadlines measure elapsed time. Windows clock synchronisation
 // must neither trigger an immediate restart nor postpone one indefinitely.
 let offlineSince = performance.now();
@@ -71,7 +84,7 @@ let lastXpErrorAt = -Infinity;
 let lastGuardErrorAt = -Infinity;
 
 async function setupCommunityFeature(key, label, provision) {
-  if (stopping || communityJobs.get(key)?.busy || !client.isReady()) return;
+  if (migrationPending || stopping || communityJobs.get(key)?.busy || !client.isReady()) return;
   const job = communityJobs.get(key) || { busy: false, status: null };
   communityJobs.set(key, job);
   job.busy = true;
@@ -99,7 +112,7 @@ const setupHealth = () => setupCommunityFeature('server-health', 'Server-Diagnos
 const setupCodes = () => setupCommunityFeature('game-codes', 'Spielcode-Verwaltung', provisionGameCodes);
 
 async function setupBugReports() {
-  if (stopping || bugsBusy || !client.isReady()) return;
+  if (migrationPending || stopping || bugsBusy || !client.isReady()) return;
   bugsBusy = true;
   try {
     const result = await trackWork(() => provisionBugReports(client));
@@ -115,7 +128,7 @@ async function setupBugReports() {
 }
 
 async function setupLevelRoles() {
-  if (stopping || rolesBusy || rolesComplete || !client.isReady()) return;
+  if (migrationPending || stopping || rolesBusy || rolesComplete || !client.isReady()) return;
   rolesBusy = true;
   try {
     const result = await trackWork(() => provisionLevelRoles(client));
@@ -132,7 +145,7 @@ async function setupLevelRoles() {
 }
 
 async function setupPanel() {
-  if (stopping || panelBusy || !client.isReady()) return;
+  if (migrationPending || stopping || panelBusy || !client.isReady()) return;
   panelBusy = true;
   try {
     const result = await trackWork(() => provisionCommunityPanel(client));
@@ -148,7 +161,7 @@ async function setupPanel() {
 }
 
 async function setupEmojis() {
-  if (stopping || emojisBusy || emojisComplete || !client.isReady()) return;
+  if (migrationPending || stopping || emojisBusy || emojisComplete || !client.isReady()) return;
   emojisBusy = true;
   try {
     const result = await trackWork(() => provisionEmojis(client));
@@ -163,7 +176,7 @@ async function setupEmojis() {
 }
 
 async function setupLayout() {
-  if (stopping || layoutBusy || layoutComplete || !client.isReady()) return;
+  if (migrationPending || stopping || layoutBusy || layoutComplete || !client.isReady()) return;
   layoutBusy = true;
   try {
     const result = await trackWork(() => provisionServerLayout(client));
@@ -197,15 +210,10 @@ function stop(code) {
   if (stopping) return;
   stopping = true;
   clearInterval(watchdog);
-  clearInterval(layoutRetry);
-  clearInterval(emojiRetry);
-  clearInterval(rolesRetry);
-  clearInterval(panelRetry);
-  clearInterval(bugsRetry);
-  clearInterval(applicationsRetry);
-  clearInterval(suggestionsRetry);
-  clearInterval(levelingRetry);
-  clearInterval(communityRetry);
+  for (const timer of [layoutRetry, emojiRetry, rolesRetry, panelRetry, bugsRetry,
+    applicationsRetry, suggestionsRetry, levelingRetry, communityRetry]) {
+    if (timer) clearInterval(timer);
+  }
   // The installed launcher allows seven seconds. Keep a five-second upper
   // bound even if Discord I/O never settles, while allowing normal writes
   // and acknowledged interactions to finish before disconnecting.
@@ -227,6 +235,10 @@ client.on(Events.ClientReady, readyClient => {
   online();
   report('bot-ready');
   log(`ONLINE: ${readyClient.user.tag} | Server: ${readyClient.guilds.cache.size}`);
+  if (migrationPending) {
+    log('MIGRATION_PENDING: Discord connected; community features await the existing server data.');
+    return;
+  }
   // Readiness stays independent of provisioning and Discord's emoji rate limits.
   void setupLayout().then(() => {
     void setupPanel();
@@ -248,6 +260,10 @@ client.on(Events.ClientReady, readyClient => {
 client.on(Events.InteractionCreate, interaction => {
   if (stopping) return;
   void trackWork(async () => {
+    if (migrationPending) {
+      await handleMigrationInteraction(interaction);
+      return;
+    }
     if (typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:bugs:')) {
       await handleBugReportInteraction(interaction);
     } else if (typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:apply:')) {
@@ -279,7 +295,7 @@ client.on(Events.InteractionCreate, interaction => {
   });
 });
 client.on(Events.MessageCreate, message => {
-  if (stopping || !client.isReady()) return;
+  if (migrationPending || stopping || !client.isReady()) return;
   void trackWork(() => handleGuardMessage(message)).catch(() => {
     if (performance.now() - lastGuardErrorAt > 60000) {
       log('Server-Schutz prueft gespeicherte Ereignisse beim naechsten Durchlauf.');
@@ -322,16 +338,17 @@ const watchdog = setInterval(() => {
     stop(1);
   }
 }, 15000);
-const layoutRetry = setInterval(() => { void setupLayout(); }, 60000);
-const emojiRetry = setInterval(() => { void setupEmojis(); }, 60000);
-const rolesRetry = setInterval(() => { void setupLevelRoles(); }, 60000);
-const panelRetry = setInterval(() => { void setupPanel(); }, 60000);
-const bugsRetry = setInterval(() => { void setupBugReports(); }, 60000);
-const applicationsRetry = setInterval(() => { void setupApplications(); }, 60000);
-const suggestionsRetry = setInterval(() => { void setupSuggestions(); }, 60000);
+const featureRetry = work => migrationPending ? null : setInterval(work, 60000);
+const layoutRetry = featureRetry(() => { void setupLayout(); });
+const emojiRetry = featureRetry(() => { void setupEmojis(); });
+const rolesRetry = featureRetry(() => { void setupLevelRoles(); });
+const panelRetry = featureRetry(() => { void setupPanel(); });
+const bugsRetry = featureRetry(() => { void setupBugReports(); });
+const applicationsRetry = featureRetry(() => { void setupApplications(); });
+const suggestionsRetry = featureRetry(() => { void setupSuggestions(); });
 // Completed provisioning still reconciles interrupted role assignments.
-const levelingRetry = setInterval(() => { void setupLeveling(); }, 60000);
-const communityRetry = setInterval(() => {
+const levelingRetry = featureRetry(() => { void setupLeveling(); });
+const communityRetry = featureRetry(() => {
   void setupMemberHub();
   void setupGameStats();
   void setupGiveaways();
@@ -339,7 +356,7 @@ const communityRetry = setInterval(() => {
   void setupSupport();
   void setupHealth();
   void setupCodes();
-}, 60000);
+});
 process.on('SIGINT', () => stop(0));
 process.on('SIGTERM', () => stop(0));
 // An abruptly terminated launcher closes its IPC channel without sending

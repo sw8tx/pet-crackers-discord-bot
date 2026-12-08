@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
-const { Events, GatewayIntentBits, ActivityType, Status } = require('../bot/node_modules/discord.js');
+const { Events, GatewayIntentBits, ActivityType, Status, MessageFlags } = require('../bot/node_modules/discord.js');
 const { isGatewayReady } = require('../bot/gateway-state.cjs');
 
 // Execute the actual entry point in a fresh process-shaped VM. Only external
@@ -35,13 +35,14 @@ function latch() { let release; const promise = new Promise(resolve => { release
 
 function harness(overrides = {}) {
   const trace = []; const calls = []; const logs = []; const intervals = new Map(); const timeouts = new Map();
+  const required = []; const startupExit = Symbol('startup exit'); let loading = true;
   const clock = { wall: Date.parse('2026-12-07T22:00:00Z'), monotonic: 0 };
   let client;
   const process = new EventEmitter();
-  process.env = { DISCORD_BOT_TOKEN: 'synthetic.test.token' };
+  process.env = { DISCORD_BOT_TOKEN: 'synthetic.test.token', ...overrides.environment };
   process.connected = true;
   process.send = (message, callback) => { trace.push({ event: 'ipc', type: message.type }); callback?.(); };
-  process.exit = code => { trace.push({ event: 'exit', code }); };
+  process.exit = code => { trace.push({ event: 'exit', code }); if (loading) throw startupExit; };
   class Client extends EventEmitter {
     constructor(options) {
       super(); this.options = options; this.ready = false; client = this;
@@ -68,17 +69,24 @@ function harness(overrides = {}) {
       static now() { return clock.wall; }
     },
     require(id) {
-      if (id === 'discord.js') return { Client, Events, GatewayIntentBits, ActivityType };
+      required.push(id);
+      if (id === 'discord.js') return { Client, Events, GatewayIntentBits, ActivityType, MessageFlags };
       if (id === 'node:perf_hooks') return { performance: { now: () => clock.monotonic } };
       if (id === './gateway-state.cjs') return { isGatewayReady };
-      if (modules[id]) return modules[id];
+      if (id === './migration-mode.cjs') return require('../bot/migration-mode.cjs');
+      if (modules[id]) {
+        assert.notEqual(overrides.forbidFeatures, true, 'Migration mode must never load ' + id);
+        return modules[id];
+      }
       throw new Error('Unmocked entrypoint dependency: ' + id);
     },
     setInterval: (callback, delay) => timer(intervals, callback, delay), clearInterval: handle => intervals.delete(handle.id),
     setTimeout: (callback, delay) => timer(timeouts, callback, delay), clearTimeout: handle => timeouts.delete(handle.id),
   });
-  new vm.Script(entrypoint, { filename: 'bot/index.cjs' }).runInContext(context, { timeout: 1000 });
-  return { client, process, trace, calls, logs, intervals, timeouts, clock,
+  try { new vm.Script(entrypoint, { filename: 'bot/index.cjs' }).runInContext(context, { timeout: 1000 }); }
+  catch (error) { if (error !== startupExit) throw error; }
+  finally { loading = false; }
+  return { client, process, trace, calls, logs, intervals, timeouts, clock, required,
     count: name => calls.filter(call => call.name === name).length,
     ready() { client.ready = true; client.emit(Events.ClientReady, client); },
     fire(handle) { if (intervals.has(handle.id)) { handle.callback(); return true; } return false; },
@@ -340,4 +348,164 @@ test('a still-initialized SDK manager and one ready shard cannot hide another re
   env.firePeriod(15000); await flush();
   assert.deepEqual(env.trace.filter(item => item.event === 'exit').map(item => item.code), [1]);
   assert.equal(env.trace.filter(item => item.type === 'bot-ready').length, 1, 'Only the original full connection was ready.');
+});
+
+function pendingHarness(overrides = {}) {
+  return harness({ environment: { PET_CRACKERS_MIGRATION_MODE: 'pending' }, forbidFeatures: true, ...overrides });
+}
+function pendingInteraction(env, overrides = {}) {
+  const responses = [];
+  return { responses, value: {
+    id: '400000000000000001', guildId: '100000000000000001', applicationId: env.client.user.id,
+    customId: 'pc:support:area', isMessageComponent: () => true,
+    message: { author: { id: env.client.user.id } }, reply: async payload => { responses.push(payload); },
+    ...overrides,
+  } };
+}
+
+test('unset and empty migration mode preserve normal routing and provisioning', async () => {
+  for (const environment of [{}, { PET_CRACKERS_MIGRATION_MODE: '' }]) {
+    const env = harness({ environment });
+    assert.ok(Object.keys(MODULES).every(id => env.required.includes(id)));
+    assert.equal(env.required.includes('./migration-mode.cjs'), false);
+    env.ready(); await flush();
+    assert.equal(env.count('provisionServerLayout'), 1);
+    for (const name of NEW_FEATURES) assert.equal(env.count(name), 1, name);
+    env.client.emit(Events.InteractionCreate, { customId: 'pc:panel:rules' }); await flush();
+    assert.equal(env.count('handlePanelInteraction'), 1);
+    env.process.emit('SIGTERM'); await flush();
+  }
+});
+
+test('every nonempty migration-mode typo exits before SDK construction, feature imports or login', () => {
+  for (const mode of ['normal', '0', 'false', 'Pending', 'pending ', ' pending', '\n', 'private-config-value']) {
+    const env = harness({ environment: { PET_CRACKERS_MIGRATION_MODE: mode }, forbidFeatures: true });
+    assert.deepEqual(env.trace.filter(item => item.event === 'exit').map(item => item.code), [78], JSON.stringify(mode));
+    assert.equal(env.client, undefined);
+    assert.equal(env.required.length, 0);
+    assert.equal(env.intervals.size, 0);
+    assert.equal(env.calls.length, 0);
+    assert.equal(env.trace.some(item => item.event === 'login'), false);
+    assert.ok(env.logs.some(message => message.includes('MIGRATION_MODE_INVALID')));
+    assert.ok(env.logs.every(message => !message.includes('private-config-value')));
+  }
+});
+
+test('pending migration logs into the real entrypoint with unchanged presence and readiness but never loads server features', async () => {
+  const env = pendingHarness();
+  assert.equal(env.trace.filter(item => item.event === 'login').length, 1);
+  assert.deepEqual([...env.client.options.intents].sort((a, b) => a - b),
+    [GatewayIntentBits.Guilds, GatewayIntentBits.GuildExpressions, GatewayIntentBits.GuildMessages].sort((a, b) => a - b));
+  assert.equal(env.client.options.rest.retries, 0);
+  assert.equal(env.client.options.presence.activities[0].state, '🐾 Playing Pet Crackers');
+  assert.equal(env.client.options.presence.status, 'online');
+  assert.deepEqual([...env.intervals.values()].map(item => item.delay), [15000]);
+  assert.equal(env.trace.some(item => item.type === 'bot-ready'), false);
+  env.ready(); await flush();
+  assert.equal(env.trace.filter(item => item.type === 'bot-ready').length, 1);
+  assert.equal(env.calls.length, 0);
+  assert.ok(env.required.includes('./migration-mode.cjs'));
+  assert.ok(env.required.every(id => !Object.hasOwn(MODULES, id)));
+  env.firePeriod(60000); env.firePeriod(15000); await flush();
+  assert.equal(env.calls.length, 0, 'No setup, recovery, migration or periodic feature writes.');
+  env.client.emit(Events.MessageCreate, { get content() { assert.fail('Message content must not be inspected.'); } });
+  await flush();
+  assert.equal(env.count('handleXpMessage'), 0);
+  assert.equal(env.count('handleGuardMessage'), 0);
+  env.process.emit('SIGTERM'); await flush();
+  assert.equal(env.intervals.size, 0);
+  assert.deepEqual(env.trace.filter(item => item.event === 'exit').map(item => item.code), [0]);
+});
+
+test('pending entrypoint gives private notices for old buttons and modals without accessing private input', async () => {
+  const env = pendingHarness(); env.ready(); await flush();
+  for (const [id, modal] of [['400000000000000001', false], ['400000000000000002', true]]) {
+    const interaction = pendingInteraction(env, {
+      id, customId: modal ? 'pc:bugs:submit:existing-form' : 'pc:panel:rules',
+      isMessageComponent: () => !modal, isModalSubmit: () => modal,
+    });
+    for (const key of ['fields', 'components', 'options', 'member']) {
+      Object.defineProperty(interaction.value, key, { get() { assert.fail('Private input accessed: ' + key); } });
+    }
+    env.client.emit(Events.InteractionCreate, interaction.value); await flush();
+    assert.equal(interaction.responses.length, 1);
+    assert.equal(interaction.responses[0].flags, MessageFlags.Ephemeral);
+    assert.match(interaction.responses[0].content, /not processed/i);
+    assert.equal(env.calls.length, 0);
+  }
+  env.process.emit('SIGTERM'); await flush();
+});
+
+test('pending notices remain tracked during shutdown and no new notices are admitted after stop', async () => {
+  for (const stopEvent of ['message', 'SIGTERM', 'disconnect']) {
+    const pending = latch(); let acknowledged = false;
+    const env = pendingHarness({ destroy: () => { assert.equal(acknowledged, true); } });
+    env.ready(); await flush();
+    let replies = 0;
+    const interaction = pendingInteraction(env, { reply: async () => { replies++; await pending.promise; acknowledged = true; } });
+    env.client.emit(Events.InteractionCreate, interaction.value);
+    assert.equal(replies, 1);
+    env.process.emit(stopEvent, { type: 'bot-stop' }); await flush();
+    assert.equal(env.intervals.size, 0);
+    assert.equal(env.trace.some(item => item.event === 'destroy' || item.event === 'exit'), false);
+    const late = pendingInteraction(env, { id: '400000000000000002' });
+    env.client.emit(Events.InteractionCreate, late.value);
+    env.client.emit(Events.ClientReady, env.client);
+    env.client.emit(Events.ShardResume); await flush();
+    assert.equal(late.responses.length, 0);
+    assert.equal(env.trace.filter(item => item.type === 'bot-ready').length, 1);
+    pending.release(); await flush();
+    assert.equal(env.trace.filter(item => item.event === 'destroy').length, 1);
+    assert.deepEqual(env.trace.filter(item => item.event === 'exit').map(item => item.code), [0]);
+    assert.equal(env.calls.length, 0);
+  }
+});
+
+test('an uncertain pending reply is never retried and only the fixed entrypoint error reaches logs', async () => {
+  const env = pendingHarness(); let replies = 0;
+  const interaction = pendingInteraction(env, { reply: async () => { replies++; throw new Error('private-modal-and-token-error'); } });
+  env.client.emit(Events.InteractionCreate, interaction.value); await flush();
+  env.client.emit(Events.InteractionCreate, interaction.value); await flush();
+  assert.equal(replies, 1);
+  assert.ok(env.logs.some(message => message.includes('Interaktion konnte nicht verarbeitet werden.')));
+  assert.ok(env.logs.every(message => !message.includes('private-modal-and-token-error')));
+  assert.equal(env.calls.length, 0);
+  env.process.emit('SIGTERM'); await flush();
+});
+
+test('a stuck pending acknowledgement cannot exceed the existing five-second shutdown deadline', async () => {
+  const pending = latch();
+  const env = pendingHarness();
+  const item = pendingInteraction(env, { reply: () => pending.promise });
+  env.client.emit(Events.InteractionCreate, item.value);
+  env.process.emit('message', { type: 'bot-stop' }); await flush();
+  assert.equal(env.trace.some(event => event.event === 'exit'), false);
+  const deadline = [...env.timeouts.values()].find(timer => timer.delay === 5000);
+  assert.ok(deadline?.unreferenced);
+  deadline.callback();
+  assert.deepEqual(env.trace.filter(event => event.event === 'exit').map(event => event.code), [0]);
+  pending.release(); await flush();
+  assert.deepEqual(env.trace.filter(event => event.event === 'exit').map(event => event.code), [0]);
+  assert.equal(env.calls.length, 0);
+});
+
+test('pending migration preserves monotonic watchdog recovery and its disconnected restart', async () => {
+  const env = pendingHarness(); env.ready(); await flush();
+  env.client.ws.shards.set(1, { id: 1, status: Status.Connecting });
+  env.client.emit(Events.ShardReconnecting, 1);
+  assert.equal(env.trace.filter(item => item.type === 'bot-offline').length, 1);
+  env.clock.wall += 24 * 60 * 60 * 1000; env.clock.monotonic += 1000;
+  env.client.emit(Events.ShardReady, 0); env.firePeriod(15000); await flush();
+  assert.equal(env.trace.filter(item => item.type === 'bot-ready').length, 1);
+  assert.equal(env.trace.some(item => item.event === 'exit'), false);
+  env.client.ws.shards.get(1).status = Status.Ready;
+  env.firePeriod(15000); await flush();
+  assert.equal(env.trace.filter(item => item.type === 'bot-ready').length, 2);
+  env.firePeriod(15000);
+  assert.equal(env.trace.filter(item => item.type === 'bot-ready').length, 2);
+  env.client.ready = false; env.client.emit(Events.ShardDisconnect);
+  env.clock.wall -= 2 * 24 * 60 * 60 * 1000; env.clock.monotonic += 180001;
+  env.firePeriod(15000); await flush();
+  assert.deepEqual(env.trace.filter(item => item.event === 'exit').map(item => item.code), [1]);
+  assert.equal(env.calls.length, 0);
 });
