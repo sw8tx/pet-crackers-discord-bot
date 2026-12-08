@@ -34,7 +34,7 @@ jobs:
           PC_CLOUD_EXIT=$?
           set -e
           test "$PC_CLOUD_EXIT" -eq 78
-          rg --fixed-strings --quiet 'TOKEN_MISSING' cloud-start.log
+          node -e "require('node:assert/strict').match(require('node:fs').readFileSync('cloud-start.log', 'utf8'), /TOKEN_MISSING/)"
       - name: Parse Windows launch scripts
         if: runner.os == 'Windows'
         shell: pwsh
