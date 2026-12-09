@@ -11,11 +11,14 @@ const { assertCurrentAdministrator } = require('./admin-authority.cjs');
 const { SUPPORT_TICKET_UI_VERSION, SUPPORT_HISTORY_LIMIT, SUPPORT_RECORD_MAX_BYTES, newSupportWorkflow,
   ensureSupportWorkflow, validateSupportWorkflow, appendSupportEvent, assertSupportHistoryCapacity,
   normalizeSupportNote, assertSupportRecordBudget, assertSupportCloseBudget } = require('./support-workflow.cjs');
-const { SUPPORT_VERSION: VERSION, SUPPORT_IDS: IDS, SUPPORT_AREAS: AREAS, SUPPORT_LIMITS: LIMITS,
-  ticketIds, historyIds, buildSupportPanel, buildSupportModal, buildSupportActionModal, buildSupportTicket,
+const { SUPPORT_VERSION: VERSION, SUPPORT_PANEL_VERSION, SUPPORT_IDS: IDS, SUPPORT_AREAS: AREAS, SUPPORT_LIMITS: LIMITS,
+  ticketIds, historyIds, buildSupportPanel, buildSupportModal, buildSupportAiModal, buildSupportActionModal, buildSupportTicket,
   buildSupportHistory, buildSupportHelp, buildSupportStatus } = require('./support-content.cjs');
+const { askSupportAi, sanitizedQuestion, reserveAiRequest, aiNotice } = require('./support-ai.cjs');
 
-const PANEL_IDS = [IDS.select, IDS.mine, IDS.help];
+const LEGACY_PANEL_IDS = [IDS.select, IDS.mine, IDS.help];
+const PANEL_IDS = [IDS.select, IDS.ingame, IDS.mine, IDS.help, IDS.ai];
+const panelOwned = (message, botId) => isOwnedMessage(message, botId, PANEL_IDS) || isOwnedMessage(message, botId, LEGACY_PANEL_IDS);
 const FORM_TTL = 15 * 60_000;
 const READ = P.ViewChannel | P.ReadMessageHistory;
 const WRITE = P.SendMessages | P.AttachFiles;
@@ -25,7 +28,8 @@ const REQUIRED = [P.ViewChannel, P.ReadMessageHistory, P.SendMessages, P.AttachF
   P.ManageRoles, P.CreatePublicThreads, P.CreatePrivateThreads, P.SendMessagesInThreads];
 const EXTRA_CODES = ['SUPPORT_PENDING', 'SUPPORT_LIMIT', 'SUPPORT_CAPACITY', 'SUPPORT_BUSY', 'SUPPORT_FORM_INVALID', 'SUPPORT_FORM_EXPIRED',
   'SUPPORT_FORBIDDEN', 'SUPPORT_CLAIM_CONFLICT', 'SUPPORT_CHANNEL_CONFLICT', 'SUPPORT_CREATE_UNCERTAIN',
-  'SUPPORT_HISTORY_LIMIT', 'SUPPORT_RECORD_CAPACITY', 'SUPPORT_VIEW_INVALID', 'ADMIN_REQUIRED', 'ADMIN_STATE_UNCERTAIN'];
+  'SUPPORT_HISTORY_LIMIT', 'SUPPORT_RECORD_CAPACITY', 'SUPPORT_VIEW_INVALID', 'ADMIN_REQUIRED', 'ADMIN_STATE_UNCERTAIN',
+  'AI_INVALID', 'AI_NOT_CONFIGURED', 'AI_RATE_LIMITED', 'AI_API_UNAVAILABLE'];
 const indexPath = dir => path.join(dir, 'support-desk.json');
 const ticketLock = (dir, id) => dir + ':support-ticket:' + id;
 const randomNonce = () => crypto.randomBytes(12).toString('hex');
@@ -58,6 +62,14 @@ function validateState(state) {
   for (const [userId, intent] of Object.entries(state.pendingReopens)) {
     if (!snowflake(userId) || !object(intent) || !nonce(intent.nonce) || state.active[userId] !== intent.nonce ||
         !snowflake(intent.actorId) || !snowflake(intent.interactionId) || !timestamp(intent.at)) throw problem('STATE_INVALID');
+  }
+  if (state.aiForms !== undefined) {
+    if (!object(state.aiForms) || Object.keys(state.aiForms).length > 500) throw problem('STATE_INVALID');
+    for (const [userId, form] of Object.entries(state.aiForms)) {
+      if (!snowflake(userId) || !object(form) || form.userId !== userId || !nonce(form.nonce) ||
+          form.guildId !== state.guildId || !snowflake(form.channelId) || !snowflake(form.messageId) ||
+          (form.ticketNonce !== null && !nonce(form.ticketNonce)) || !timestamp(form.expiresAt)) throw problem('STATE_INVALID');
+    }
   }
   if (state.actionForms !== undefined) {
     if (!object(state.actionForms) || Object.keys(state.actionForms).length > 500) throw problem('STATE_INVALID');
@@ -128,14 +140,16 @@ async function noOrphans(dir) {
 function isAdmin(interaction, guild) { return interaction.user.id === guild.ownerId || interaction.memberPermissions?.has(P.Administrator) === true; }
 function publicSource(interaction, context) {
   if (interaction.guildId !== context.state.guildId || interaction.channelId !== context.state.channelId ||
-      interaction.message?.id !== context.state.messageId || !isOwnedMessage(interaction.message, context.botId, PANEL_IDS)) throw problem('SUPPORT_FORM_INVALID');
+      interaction.message?.id !== context.state.messageId || !panelOwned(interaction.message, context.botId)) throw problem('SUPPORT_FORM_INVALID');
 }
 function privateSource(interaction, record, botId) {
   if (interaction.guildId !== record.guildId || interaction.channelId !== record.channelId || interaction.message?.id !== record.messageId ||
       !ownedTicket(interaction.message, botId, record.nonce)) throw problem('SUPPORT_FORM_INVALID');
 }
 function ownedTicket(message, botId, id) {
-  return isOwnedMessage(message, botId, ticketIds(id)) || isOwnedMessage(message, botId, ticketIds(id, { legacy: true }));
+  return isOwnedMessage(message, botId, ticketIds(id)) ||
+    isOwnedMessage(message, botId, ticketIds(id, { previous: true })) ||
+    isOwnedMessage(message, botId, ticketIds(id, { legacy: true }));
 }
 async function authorizeTicket(interaction, context, record, administratorOnly = false, readOnly = false) {
   let authority;
@@ -467,7 +481,8 @@ async function provisionSupportDesk(client, options = {}) {
         const prior = await readJson(indexPath(dir), 4 * 1024 * 1024);
         if (prior) await bound(client, dir); else await noOrphans(dir);
         const panel = await ensurePublicPanel(client, { ...options, dataDir: dir, feature: 'support-desk-panel', channelKey: 'support',
-          version: VERSION, payload: buildSupportPanel(options), expectedIds: PANEL_IDS });
+          version: SUPPORT_PANEL_VERSION, payload: buildSupportPanel(options), expectedIds: PANEL_IDS,
+          legacyExpectedIds: LEGACY_PANEL_IDS });
         Object.assign(result, panel, { status: 'pending' });
         await lock(dir + ':support-state', async () => {
           const saved = await readJson(indexPath(dir), 4 * 1024 * 1024);
@@ -493,7 +508,7 @@ async function provisionSupportDesk(client, options = {}) {
       try { await migrateTickets(client, dir, options); }
       catch (error) { result.code ||= safeCode(error, EXTRA_CODES); }
       await updateState(client, dir, current => {
-        for (const forms of [current.forms, current.actionForms || {}, current.historyViews || {}]) {
+        for (const forms of [current.forms, current.aiForms || {}, current.actionForms || {}, current.historyViews || {}]) {
           for (const [userId, form] of Object.entries(forms)) if (form.expiresAt <= now(options)) delete forms[userId];
         }
       });
@@ -537,6 +552,100 @@ function submittedFields(interaction) {
   }
   return result;
 }
+async function openAiForm(interaction, dir, ticketId, options) {
+  let form;
+  await updateState(interaction.client, dir, async (state, context) => {
+    if (ticketId) {
+      const record = await readRecord(dir, ticketId, state);
+      privateSource(interaction, record, context.botId);
+      if (record.status !== 'open') throw problem('SUPPORT_BUSY');
+      const assertAccess = await authorizeTicket(interaction, context, record, false, true);
+      assertAccess();
+    } else publicSource(interaction, context);
+    if (!state.aiForms) state.aiForms = {};
+    for (const [userId, prior] of Object.entries(state.aiForms)) if (prior.expiresAt <= now(options)) delete state.aiForms[userId];
+    if (Object.keys(state.aiForms).length >= 500 && !state.aiForms[interaction.user.id]) throw problem('SUPPORT_CAPACITY');
+    form = { nonce: randomNonce(), userId: interaction.user.id, guildId: state.guildId,
+      channelId: interaction.channelId, messageId: interaction.message.id, ticketNonce: ticketId || null,
+      expiresAt: now(options) + FORM_TTL };
+    state.aiForms[interaction.user.id] = form;
+  });
+  return form;
+}
+async function submitAiForm(interaction, dir, id, options) {
+  const raw = interaction.fields?.getTextInputValue?.('question');
+  const question = sanitizedQuestion(raw);
+  if (!question) throw problem('AI_INVALID');
+  // Consume the one-time authorization before any API call; only the question
+  // typed into the explicit AI modal is transmitted outside Discord.
+  await updateState(interaction.client, dir, async (state, context) => {
+    const form = state.aiForms?.[interaction.user.id];
+    if (!form || form.nonce !== id || form.guildId !== interaction.guildId ||
+        form.expiresAt <= now(options) || !snowflake(form.messageId)) throw problem('SUPPORT_FORM_EXPIRED');
+    if (form.ticketNonce) {
+      const record = await readRecord(dir, form.ticketNonce, state);
+      if (record.channelId !== form.channelId || record.messageId !== form.messageId ||
+          record.status !== 'open') throw problem('SUPPORT_FORM_EXPIRED');
+      const assertAccess = await authorizeTicket(interaction, context, record, false, true);
+      assertAccess();
+    } else if (form.channelId !== state.channelId || form.messageId !== state.messageId) {
+      throw problem('SUPPORT_FORM_EXPIRED');
+    }
+    delete state.aiForms[interaction.user.id];
+  });
+  const reservation = reserveAiRequest(interaction.user.id);
+  if (!reservation.release) return answer(interaction, aiNotice({ status: 'unavailable', code: reservation.code }));
+  try {
+    const result = await askSupportAi(question, options);
+    return answer(interaction, aiNotice(result));
+  } finally { reservation.release(); }
+}
+// Only messages that explicitly @mention this bot inside the original validated
+// private ticket request AI answers. No MessageContent intent is required for
+// direct mentions. Unmentioned chat, attachments and moderation records stay local.
+async function handleSupportAiMention(message, options = {}) {
+  const client = message?.client;
+  if (!client?.user?.id || !snowflake(message?.guildId) || !snowflake(message?.channelId) ||
+      !snowflake(message?.author?.id) || message.author.bot ||
+      !message.mentions?.users?.has?.(client.user.id)) return false;
+  const prefix = new RegExp('^<@!?' + client.user.id + '>\\s+');
+  if (typeof message.content !== 'string' || !prefix.test(message.content)) return false;
+  const question = sanitizedQuestion(message.content.replace(prefix, ''));
+  if (!question) return false;
+  const dir = dataDirectory(options);
+  let context; let record;
+  try {
+    context = await bound(client, dir);
+    const id = context.state.active[message.author.id];
+    if (!id) return false;
+    record = await readRecord(dir, id, context.state);
+    if (record.userId !== message.author.id || record.channelId !== message.channelId ||
+        record.guildId !== message.guildId || record.status !== 'open' || !record.messageId) return false;
+    const source = await inspectTicketSurface(context, record, false, true);
+    await summary(source.channel, record, context.botId);
+    source.assertCurrent();
+  } catch { return false; }
+  const reservation = reserveAiRequest(message.author.id);
+  if (!reservation.release) return false;
+  try {
+    const result = await askSupportAi(question, options);
+    if (result.code === 'AI_NOT_CONFIGURED') return false;
+    // The channel may be closed or changed during the network call. Never
+    // post into an unverified destination.
+    const current = await bound(client, dir);
+    const latest = await readRecord(dir, record.nonce, current.state);
+    if (latest.status !== 'open' || latest.channelId !== record.channelId ||
+        current.state.active[message.author.id] !== record.nonce) return false;
+    const source = await inspectTicketSurface(current, latest, false, true);
+    await summary(source.channel, latest, current.botId);
+    source.assertCurrent();
+    await message.reply({ content: aiNotice(result).slice(0, 1800),
+      allowedMentions: { parse: [], repliedUser: false } });
+    return true;
+  } catch { return false; }
+  finally { reservation.release(); }
+}
+
 async function submit(interaction, dir, id, options) {
   const fields = submittedFields(interaction);
   await updateState(interaction.client, dir, async (state, context) => {
@@ -827,11 +936,18 @@ async function mine(interaction, dir, alreadyActive = false) {
 function route(interaction) {
   const id = interaction?.customId;
   if (typeof id !== 'string') return null;
-  if (interaction.isStringSelectMenu?.() && id === IDS.select) return { action: 'select', panel: true };
-  if (interaction.isButton?.() && [IDS.mine, IDS.help].includes(id)) return { action: id === IDS.mine ? 'mine' : 'help', panel: true };
+  if (interaction.isStringSelectMenu?.() && [IDS.select, IDS.ingame].includes(id)) return { action: 'select', panel: true };
+  if (interaction.isButton?.() && [IDS.mine, IDS.help, IDS.ai].includes(id))
+    return { action: id === IDS.mine ? 'mine' : id === IDS.help ? 'help' : 'ai', panel: true };
+  if (interaction.isButton?.() && id.startsWith(IDS.aiTicket) && nonce(id.slice(IDS.aiTicket.length)))
+    return { action: 'ai_ticket', id: id.slice(IDS.aiTicket.length), panel: false };
+  if (interaction.isModalSubmit?.() && id.startsWith(IDS.aiSend) && nonce(id.slice(IDS.aiSend.length)))
+    return { action: 'ai_send', id: id.slice(IDS.aiSend.length), aiForm: true };
   for (const action of ['submit', 'note', 'claim', 'release', 'close', 'reopen', 'info', 'details', 'history', 'first', 'previous', 'next', 'last']) {
-    if ((['submit', 'note'].includes(action) ? interaction.isModalSubmit?.() : interaction.isButton?.()) && id.startsWith(IDS[action]) && nonce(id.slice(IDS[action].length))) {
-      return { action, id: id.slice(IDS[action].length), panel: action === 'submit', view: ['first', 'previous', 'next', 'last'].includes(action) };
+    if ((['submit', 'note'].includes(action) ? interaction.isModalSubmit?.() : interaction.isButton?.()) &&
+        id.startsWith(IDS[action]) && nonce(id.slice(IDS[action].length))) {
+      return { action, id: id.slice(IDS[action].length), panel: action === 'submit',
+        view: ['first', 'previous', 'next', 'last'].includes(action) };
     }
   }
   return null;
@@ -841,7 +957,7 @@ async function handleSupportInteraction(interaction, options = {}) {
   if (!selected || ![interaction.id, interaction.guildId, interaction.channelId, interaction.user?.id, interaction.client?.user?.id].every(snowflake) ||
       interaction.deferred || interaction.replied || interaction.user.bot) return false;
   const botId = interaction.client.user.id;
-  if (selected.panel ? !isOwnedMessage(interaction.message, botId, PANEL_IDS)
+  if (selected.aiForm ? false : selected.panel ? !panelOwned(interaction.message, botId)
     : selected.view ? !isOwnedInteractionReply(interaction.message, botId, historyIds(selected.id))
       : selected.action === 'note' ? !snowflake(interaction.message?.id) || interaction.message.author?.id !== botId || interaction.message.webhookId || interaction.message.webhook_id
         : !ownedTicket(interaction.message, botId, selected.id)) return false;
@@ -850,6 +966,13 @@ async function handleSupportInteraction(interaction, options = {}) {
   let historyEditStarted = false;
   try {
     const dir = dataDirectory(options);
+    if (selected.action === 'ai' || selected.action === 'ai_ticket') {
+      const form = await openAiForm(interaction, dir, selected.action === 'ai_ticket' ? selected.id : null, options);
+      acknowledgementStarted = true;
+      await interaction.showModal(buildSupportAiModal(form.nonce));
+      acknowledgementConfirmed = true;
+      return true;
+    }
     if (selected.action === 'select') {
       const { form, current } = await openForm(interaction, dir, options);
       acknowledgementStarted = true;
@@ -884,6 +1007,10 @@ async function handleSupportInteraction(interaction, options = {}) {
     if (selected.action === 'note') {
       const ack = await acknowledgement; if (ack) throw ack;
       await submitActionForm(interaction, dir, selected.id, options); return true;
+    }
+    if (selected.action === 'ai_send') {
+      const ack = await acknowledgement; if (ack) throw ack;
+      await submitAiForm(interaction, dir, selected.id, options); return true;
     }
     if (!selected.panel) {
       // Queue mutation order immediately; initial ACKs run independently.
@@ -922,4 +1049,4 @@ async function handleSupportInteraction(interaction, options = {}) {
   return true;
 }
 
-module.exports = { provisionSupportDesk, handleSupportInteraction };
+module.exports = { provisionSupportDesk, handleSupportInteraction, handleSupportAiMention };
