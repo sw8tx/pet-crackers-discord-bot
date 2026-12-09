@@ -24,6 +24,7 @@ function validReceipt(value, guild, channel, bot) {
       typeof value.nonce !== 'string' || !/^[a-f0-9]{24}$/.test(value.nonce) ||
       typeof value.attempted !== 'boolean' || typeof value.done !== 'boolean' ||
       (value.messageId !== null && !snowflake(value.messageId)) ||
+      (value.renderHash !== undefined && value.renderHash !== null && !/^[a-f0-9]{64}$/.test(value.renderHash)) ||
       (value.done && !value.messageId)) throw problem('STATE_INVALID');
   return value;
 }
@@ -94,7 +95,7 @@ async function bindSupportIndex(dir, guildId, channelId, messageId) {
 async function rescueSupportPanel(client, options = {}) {
   const dir = dataDirectory(options);
   return lock(dir + ':support-panel-restoration', async () => {
-    const result = { status: 'pending', revision: REVISION, posted: false, messageId: null };
+    const result = { status: 'pending', revision: REVISION, posted: false, updated: false, messageId: null };
     try {
       const { guild, channel, botId } = await getPublicChannel(client, dir, 'support');
       let receipt = await readJson(receiptPath(dir), 32768);
@@ -158,6 +159,20 @@ async function rescueSupportPanel(client, options = {}) {
       const refresh = await getPublicChannel(client, dir, 'support');
       if (refresh.guild.id !== guild.id || refresh.channel.id !== channel.id || refresh.botId !== botId)
         throw problem('GUILD_BINDING_CONFLICT');
+      // Cosmetic updates must reach the exact verified live message, including
+      // when the original one-time post was already completed. Do not send a
+      // replacement post or modify any ticket/member records.
+      const currentEmojiIds = await readEmojiIds(dir, guild);
+      const desired = buildSupportPanel({ emojiIds: currentEmojiIds });
+      const desiredHash = crypto.createHash('sha256').update(JSON.stringify(desired)).digest('hex');
+      if (receipt.renderHash !== desiredHash) {
+        const updated = await message.edit(desired);
+        if (!updated || updated.id !== receipt.messageId || !isOwnedMessage(updated, botId, IDS))
+          throw problem('MESSAGE_CONFLICT');
+        receipt.renderHash = desiredHash;
+        await save();
+        result.updated = true;
+      }
       await bindSupportIndex(dir, guild.id, channel.id, receipt.messageId);
       receipt.done = true;
       await save();

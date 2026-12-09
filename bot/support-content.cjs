@@ -6,7 +6,7 @@ const { icon, emoji, brandedPanelHeader } = require('./community-theme.cjs');
 const { SUPPORT_HISTORY_LIMIT, SUPPORT_NOTE_LIMIT, validateSupportWorkflow, lastSupportNote } = require('./support-workflow.cjs');
 
 const SUPPORT_VERSION = 'pet-crackers-support-1';
-const SUPPORT_PANEL_VERSION = 'pet-crackers-support-panel-2';
+const SUPPORT_PANEL_VERSION = 'pet-crackers-support-panel-3';
 const SUPPORT_IDS = Object.freeze({ select: 'pc:support:area', ingame: 'pc:support:ingame', team: 'pc:support:team', mine: 'pc:support:mine', help: 'pc:support:help', ai: 'pc:support:ai', aiTicket: 'pc:support:ai-ticket:', aiSend: 'pc:support:ai-send:',
   submit: 'pc:support:submit:', claim: 'pc:support:claim:', release: 'pc:support:release:', close: 'pc:support:close:', reopen: 'pc:support:reopen:',
   info: 'pc:support:info:', details: 'pc:support:details:', history: 'pc:support:history:', note: 'pc:support:note:',
@@ -76,35 +76,56 @@ function buildSupportPanel({ emojiIds = {} } = {}) {
       .map(([key, area]) => new StringSelectMenuOptionBuilder()
         .setLabel(area.label).setDescription(area.description).setValue(key)
         .setEmoji(emoji(emojiIds, area.icon, area.emoji))));
+  const entry = (key, fallback, title, description) =>
+    icon(emojiIds, key, fallback) + ' **' + title + '** · ' + description;
   return message([
-    ...brandedPanelHeader(`## ${icon(emojiIds, 'pc_ticket', '🎟️')} Pet Crackers Support Desk`,
-      'Choose a category below to create a **private ticket**. Our team reviews requests individually, while our AI can answer common questions instantly when configured.', 'support'),
-    text('### 💬 Support Options\n'
-      + '**General Support** · Community questions or account help\n'
-      + '**Report Someone** · Serious issues with evidence\n'
-      + '**Host a Giveaway** · Submit a giveaway proposal\n'
-      + '**Giveaway Claim** · Claim a legitimately won prize\n'
-      + '**Helper Application** · Volunteer for the community\n'
-      + '**Server Appeal / Partnership** · Formal reviews and collaborations'),
+    ...brandedPanelHeader(
+      '## ' + icon(emojiIds, 'pc_ticket', '🎟️') + ' Pet Crackers · Support Desk',
+      '💜 Need a hand, spotted a problem, or want to join our team?\n'
+        + 'Choose the matching option below. A **private ticket** keeps your request between you and the team. ✨',
+      'support'),
+    separator(),
+    text('### ' + icon(emojiIds, 'pc_chat', '💬') + ' Support Options\n'
+      + [
+        entry('pc_chat', '💬', 'General Support', 'Questions about our community, your account or Discord.'),
+        entry('pc_shield', '🛡️', 'Report Someone', 'Report a player or member with clear evidence.'),
+        entry('pc_gift', '🎁', 'Host a Giveaway', 'Share your giveaway idea for staff approval.'),
+        entry('pc_trophy', '🏆', 'Giveaway Claim', 'Claim a prize you have legitimately won.'),
+        entry('pc_star', '⭐', 'Helper Application', 'Tell us how you would help the community.'),
+        entry('pc_scroll', '📜', 'Server Appeal', 'Ask our staff to review a moderation decision.'),
+        entry('pc_heart', '💜', 'Partnership', 'Suggest a collaboration with Pet Crackers.'),
+      ].join('\n')),
     new ActionRowBuilder().addComponents(menu('support', SUPPORT_IDS.select, 'Support Options')),
     separator(),
-    text('### 🎮 Ingame Options\n'
-      + '**Game-Breaking Bug** · Critical bugs or exploits\n'
-      + '**Tradeban Appeal** · Request a restriction review\n'
-      + '**Blacklist Appeal** · Request a blacklist review\n'
-      + '**In-Game Help** · Pets, worlds, progression and future features'),
+    text('### ' + icon(emojiIds, 'pc_paw', '🐾') + ' Ingame Options\n'
+      + [
+        entry('pc_alert', '🐛', 'Game-Breaking Bug', 'Report a serious bug or exploit affecting gameplay.'),
+        entry('pc_refresh', '🔄', 'Tradeban Appeal', 'Request a review of a trading restriction.'),
+        entry('pc_lock', '🔒', 'Blacklist Appeal', 'Appeal a game, item or other blacklist.'),
+        entry('pc_boost', '🎮', 'In-Game Help', 'Ask about pets, worlds, upgrades or progression.'),
+      ].join('\n')),
     new ActionRowBuilder().addComponents(menu('ingame', SUPPORT_IDS.ingame, 'Ingame Options')),
     separator(),
-    text('### 👑 Join the Team\n'
-      + '🎬 Content Creator · 🛡️ Discord Moderator · ⚔️ Ingame Moderator · 💚 Helper · 🧪 Game Tester'),
+    text('### ' + icon(emojiIds, 'pc_crown', '👑') + ' Join the Team\n'
+      + [
+        entry('pc_crown', '🎬', 'Content Creator', 'Create videos, livestreams and posts about our game.'),
+        entry('pc_shield', '🛡️', 'Discord Moderator', 'Help maintain a friendly and safe Discord server.'),
+        entry('pc_alert', '⚔️', 'Ingame Moderator', 'Apply to help keep the future game fair.'),
+        entry('pc_heart', '💚', 'Helper', 'Support players and answer community questions.'),
+        entry('pc_potion', '🧪', 'Game Tester', 'Test new features and share useful feedback.'),
+      ].join('\n')),
     new ActionRowBuilder().addComponents(menu('team', SUPPORT_IDS.team, 'Join the Team')),
     separator(),
     new ActionRowBuilder().addComponents(
       button(SUPPORT_IDS.ai, 'Get Help from Our AI', ButtonStyle.Success, emoji(emojiIds, 'pc_code', '🤖')),
-      button(SUPPORT_IDS.mine, 'My Ticket', ButtonStyle.Primary, emoji(emojiIds, 'pc_mail', '📂')),
+      button(SUPPORT_IDS.mine, 'My Ticket', ButtonStyle.Primary, emoji(emojiIds, 'pc_mail', '💌')),
       button(SUPPORT_IDS.help, 'Helpful Info', ButtonStyle.Secondary, emoji(emojiIds, 'pc_book', '📖')),
     ),
-    text('-# Only one active ticket per member. AI help is optional and may be unavailable until connected. Ask your question in the AI form; it is sent to OpenAI, never your whole ticket or attachments. Do not send passwords, recovery codes or API keys.'),
+    text('-# ' + icon(emojiIds, 'pc_lock', '🔒')
+      + ' One active ticket per member · Team applications are reviewed by staff, never automatically approved.\n'
+      + '-# ' + icon(emojiIds, 'pc_sparkles', '✨')
+      + ' AI answers can make mistakes. Only your submitted AI question is sent to OpenAI, not your whole ticket.\n'
+      + '-# Never share passwords, login codes or API keys.'),
   ]);
 }
 function buildSupportModal({ nonce, kind }) {
