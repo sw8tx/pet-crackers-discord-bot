@@ -18,7 +18,9 @@ const { askSupportAi, sanitizedQuestion, reserveAiRequest, aiNotice } = require(
 
 const LEGACY_PANEL_IDS = [IDS.select, IDS.mine, IDS.help];
 const PANEL_IDS = [IDS.select, IDS.ingame, IDS.mine, IDS.help, IDS.ai];
+const APPLICATION_PORTAL_IDS = ['pc:apply:tester', 'pc:apply:creator', 'pc:apply:mine', IDS.select, IDS.ingame, IDS.ai];
 const panelOwned = (message, botId) => isOwnedMessage(message, botId, PANEL_IDS) || isOwnedMessage(message, botId, LEGACY_PANEL_IDS);
+const portalOwned = (message, botId) => isOwnedMessage(message, botId, APPLICATION_PORTAL_IDS);
 const FORM_TTL = 15 * 60_000;
 const READ = P.ViewChannel | P.ReadMessageHistory;
 const WRITE = P.SendMessages | P.AttachFiles;
@@ -47,6 +49,7 @@ function validateState(state) {
       !object(state.pendingReopens) || Object.keys(state.active).length > 500 || Object.keys(state.latest).length > 10000 ||
       Object.keys(state.forms).length > 500 || Object.keys(state.pendingReopens).length > 500 ||
       !Number.isSafeInteger(state.ticketCount) || state.ticketCount < Object.keys(state.latest).length || state.ticketCount > 10000 ||
+      (state.portalMessageId !== undefined && state.portalMessageId !== null && !snowflake(state.portalMessageId)) ||
       (state.scanAfter !== null && !nonce(state.scanAfter)) ||
       (state.migrationAfter !== undefined && state.migrationAfter !== null && !nonce(state.migrationAfter))) throw problem('STATE_INVALID');
   const active = new Set();
@@ -57,7 +60,8 @@ function validateState(state) {
   for (const [userId, id] of Object.entries(state.latest)) if (!snowflake(userId) || !nonce(id)) throw problem('STATE_INVALID');
   for (const [userId, form] of Object.entries(state.forms)) {
     if (!snowflake(userId) || !object(form) || form.userId !== userId || !nonce(form.nonce) || !Object.hasOwn(AREAS, form.kind) ||
-        form.guildId !== state.guildId || form.channelId !== state.channelId || form.messageId !== state.messageId || !timestamp(form.expiresAt)) throw problem('STATE_INVALID');
+        form.guildId !== state.guildId || form.channelId !== state.channelId ||
+        ![state.messageId, state.portalMessageId].includes(form.messageId) || !timestamp(form.expiresAt)) throw problem('STATE_INVALID');
   }
   for (const [userId, intent] of Object.entries(state.pendingReopens)) {
     if (!snowflake(userId) || !object(intent) || !nonce(intent.nonce) || state.active[userId] !== intent.nonce ||
@@ -139,8 +143,11 @@ async function noOrphans(dir) {
 }
 function isAdmin(interaction, guild) { return interaction.user.id === guild.ownerId || interaction.memberPermissions?.has(P.Administrator) === true; }
 function publicSource(interaction, context) {
-  if (interaction.guildId !== context.state.guildId || interaction.channelId !== context.state.channelId ||
-      interaction.message?.id !== context.state.messageId || !panelOwned(interaction.message, context.botId)) throw problem('SUPPORT_FORM_INVALID');
+  if (interaction.guildId !== context.state.guildId || interaction.channelId !== context.state.channelId) throw problem('SUPPORT_FORM_INVALID');
+  const canonical = interaction.message?.id === context.state.messageId && panelOwned(interaction.message, context.botId);
+  const combined = context.state.portalMessageId && interaction.message?.id === context.state.portalMessageId &&
+    portalOwned(interaction.message, context.botId);
+  if (!canonical && !combined) throw problem('SUPPORT_FORM_INVALID');
 }
 function privateSource(interaction, record, botId) {
   if (interaction.guildId !== record.guildId || interaction.channelId !== record.channelId || interaction.message?.id !== record.messageId ||
@@ -496,6 +503,27 @@ async function provisionSupportDesk(client, options = {}) {
           }
         });
       } catch (error) { result.code = safeCode(error, EXTRA_CODES); }
+      // Reuse the same, already saved #support destination for the combined
+      // portal on the existing applications message. Bind only the exact
+      // bot-owned application message from the applications index AND the
+      // published panel receipt. Never guess by channel name or repost.
+      try {
+        const [applications, appPanel] = await Promise.all([
+          readJson(path.join(dir, 'applications.json'), 4 * 1024 * 1024),
+          readJson(path.join(dir, 'applications-panel.json'), 32768),
+        ]);
+        if (applications && appPanel) await updateState(client, dir, state => {
+          if (applications.schema === 1 && applications.guildId === state.guildId &&
+              applications.channelId === state.channelId && snowflake(applications.messageId) &&
+              appPanel.schema === 1 && appPanel.guildId === state.guildId &&
+              appPanel.channelId === state.channelId && appPanel.messageId === applications.messageId) {
+            state.portalMessageId = applications.messageId;
+          }
+        });
+      } catch {
+        // The standalone Support Desk remains usable independently if
+        // the applications panel receipt is missing or unavailable.
+      }
       const { state } = await bound(client, dir);
       result.guildId = state.guildId;
       const ids = [...new Set(Object.values(state.active))].sort();
@@ -538,7 +566,7 @@ async function openForm(interaction, dir, options) {
     for (const [userId, saved] of Object.entries(state.forms)) if (saved.expiresAt <= now(options)) delete state.forms[userId];
     if (Object.keys(state.forms).length >= 500 && !state.forms[interaction.user.id]) throw problem('SUPPORT_CAPACITY');
     form = { nonce: randomNonce(), kind, userId: interaction.user.id, guildId: state.guildId, channelId: state.channelId,
-      messageId: state.messageId, expiresAt: now(options) + FORM_TTL };
+      messageId: interaction.message.id, expiresAt: now(options) + FORM_TTL };
     state.forms[interaction.user.id] = form;
   });
   return { form, current };
@@ -589,7 +617,8 @@ async function submitAiForm(interaction, dir, id, options) {
           record.status !== 'open') throw problem('SUPPORT_FORM_EXPIRED');
       const assertAccess = await authorizeTicket(interaction, context, record, false, true);
       assertAccess();
-    } else if (form.channelId !== state.channelId || form.messageId !== state.messageId) {
+    } else if (form.channelId !== state.channelId ||
+        ![state.messageId, state.portalMessageId].includes(form.messageId)) {
       throw problem('SUPPORT_FORM_EXPIRED');
     }
     delete state.aiForms[interaction.user.id];
@@ -958,7 +987,7 @@ async function handleSupportInteraction(interaction, options = {}) {
   if (!selected || ![interaction.id, interaction.guildId, interaction.channelId, interaction.user?.id, interaction.client?.user?.id].every(snowflake) ||
       interaction.deferred || interaction.replied || interaction.user.bot) return false;
   const botId = interaction.client.user.id;
-  if (selected.aiForm ? false : selected.panel ? !panelOwned(interaction.message, botId)
+  if (selected.aiForm ? false : selected.panel ? !(panelOwned(interaction.message, botId) || portalOwned(interaction.message, botId))
     : selected.view ? !isOwnedInteractionReply(interaction.message, botId, historyIds(selected.id))
       : selected.action === 'note' ? !snowflake(interaction.message?.id) || interaction.message.author?.id !== botId || interaction.message.webhookId || interaction.message.webhook_id
         : !ownedTicket(interaction.message, botId, selected.id)) return false;

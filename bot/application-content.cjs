@@ -3,11 +3,14 @@
 const {
   ActionRowBuilder, ButtonBuilder, ButtonStyle, LabelBuilder, MessageFlags,
   ModalBuilder, SeparatorBuilder, TextDisplayBuilder, TextInputBuilder, TextInputStyle,
+  StringSelectMenuBuilder, StringSelectMenuOptionBuilder,
 } = require('discord.js');
 const { icon, emoji, brandedPanelHeader } = require('./community-theme.cjs');
+const { SUPPORT_IDS, SUPPORT_AREAS } = require('./support-content.cjs');
 const { APPLICATION_HISTORY_LIMIT, APPLICATION_NOTE_LIMIT, validateApplicationWorkflow, lastApplicationNote } = require('./application-workflow.cjs');
 
 const APPLICATION_VERSION = 'pet-crackers-applications-1';
+const APPLICATION_PANEL_VERSION = 'pet-crackers-applications-portal-2';
 const APPLICATION_IDS = Object.freeze({
   tester: 'pc:apply:tester', creator: 'pc:apply:creator', mine: 'pc:apply:mine',
   submit: 'pc:apply:submit:', approve: 'pc:apply:approve:', decline: 'pc:apply:decline:',
@@ -51,6 +54,13 @@ function requireNonce(value) {
   if (typeof value !== 'string' || !/^[a-f0-9]{24}$/.test(value)) throw new TypeError('Invalid application nonce.');
   return value;
 }
+function supportMenu(group, id, label, emojiIds) {
+  return new StringSelectMenuBuilder().setCustomId(id).setPlaceholder(label).setMinValues(1).setMaxValues(1)
+    .addOptions(Object.entries(SUPPORT_AREAS).filter(([, area]) => area.group === group)
+      .map(([key, area]) => new StringSelectMenuOptionBuilder().setValue(key)
+        .setLabel(area.label).setDescription(area.description)
+        .setEmoji(emoji(emojiIds, area.icon, area.emoji))));
+}
 function buildApplicationPanel({ emojiIds = {} } = {}) {
   return message([
     ...brandedPanelHeader('## ' + icon(emojiIds, 'pc_crown', '🌟') + ' Join the Pet Crackers Team',
@@ -64,6 +74,17 @@ function buildApplicationPanel({ emojiIds = {} } = {}) {
       button(APPLICATION_IDS.mine, 'My Applications', ButtonStyle.Secondary, emoji(emojiIds, 'pc_scroll', '📂')),
     ),
     text('-# Your form opens a private application channel. One pending application per type. Administrators review applications; approval adds the matching Discord role. Game access and rewards are announced separately.'),
+    new SeparatorBuilder().setDivider(true),
+    text('### 🎟️ Pet Crackers Support Desk\n'
+      + 'Choose a category below to open a private support ticket. Your ticket is visible only to you and the server administrators.'),
+    text('**💬 Support Options**\nGeneral Support · Report Someone · Host a Giveaway · Giveaway Claim · Helper Application · Server Appeal · Partnership'),
+    new ActionRowBuilder().addComponents(supportMenu('support', SUPPORT_IDS.select, 'Support Options', emojiIds)),
+    text('**🎮 Ingame Options**\nGame-Breaking Bug · Tradeban Appeal · Blacklist Appeal · In-Game Help'),
+    new ActionRowBuilder().addComponents(supportMenu('ingame', SUPPORT_IDS.ingame, 'Ingame Options', emojiIds)),
+    new ActionRowBuilder().addComponents(
+      button(SUPPORT_IDS.ai, 'Get Help from Our AI', ButtonStyle.Success, emoji(emojiIds, 'pc_code', '🤖')),
+    ),
+    text('-# AI help answers only questions you explicitly submit and may be inaccurate. Staff handle appeals, reports and approvals. Do not send passwords, account tokens or recovery codes.'),
   ]);
 }
 function label(id, title, description, placeholder, short = false) {
@@ -189,7 +210,7 @@ function buildApplicationHistory(record, view, { emojiIds = {} } = {}) {
 function buildApplicationStatus(content) { return message([text(content)], true); }
 
 module.exports = {
-  APPLICATION_VERSION, APPLICATION_IDS, APPLICATION_LIMITS, APPLICATION_FIELDS, ROLE_NAMES,
+  APPLICATION_VERSION, APPLICATION_PANEL_VERSION, APPLICATION_IDS, APPLICATION_LIMITS, APPLICATION_FIELDS, ROLE_NAMES,
   buildApplicationPanel, buildApplicationModal, buildApplicationSummary, buildApplicationStatus, buildApplicationHistory,
   privateIds, applicationHistoryIds,
 };

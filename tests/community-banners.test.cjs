@@ -30,7 +30,7 @@ const cases = [
   { name: 'Member Hub', build: buildMemberHub, asset: 'community-red-2/member-hub.webp',
     ids: [HUB_IDS.roles, HUB_IDS.profile, HUB_IDS.guide, HUB_IDS.rules, HUB_IDS.icons], text: /Community Member/ },
   { name: 'Applications', build: buildApplicationPanel, asset: 'community-red-2/applications.webp',
-    ids: [APPLICATION_IDS.tester, APPLICATION_IDS.creator, APPLICATION_IDS.mine], text: /private application channel/ },
+    ids: [APPLICATION_IDS.tester, APPLICATION_IDS.creator, APPLICATION_IDS.mine, SUPPORT_IDS.select, SUPPORT_IDS.ingame, SUPPORT_IDS.ai], text: /private application channel/ },
   { name: 'Support Desk', build: buildSupportPanel, asset: 'community-red-2/support.webp',
     ids: [SUPPORT_IDS.select, SUPPORT_IDS.ingame, SUPPORT_IDS.ai, SUPPORT_IDS.mine, SUPPORT_IDS.help], text: /private ticket/ },
   { name: 'Suggestions', build: buildSuggestionPanel, asset: 'community-red-2/suggestions.webp',
