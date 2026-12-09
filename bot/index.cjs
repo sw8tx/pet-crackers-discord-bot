@@ -225,9 +225,11 @@ async function setupEmojis() {
   if (migrationPending || stopping || emojisBusy || emojisComplete || !client.isReady()) return;
   emojisBusy = true;
   try {
-    const result = await trackWork(() => provisionEmojis(client));
-    emojisComplete = result.status === 'complete';
-    log(emojisComplete ? 'Pet-Crackers-Emojis importiert.' : 'Emoji-Import wartet: ' + result.code);
+    const legacy = await trackWork(() => provisionEmojis(client));
+    const extra = await trackWork(() => provisionEmojis(client, { pack: 'extra' }));
+    emojisComplete = legacy.status === 'complete' && extra.status === 'complete';
+    log(emojisComplete ? 'Pet-Crackers-Emojis (25 + 10) importiert.' :
+      'Emoji-Import wartet: ' + (legacy.status !== 'complete' ? legacy.code : extra.code));
   } catch {
     log('Emoji-Import wird spaeter erneut versucht.');
   } finally {
