@@ -3,10 +3,12 @@
 const { ActionRowBuilder, ButtonBuilder, ButtonStyle, LabelBuilder, MessageFlags, ModalBuilder,
   SeparatorBuilder, StringSelectMenuBuilder, StringSelectMenuOptionBuilder, TextDisplayBuilder, TextInputBuilder, TextInputStyle } = require('discord.js');
 const { icon, emoji, brandedPanelHeader } = require('./community-theme.cjs');
+const { buildLocalizedInfo, ui } = require('./localized-content.cjs');
+const { term } = require('./ui-terms.cjs');
 const { SUPPORT_HISTORY_LIMIT, SUPPORT_NOTE_LIMIT, validateSupportWorkflow, lastSupportNote } = require('./support-workflow.cjs');
 
 const SUPPORT_VERSION = 'pet-crackers-support-1';
-const SUPPORT_PANEL_VERSION = 'pet-crackers-support-panel-4';
+const SUPPORT_PANEL_VERSION = 'pet-crackers-support-panel-5';
 const SUPPORT_IDS = Object.freeze({ select: 'pc:support:area', ingame: 'pc:support:ingame', team: 'pc:support:team', mine: 'pc:support:mine', help: 'pc:support:help', ai: 'pc:support:ai', aiTicket: 'pc:support:ai-ticket:', aiSend: 'pc:support:ai-send:',
   submit: 'pc:support:submit:', claim: 'pc:support:claim:', release: 'pc:support:release:', close: 'pc:support:close:', reopen: 'pc:support:reopen:',
   info: 'pc:support:info:', details: 'pc:support:details:', history: 'pc:support:history:', note: 'pc:support:note:',
@@ -85,7 +87,7 @@ function buildSupportPanel({ emojiIds = {} } = {}) {
         + 'Choose the matching option below. A **private ticket** keeps your request between you and the team. ✨',
       'support'),
     separator(),
-    text('### ' + icon(emojiIds, 'pc_chat', '💬') + ' Support Options\n'
+    text('### 01 · ' + icon(emojiIds, 'pc_chat', '💬') + ' Support Options\n'
       + [
         entry('pc_chat', '💬', 'General Support', 'Questions about our community, your account or Discord.'),
         entry('pc_shield', '🛡️', 'Report Someone', 'Report a player or member with clear evidence.'),
@@ -97,7 +99,7 @@ function buildSupportPanel({ emojiIds = {} } = {}) {
       ].join('\n')),
     new ActionRowBuilder().addComponents(menu('support', SUPPORT_IDS.select, 'Support Options')),
     separator(),
-    text('### ' + icon(emojiIds, 'pc_paw', '🐾') + ' Ingame Options\n'
+    text('### 02 · ' + icon(emojiIds, 'pc_paw', '🐾') + ' Ingame Options\n'
       + [
         entry('pc_alert', '🐛', 'Game-Breaking Bug', 'Report a serious bug or exploit affecting gameplay.'),
         entry('pc_refresh', '🔄', 'Tradeban Appeal', 'Request a review of a trading restriction.'),
@@ -106,7 +108,7 @@ function buildSupportPanel({ emojiIds = {} } = {}) {
       ].join('\n')),
     new ActionRowBuilder().addComponents(menu('ingame', SUPPORT_IDS.ingame, 'Ingame Options')),
     separator(),
-    text('### ' + icon(emojiIds, 'pc_crown', '👑') + ' Join the Team\n'
+    text('### 03 · ' + icon(emojiIds, 'pc_crown', '👑') + ' Join the Team\n'
       + [
         entry('pc_crown', '🎬', 'Content Creator', 'Create videos, livestreams and posts about our game.'),
         entry('pc_shield', '🛡️', 'Discord Moderator', 'Help maintain a friendly and safe Discord server.'),
@@ -128,16 +130,16 @@ function buildSupportPanel({ emojiIds = {} } = {}) {
       + '-# Never share passwords, login codes or API keys.'),
   ]);
 }
-function buildSupportModal({ nonce, kind }) {
+function buildSupportModal({ nonce, kind, locale = 'en' }) {
   ticketIds(nonce);
   if (!SUPPORT_AREAS[kind]) throw new TypeError('Unknown support area.');
   const input = (id, label, description, required, style) => new LabelBuilder().setLabel(label).setDescription(description).setTextInputComponent(
     new TextInputBuilder().setCustomId(id).setStyle(style).setRequired(required).setMaxLength(SUPPORT_LIMITS[id]),
   );
   return new ModalBuilder().setCustomId(SUPPORT_IDS.submit + nonce).setTitle('Support · ' + SUPPORT_AREAS[kind].label).addLabelComponents(
-    input('subject', 'What do you need help with?', 'Give your request a short, clear title.', true, TextInputStyle.Short),
-    input('details', 'Details', 'Explain what happened and what help you need. Attach evidence in the private channel afterwards.', true, TextInputStyle.Paragraph),
-    input('username', 'Roblox username (optional)', 'Your account username only. Do not enter a password.', false, TextInputStyle.Short),
+    input('subject', term(locale, 'subject'), locale === 'en' ? 'Give your request a short, clear title.' : term(locale, 'description'), true, TextInputStyle.Short),
+    input('details', term(locale, 'details'), locale === 'en' ? 'Explain what happened and what help you need. Attach evidence in the private channel afterwards.' : term(locale, 'description'), true, TextInputStyle.Paragraph),
+    input('username', term(locale, 'username'), 'Username only. Never enter a password.', false, TextInputStyle.Short),
   );
 }
 function buildSupportTicket(record, { emojiIds = {} } = {}) {
@@ -178,12 +180,12 @@ function buildSupportTicket(record, { emojiIds = {} } = {}) {
         : '-# Use Add Details to reply to a question. Upload screenshots or files directly in this private channel. Claim and Request Info are administrator actions.'),
   ]);
 }
-function buildSupportAiModal(formNonce) {
+function buildSupportAiModal(formNonce, locale = 'en') {
   ticketIds(formNonce);
   return new ModalBuilder().setCustomId(SUPPORT_IDS.aiSend + formNonce)
-    .setTitle('Pet Crackers · AI Help')
-    .addLabelComponents(new LabelBuilder().setLabel('What do you need help with?')
-      .setDescription('Your question goes to Google Gemini, which may use it to improve products. Never share secrets.')
+    .setTitle('Pet Crackers · ' + ui(locale, 'ai'))
+    .addLabelComponents(new LabelBuilder().setLabel(term(locale, 'question'))
+      .setDescription(term(locale, 'questionPrivacy').length <= 100 ? term(locale, 'questionPrivacy') : 'Your question goes to Google Gemini and may be used to improve its products. Never share secrets.')
       .setTextInputComponent(new TextInputBuilder().setCustomId('question')
         .setStyle(TextInputStyle.Paragraph).setRequired(true).setMinLength(5)
         .setMaxLength(800).setPlaceholder('Example: How will Pet Crackers pets and rebirths work?')));
@@ -233,7 +235,8 @@ function buildSupportHistory(record, view, { emojiIds = {} } = {}) {
     + (workflow?.legacy || !workflow ? '\n-# Earlier actions before this activity log began were not recorded.' : '')));
   return message(components, true);
 }
-function buildSupportHelp({ channels = {}, emojiIds = {} } = {}) {
+function buildSupportHelp({ channels = {}, emojiIds = {}, locale = 'en' } = {}) {
+  if (locale !== 'en') return buildLocalizedInfo('support', { channels, locale });
   const bugChannel = /^[0-9]{16,22}$/.test(channels['bug-reports'] || '') ? `<#${channels['bug-reports']}>` : '**#bug-reports**';
   return message([
     text(`## ${icon(emojiIds, 'pc_book', '📖')} Helpful Support Info`),

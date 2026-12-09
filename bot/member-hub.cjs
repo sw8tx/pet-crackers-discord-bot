@@ -8,6 +8,7 @@ const { dataDirectory, readJson, writeJson, lock, problem, safeCode, snowflake, 
 const { readEmojiIds } = require('./community-theme.cjs');
 const { assertRoleMutationSafety } = require('./role-safety.cjs');
 const { readMemberProgress } = require('./leveling.cjs');
+const { getUserLocale } = require('./languages.cjs');
 const { HUB_VERSION, HUB_IDS: IDS, ROLE_SPECS, SELECTABLE, buildMemberHub, buildRolePicker,
   buildMemberStatus, buildMemberProfile, buildServerGuide, buildIconGuide } = require('./member-hub-content.cjs');
 
@@ -336,7 +337,8 @@ async function chooseRoles(interaction, dir, options) {
     expiresAt: now(options) + 15 * 60_000, usedAt: null };
   await writeJson(formPath(dir, interaction.user.id), form);
   await answer(interaction, buildRolePicker({ nonce: form.nonce,
-    selected: SELECTABLE.filter(spec => member.roles.cache.has(checked.state.roleIds[spec.key])).map(spec => spec.key), emojiIds }));
+    selected: SELECTABLE.filter(spec => member.roles.cache.has(checked.state.roleIds[spec.key])).map(spec => spec.key), emojiIds,
+    locale: options.locale || 'en' }));
 }
 async function saveRequest(interaction, dir, kind, selected, options, formNonce, readConsent) {
   if (kind === 'preferences' && !nonce(formNonce)) throw problem('FORM_INVALID');
@@ -403,7 +405,7 @@ async function selectRoles(interaction, dir, id, options) {
   await answer(interaction, buildMemberStatus('✅ Your preferences are saved.\n\n' + (names.length ? names.join(' · ') : 'You have opted out of notification and platform roles.')
     + '\n\nUse **Choose Roles** whenever you want to update them.', await readEmojiIds(dir, context.guild)));
 }
-async function showProfile(interaction, dir) {
+async function showProfile(interaction, dir, options = {}) {
   const context = await publicSource(interaction, dir);
   const results = await Promise.allSettled([
     readMemberProgress(interaction.client, { dataDir: dir, userId: interaction.user.id }),
@@ -416,7 +418,8 @@ async function showProfile(interaction, dir) {
   await answer(interaction, buildMemberProfile({ userId: interaction.user.id, progress,
     roles: results[1].status === 'fulfilled' ? results[1].value : null,
     rulesReadAt: record?.rulesReadAt ?? null, pending: record?.pending ?? null,
-    channels: context.layout.channelIds, emojiIds: results[2].status === 'fulfilled' ? results[2].value : {} }));
+    channels: context.layout.channelIds, emojiIds: results[2].status === 'fulfilled' ? results[2].value : {},
+    locale: options.locale || 'en' }));
 }
 async function currentProfileRoles(context, userId) {
   const fetched = await context.guild.roles.fetch();
@@ -484,14 +487,15 @@ async function handleMemberHubInteraction(interaction, options = {}) {
     try {
       const ack = await acknowledgement;
       if (!ack.ok) return true;
+      options = { ...options, locale: await getUserLocale(interaction.guildId, interaction.user.id, { dataDir: dir }) };
       if (selected) await selectRoles(interaction, dir, id.slice(IDS.select.length), options);
       else if (id === IDS.roles) await chooseRoles(interaction, dir, options);
       else if (id === IDS.rules) await acceptRules(interaction, dir, options);
-      else if (id === IDS.profile) await showProfile(interaction, dir);
+      else if (id === IDS.profile) await showProfile(interaction, dir, options);
       else {
         const context = await publicSource(interaction, dir);
         const emojiIds = await readEmojiIds(dir, context.guild);
-        await answer(interaction, id === IDS.icons ? buildIconGuide(emojiIds) : buildServerGuide({ channels: context.layout.channelIds, emojiIds }));
+        await answer(interaction, id === IDS.icons ? buildIconGuide(emojiIds) : buildServerGuide({ channels: context.layout.channelIds, emojiIds, locale: options.locale }));
       }
     } catch (error) {
       const code = safeCode(error, EXTRA_CODES);

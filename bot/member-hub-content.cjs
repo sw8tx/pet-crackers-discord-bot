@@ -2,9 +2,11 @@
 
 const {
   ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags, StringSelectMenuBuilder,
-  StringSelectMenuOptionBuilder, SeparatorBuilder, TextDisplayBuilder,
+  StringSelectMenuOptionBuilder, SeparatorBuilder, TextDisplayBuilder, SectionBuilder,
 } = require('discord.js');
 const { icon, emoji, brandedPanelHeader } = require('./community-theme.cjs');
+const { buildLocalizedInfo, ui } = require('./localized-content.cjs');
+const { term } = require('./ui-terms.cjs');
 
 const HUB_VERSION = 'pet-crackers-member-hub-1';
 const HUB_IDS = Object.freeze({ roles: 'pc:member:roles', profile: 'pc:member:profile', guide: 'pc:member:guide',
@@ -33,15 +35,18 @@ function button(key, label, style, glyph, fallback, ids) {
 function buildMemberHub({ channels = {}, emojiIds = {} } = {}) {
   const i = (name, fallback) => icon(emojiIds, name, fallback);
   return message([
-    ...brandedPanelHeader(`## ${i('pc_paw', '🐾')} Your Pet Crackers Home`,
-      'A little place for big adventures. Set up your community profile and make yourself at home.', 'member-hub'),
+    new SectionBuilder()
+      .addTextDisplayComponents(text(`## ${i('pc_paw', '🐾')} Your Pet Crackers Home`))
+      .setButtonAccessory(button('profile', 'My Profile', ButtonStyle.Secondary, 'pc_paw', '🐾', emojiIds)),
+    text('Personalize your community experience · choose roles, explore the server and track your progress.'),
+    text('### 01 · GET STARTED'),
     text(`${i('pc_book', '📖')} **Start with the rules**\nRead ${channel(channels, 'rules')}, then mark them as read below. You will receive the **Community Member** badge.\n\n`
       + `${i('pc_bell', '🔔')} **Choose what you hear about**\nPick your news, giveaway, playtest and event roles. You can also show which platforms you play on.\n\n`
       + `${i('pc_chat', '💬')} **Meet the community**\nSay hello in ${channel(channels, 'general')}, share a moment in ${channel(channels, 'media')}, or bring an idea to ${channel(channels, 'suggestions')}.`),
     sep(),
+    text('### 02 · YOUR CONTROLS'),
     new ActionRowBuilder().addComponents(
       button('roles', 'Choose Roles', ButtonStyle.Success, 'pc_sparkles', '✨', emojiIds),
-      button('profile', 'My Profile', ButtonStyle.Secondary, 'pc_paw', '🐾', emojiIds),
       button('guide', 'Server Guide', ButtonStyle.Secondary, 'pc_scroll', '📜', emojiIds),
     ),
     new ActionRowBuilder().addComponents(
@@ -51,17 +56,18 @@ function buildMemberHub({ channels = {}, emojiIds = {} } = {}) {
     text('-# These community roles carry no moderation powers or private-channel access. Game access and in-game rewards are managed separately.'),
   ]);
 }
-function buildRolePicker({ nonce, selected = [], emojiIds = {} }) {
+function buildRolePicker({ nonce, selected = [], emojiIds = {}, locale = 'en' }) {
   if (!/^[a-f0-9]{24}$/.test(nonce)) throw new TypeError('Invalid member preferences nonce.');
   const menu = new StringSelectMenuBuilder().setCustomId(HUB_IDS.select + nonce)
-    .setPlaceholder('Choose your notification and platform roles').setMinValues(0).setMaxValues(SELECTABLE.length)
+    .setPlaceholder(term(locale, 'rolePicker')).setMinValues(0).setMaxValues(SELECTABLE.length)
     .addOptions(SELECTABLE.map(role => new StringSelectMenuOptionBuilder().setLabel(role.name).setValue(role.key)
       .setDescription(role.description).setEmoji(emoji(emojiIds, role.icon, role.fallback)).setDefault(selected.includes(role.key))));
   return message([
-    text('## ' + icon(emojiIds, 'pc_sparkles', '✨') + ' Make It Yours'),
-    text('Select every role you want to keep. Unselected notification and platform roles will be removed. You can select none to opt out.\n\nThe team uses notification roles for relevant announcements; choosing **Playtest Ping** does not approve a tester application.'),
+    text('## ' + icon(emojiIds, 'pc_sparkles', '✨') + ' ' + (locale === 'en' ? 'Make It Yours' : ui(locale, 'roles'))),
+    text(locale === 'en' ? 'Select every role you want to keep. Unselected notification and platform roles will be removed. You can select none to opt out.\n\nThe team uses notification roles for relevant announcements; choosing **Playtest Ping** does not approve a tester application.'
+      : term(locale, 'roleHint')),
     new ActionRowBuilder().addComponents(menu),
-    text('-# This menu belongs to you and expires after 15 minutes. Open Choose Roles again to change your preferences later.'),
+    text('-# ' + (locale === 'en' ? 'This menu belongs to you and expires after 15 minutes. Open Choose Roles again to change your preferences later.' : term(locale, 'rolesExpire'))),
   ], true);
 }
 function buildMemberStatus(content, emojiIds = {}, title = 'Community Profile') {
@@ -77,7 +83,7 @@ function safeRoleName(value) {
   }
   return output || 'Unnamed role';
 }
-function buildMemberProfile({ userId, progress = null, roles = null, rulesReadAt = null, pending = null, channels = {}, emojiIds = {} }) {
+function buildMemberProfile({ userId, progress = null, roles = null, rulesReadAt = null, pending = null, channels = {}, emojiIds = {}, locale = 'en' }) {
   if (!/^[0-9]{16,22}$/.test(userId) || (progress !== null && progress.userId !== userId) ||
       (roles !== null && (!Array.isArray(roles) || roles.length !== ROLE_SPECS.length ||
         new Set(roles.map(role => role.key)).size !== ROLE_SPECS.length ||
@@ -87,12 +93,12 @@ function buildMemberProfile({ userId, progress = null, roles = null, rulesReadAt
   }
   const i = (name, fallback) => icon(emojiIds, name, fallback);
   const number = value => value.toLocaleString('en-US');
-  const parts = [text('## ' + i('pc_paw', '🐾') + ' Your Community Profile'), text(`<@${userId}>`)];
+  const parts = [text('## ' + i('pc_paw', '🐾') + ' ' + (locale === 'en' ? 'Your Community Profile' : ui(locale, 'profile'))), text(`<@${userId}>`)];
   if (progress === null) parts.push(text(`${i('pc_star', '⭐')} **Community XP**\nYour saved progress is unavailable right now. Try My Profile or **/rank** again shortly.`));
   else {
     const filled = Math.floor(progress.levelProgressPercent / 10);
     const bar = '▰'.repeat(filled) + '▱'.repeat(10 - filled);
-    parts.push(text(`${i('pc_star', '⭐')} **Community Progress**\n**Level ${progress.level}** · **${number(progress.xp)} XP**\n${bar}\n`
+    parts.push(text(`${i('pc_star', '⭐')} **${locale === 'en' ? 'Community Progress' : term(locale, 'profileXp')}**\n**Level ${progress.level}** · **${number(progress.xp)} XP**\n${bar}\n`
       + (progress.nextLevel === null ? 'Maximum level reached — all seven level milestones earned.'
         : `${number(progress.xpToNextLevel)} XP until **Level ${progress.nextLevel}** · ${progress.levelProgressPercent}% of this level completed.`)),
     text(`${i('pc_trophy', '🏆')} **Earned milestone:** ${progress.earnedMilestone === null ? 'None yet' : `Level ${progress.earnedMilestone}`}\n`
@@ -111,10 +117,10 @@ function buildMemberProfile({ userId, progress = null, roles = null, rulesReadAt
       + (alwaysStatus || row.state === 'not-held' ? (row.state === 'held' ? ' · Held' : ' · Not currently held') : '')
       + (row.name !== spec.name ? ` (renamed from ${spec.name})` : row.changed ? ' (configuration changed)' : '');
   };
-  parts.push(text(`${i('pc_book', '📖')} **Community Badge & Rules**\n`
+  parts.push(text(`${i('pc_book', '📖')} **${locale === 'en' ? 'Community Badge & Rules' : term(locale, 'profileBadge')}**\n`
     + (roles === null ? 'Current badge status is unavailable.' : roleLine(byKey.get('member'), true))
     + '\n**Rules acknowledgement:** ' + (rulesReadAt === null ? 'Not marked as read yet.' : `<t:${Math.floor(rulesReadAt / 1000)}:D>`)));
-  if (roles === null) parts.push(text(`${i('pc_bell', '🔔')} **Current Community Roles**\nYour current roles could not be verified. Try again shortly.`));
+  if (roles === null) parts.push(text(`${i('pc_bell', '🔔')} **${locale === 'en' ? 'Current Community Roles' : term(locale, 'profileRoles')}**\nYour current roles could not be verified. Try again shortly.`));
   else {
     const group = (keys, empty) => {
       const current = keys.map(key => byKey.get(key)).filter(role => role.state !== 'not-held' || role.changed);
@@ -136,7 +142,8 @@ function buildMemberProfile({ userId, progress = null, roles = null, rulesReadAt
   parts.push(sep(), text(`-# Earn 15 XP per eligible message in ${channel(channels, 'general')} or ${channel(channels, 'media')}, at most once per minute. Discord levels are separate from in-game progress.\nUse **Choose Roles** in ${channel(channels, 'welcome')} to update your preferences.`));
   return message(parts, true);
 }
-function buildServerGuide({ channels = {}, emojiIds = {} } = {}) {
+function buildServerGuide({ channels = {}, emojiIds = {}, locale = 'en' } = {}) {
+  if (locale !== 'en') return buildLocalizedInfo('guide', { channels, locale });
   const i = (name, fallback) => icon(emojiIds, name, fallback);
   return message([
     text('## ' + i('pc_scroll', '📜') + ' Find Your Way'),

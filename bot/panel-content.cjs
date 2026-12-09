@@ -6,7 +6,8 @@ const {
   SectionBuilder, SeparatorBuilder, SeparatorSpacingSize, TextDisplayBuilder,
 } = require('discord.js');
 
-const PANEL_VERSION = 'pet-crackers-panel-4';
+const PANEL_VERSION = 'pet-crackers-panel-5';
+const { buildLocalizedInfo } = require('./localized-content.cjs');
 const CUSTOM_ID_PREFIX = 'pc:panel:';
 const TOPICS = Object.freeze(['visit_game', 'rules', 'levels', 'boosters', 'creator', 'links', 'codes', 'giveaways']);
 const ASSET_ROOT = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-2/';
@@ -67,8 +68,10 @@ function buildWelcomePanel({ channels = {}, emojiIds = {}, bannerUrl = BANNER_UR
     heading,
     text(introduction),
     separator(),
+    text('### 🧭 YOUR SERVER'),
     text(guide),
     separator(),
+    text('### ⚡ QUICK ACCESS'),
     firstRow,
     secondRow,
     separator(),
@@ -89,7 +92,8 @@ function infoCard(topic, title, body, footer) {
   return message([card], true);
 }
 
-function buildInfoReply(topic, { channels = {}, emojiIds = {}, gameUrl } = {}) {
+function buildInfoReply(topic, { channels = {}, emojiIds = {}, gameUrl, locale = 'en' } = {}) {
+  if (locale !== 'en') return buildLocalizedInfo(topic, { channels, gameUrl, locale });
   const e = (name, fallback) => icon(emojiIds, name, fallback);
   const c = key => channel(channels, key);
   switch (topic) {
