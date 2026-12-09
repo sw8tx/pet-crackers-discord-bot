@@ -149,7 +149,7 @@ function aiNotice(result) {
       result.text.replace(/@/g, '@\u200B').replace(/</g, '<\u200B') +
       '\n\n-# AI answers may be incorrect. The staff team makes all final decisions.';
   const reasons = {
-    AI_NOT_CONFIGURED: '🤖 **Free AI is not connected yet.** Staff need to add a Google Gemini API key to Railway. You can still open a normal support ticket.',
+    AI_NOT_CONFIGURED: '🤖 **Free AI is not connected yet.** Staff need to add GEMINI_API_KEY to Railway. You can still open a normal support ticket.',
     AI_INVALID_API_KEY: '🔑 **The Gemini API key was rejected.** Staff should check the secret GEMINI_API_KEY in Railway.',
     AI_GEMINI_ACCESS_DENIED: '🔒 **Google Gemini cannot access this project or model.** Staff should check free-tier eligibility and API key permissions.',
     AI_GEMINI_MODEL_UNAVAILABLE: '🔎 **The Gemini model is unavailable for this project.** Staff should check model availability in Google AI Studio.',
