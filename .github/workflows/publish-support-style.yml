@@ -1,0 +1,34 @@
+name: Publish detailed emoji-rich Support Desk
+on:
+  push:
+    branches:
+      - style/clean-emotional-support-2026-12-09
+permissions:
+  contents: write
+concurrency:
+  group: publish-support-style-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  publish:
+    if: ${{ !contains(github.event.head_commit.message, '[support-style-release]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci --prefix bot --ignore-scripts --no-audit --no-fund
+      - run: npm run check
+      - run: npm test
+      - run: node scripts/build-release.cjs 2026.12.09.9
+      - run: npm run release:verify
+      - name: Commit verified source-matched release
+        run: |
+          git config user.name "pet-crackers-release-bot"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add bot/release-info.json releases/2026.12.09.9.json bootstrap.json latest.json
+          git commit -m "Publish colorful detailed Support Desk 2026.12.09.9 [support-style-release]"
+          git push origin HEAD:style/clean-emotional-support-2026-12-09
