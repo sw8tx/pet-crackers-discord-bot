@@ -22,7 +22,11 @@ test('the 8s playing and 4s invite custom statuses rotate and stop cleanly', asy
   assert.equal(calls.length, 1);
   assert.equal(calls[0].activities[0].state, '🐾 Playing Pet Crackers');
   assert.equal(timers[0].delay, 8000);
-  timers[0].fn(); await flush();
+  timers[0].fn();
+  // The invite phase loads the optional guild-bound emoji from disk, so
+  // allow asynchronous filesystem completion before inspecting the timer.
+  for (let attempt = 0; attempt < 20 && calls.length < 2; attempt++)
+    await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(calls.length, 2);
   assert.equal(calls[1].activities[0].type, ActivityType.Custom);
   assert.equal(calls[1].activities[0].state, '🐾 .gg/petcrackers');
