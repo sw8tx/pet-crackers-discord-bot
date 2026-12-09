@@ -1024,7 +1024,8 @@ async function handleSupportInteraction(interaction, options = {}) {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         acknowledgementConfirmed = true;
         await mine(interaction, dir, true);
-      } else await interaction.showModal(buildSupportModal(form));
+      } else await interaction.showModal(buildSupportModal({ ...form,
+          locale: await getUserLocale(interaction.guildId, interaction.user.id, options) }));
       acknowledgementConfirmed = true;
       return true;
     }
