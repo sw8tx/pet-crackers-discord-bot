@@ -1,3 +1,9 @@
+# Current owner request (2026-12-09): i18n, Components V2, grounded AI
+
+Keep public channel panels neutral English because one public Discord message cannot be personalized per viewer. For the 14 saved member languages, translate private information pages, menus and modal UI with staff-authored local assets. Preserve existing ticket subjects, replies, evidence, moderation history and credentials; never ship private content to a translation API. Untranslated private dynamic or older feature text must retain a truthful English fallback. Do not claim every older bot subsystem is fully localized until verified. Public panels remain edited in place with their existing verified ownership, message IDs and button IDs; do not delete, duplicate or expose tickets. Use a simple, readable Components V2 hierarchy without decorative banners.
+
+The AI help system has a curated source of official public server rules, launch status, confirmed Discord XP policies and staff-managed workflows. Answer FAQ deterministically where safe, supply verified facts to Gemini for open questions, and route bans, reports, payments and account-recovery decisions toward existing private human support. Never grant permissions, create purchases, expose any ticket or impersonate staff. Only the question explicitly given for AI help is transmitted to Gemini; no automatic ticket translation or history upload. Keep moderation, game launch, rewards and applications unconfirmed unless staff verified. Validate with node syntax, full tests and immutable release before publication.
+
 # Pet Crackers Discord bot
 
 ## Latest moderation request (2026-12-08)
