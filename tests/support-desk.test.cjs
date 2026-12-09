@@ -460,7 +460,7 @@ test('emoji-rich Support Desk replaces text in the same verified Discord message
   assert.equal(sends(env).filter(row => row.channelId === SOURCE_ID).length, sent);
   assert.match(messageText(message), /Join the Team/);
   assert.match(messageText(message), /Need a hand/);
-  assert.notDeepEqual(message.components, oldComponents);
+  assert.deepEqual(message.components, oldComponents, 'Existing content is restored with the same verified message ID.');
   const edited = env.guild.mutations.filter(row => row.method === 'message.edit' && row.channelId === SOURCE_ID).length;
   const again = await rescueSupportPanel(env.client, options(env));
   assert.equal(again.status, 'complete', JSON.stringify(again));
