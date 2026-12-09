@@ -2,7 +2,7 @@
 
 const {
   ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags, StringSelectMenuBuilder,
-  StringSelectMenuOptionBuilder, SeparatorBuilder, TextDisplayBuilder,
+  StringSelectMenuOptionBuilder, SeparatorBuilder, TextDisplayBuilder, SectionBuilder,
 } = require('discord.js');
 const { icon, emoji, brandedPanelHeader } = require('./community-theme.cjs');
 const { buildLocalizedInfo, ui } = require('./localized-content.cjs');
@@ -35,15 +35,18 @@ function button(key, label, style, glyph, fallback, ids) {
 function buildMemberHub({ channels = {}, emojiIds = {} } = {}) {
   const i = (name, fallback) => icon(emojiIds, name, fallback);
   return message([
-    ...brandedPanelHeader(`## ${i('pc_paw', '🐾')} Your Pet Crackers Home`,
-      'A little place for big adventures. Set up your community profile and make yourself at home.', 'member-hub'),
+    new SectionBuilder()
+      .addTextDisplayComponents(text(`## ${i('pc_paw', '🐾')} Your Pet Crackers Home`))
+      .setButtonAccessory(button('profile', 'My Profile', ButtonStyle.Secondary, 'pc_paw', '🐾', emojiIds)),
+    text('Personalize your community experience · choose roles, explore the server and track your progress.'),
+    text('### 01 · GET STARTED'),
     text(`${i('pc_book', '📖')} **Start with the rules**\nRead ${channel(channels, 'rules')}, then mark them as read below. You will receive the **Community Member** badge.\n\n`
       + `${i('pc_bell', '🔔')} **Choose what you hear about**\nPick your news, giveaway, playtest and event roles. You can also show which platforms you play on.\n\n`
       + `${i('pc_chat', '💬')} **Meet the community**\nSay hello in ${channel(channels, 'general')}, share a moment in ${channel(channels, 'media')}, or bring an idea to ${channel(channels, 'suggestions')}.`),
     sep(),
+    text('### 02 · YOUR CONTROLS'),
     new ActionRowBuilder().addComponents(
       button('roles', 'Choose Roles', ButtonStyle.Success, 'pc_sparkles', '✨', emojiIds),
-      button('profile', 'My Profile', ButtonStyle.Secondary, 'pc_paw', '🐾', emojiIds),
       button('guide', 'Server Guide', ButtonStyle.Secondary, 'pc_scroll', '📜', emojiIds),
     ),
     new ActionRowBuilder().addComponents(
