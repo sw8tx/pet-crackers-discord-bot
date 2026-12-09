@@ -95,7 +95,7 @@ function buildSupportPanel({ emojiIds = {} } = {}) {
         entry('pc_scroll', '📜', 'Server Appeal', 'Ask our staff to review a moderation decision.'),
         entry('pc_heart', '💜', 'Partnership', 'Suggest a collaboration with Pet Crackers.'),
       ].join('\n')),
-    new ActionRowBuilder().addComponents(menu('support', SUPPORT_IDS.select, '💬 Support Options')),
+    new ActionRowBuilder().addComponents(menu('support', SUPPORT_IDS.select, 'Support Options')),
     separator(),
     text('### ' + icon(emojiIds, 'pc_paw', '🐾') + ' Ingame Options\n'
       + [
@@ -104,7 +104,7 @@ function buildSupportPanel({ emojiIds = {} } = {}) {
         entry('pc_lock', '🔒', 'Blacklist Appeal', 'Appeal a game, item or other blacklist.'),
         entry('pc_boost', '🎮', 'In-Game Help', 'Ask about pets, worlds, upgrades or progression.'),
       ].join('\n')),
-    new ActionRowBuilder().addComponents(menu('ingame', SUPPORT_IDS.ingame, '🎮 Ingame Options')),
+    new ActionRowBuilder().addComponents(menu('ingame', SUPPORT_IDS.ingame, 'Ingame Options')),
     separator(),
     text('### ' + icon(emojiIds, 'pc_crown', '👑') + ' Join the Team\n'
       + [
@@ -114,7 +114,7 @@ function buildSupportPanel({ emojiIds = {} } = {}) {
         entry('pc_heart', '💚', 'Helper', 'Support players and answer community questions.'),
         entry('pc_potion', '🧪', 'Game Tester', 'Test new features and share useful feedback.'),
       ].join('\n')),
-    new ActionRowBuilder().addComponents(menu('team', SUPPORT_IDS.team, '👑 Join the Team')),
+    new ActionRowBuilder().addComponents(menu('team', SUPPORT_IDS.team, 'Join the Team')),
     separator(),
     new ActionRowBuilder().addComponents(
       button(SUPPORT_IDS.ai, 'Get Help from Our AI', ButtonStyle.Success, emoji(emojiIds, 'pc_code', '🤖')),
