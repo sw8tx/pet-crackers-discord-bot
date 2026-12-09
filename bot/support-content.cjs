@@ -6,15 +6,23 @@ const { icon, emoji, brandedPanelHeader } = require('./community-theme.cjs');
 const { SUPPORT_HISTORY_LIMIT, SUPPORT_NOTE_LIMIT, validateSupportWorkflow, lastSupportNote } = require('./support-workflow.cjs');
 
 const SUPPORT_VERSION = 'pet-crackers-support-1';
-const SUPPORT_IDS = Object.freeze({ select: 'pc:support:area', mine: 'pc:support:mine', help: 'pc:support:help',
+const SUPPORT_PANEL_VERSION = 'pet-crackers-support-panel-2';
+const SUPPORT_IDS = Object.freeze({ select: 'pc:support:area', ingame: 'pc:support:ingame', mine: 'pc:support:mine', help: 'pc:support:help', ai: 'pc:support:ai', aiTicket: 'pc:support:ai-ticket:', aiSend: 'pc:support:ai-send:',
   submit: 'pc:support:submit:', claim: 'pc:support:claim:', release: 'pc:support:release:', close: 'pc:support:close:', reopen: 'pc:support:reopen:',
   info: 'pc:support:info:', details: 'pc:support:details:', history: 'pc:support:history:', note: 'pc:support:note:',
   first: 'pc:support:first:', previous: 'pc:support:previous:', next: 'pc:support:next:', last: 'pc:support:last:' });
 const SUPPORT_AREAS = Object.freeze({
-  general: { label: 'General Help', emoji: '💬', icon: 'pc_chat', description: 'Questions about the community or game.' },
-  player_report: { label: 'Player Report', emoji: '🛡️', icon: 'pc_shield', description: 'Report a player or a community concern privately.' },
-  appeal: { label: 'Appeal', emoji: '📜', icon: 'pc_scroll', description: 'Ask the team to review a moderation decision.' },
-  partnership: { label: 'Partnership', emoji: '🤝', icon: 'pc_heart', description: 'Discuss a collaboration or community partnership.' },
+  general: { group: 'support', label: 'General Support', emoji: '💬', icon: 'pc_chat', description: 'Get help from our staff for a real issue.' },
+  player_report: { group: 'support', label: 'Report Someone', emoji: '🛡️', icon: 'pc_shield', description: 'Report a player or member with evidence.' },
+  giveaway_host: { group: 'support', label: 'Host a Giveaway', emoji: '🎁', icon: 'pc_gift', description: 'Ask staff to review a giveaway idea.' },
+  giveaway_claim: { group: 'support', label: 'Giveaway Claim', emoji: '🏆', icon: 'pc_trophy', description: 'Ask about a reward you actually won.' },
+  helper_application: { group: 'support', label: 'Helper Application', emoji: '⭐', icon: 'pc_star', description: 'Apply to help the Pet Crackers community.' },
+  appeal: { group: 'support', label: 'Server Appeal', emoji: '📜', icon: 'pc_scroll', description: 'Request review of a server moderation decision.' },
+  partnership: { group: 'support', label: 'Partnership', emoji: '🤝', icon: 'pc_heart', description: 'Suggest a collaboration or partnership.' },
+  game_bug: { group: 'ingame', label: 'Game-Breaking Bug', emoji: '🐛', icon: 'pc_alert', description: 'Report a serious exploit or broken feature.' },
+  tradeban_appeal: { group: 'ingame', label: 'Tradeban Appeal', emoji: '🔄', icon: 'pc_refresh', description: 'Ask staff to review a future trade restriction.' },
+  blacklist_appeal: { group: 'ingame', label: 'Blacklist Appeal', emoji: '🔒', icon: 'pc_lock', description: 'Ask staff to review a ban or blacklist.' },
+  game_help: { group: 'ingame', label: 'In-Game Help', emoji: '🎮', icon: 'pc_paw', description: 'Questions about pets, coins and progression.' },
 });
 const SUPPORT_LIMITS = Object.freeze({ subject: 100, details: 1500, username: 20 });
 const text = value => new TextDisplayBuilder().setContent(value);
@@ -46,29 +54,48 @@ function message(components, ephemeral = false) {
 function button(id, label, style, value, disabled = false) {
   return new ButtonBuilder().setCustomId(id).setLabel(label).setStyle(style).setEmoji(value).setDisabled(disabled);
 }
-function ticketIds(id, { legacy = false } = {}) {
+function ticketIds(id, { legacy = false, previous = false } = {}) {
   if (typeof id !== 'string' || !/^[a-f0-9]{24}$/.test(id)) throw new TypeError('Invalid support ticket.');
   return [SUPPORT_IDS.claim, SUPPORT_IDS.release, SUPPORT_IDS.close, SUPPORT_IDS.reopen,
-    ...(legacy ? [] : [SUPPORT_IDS.info, SUPPORT_IDS.details, SUPPORT_IDS.history])].map(prefix => prefix + id);
+    ...(legacy ? [] : [SUPPORT_IDS.info, SUPPORT_IDS.details, SUPPORT_IDS.history]),
+    ...(legacy || previous ? [] : [SUPPORT_IDS.aiTicket])].map(prefix => prefix + id);
 }
 function historyIds(id) {
   ticketIds(id);
   return ['first', 'previous', 'next', 'last'].map(action => SUPPORT_IDS[action] + id);
 }
 function buildSupportPanel({ emojiIds = {} } = {}) {
-  const menu = new StringSelectMenuBuilder().setCustomId(SUPPORT_IDS.select).setPlaceholder('Choose a support area').setMinValues(1).setMaxValues(1)
-    .addOptions(Object.entries(SUPPORT_AREAS).map(([key, area]) => new StringSelectMenuOptionBuilder()
-      .setLabel(area.label).setDescription(area.description).setValue(key).setEmoji(emoji(emojiIds, area.icon, area.emoji))));
+  const menu = (group, id, placeholder) => new StringSelectMenuBuilder().setCustomId(id)
+    .setPlaceholder(placeholder).setMinValues(1).setMaxValues(1)
+    .addOptions(Object.entries(SUPPORT_AREAS).filter(([, area]) => area.group === group)
+      .map(([key, area]) => new StringSelectMenuOptionBuilder()
+        .setLabel(area.label).setDescription(area.description).setValue(key)
+        .setEmoji(emoji(emojiIds, area.icon, area.emoji))));
   return message([
     ...brandedPanelHeader(`## ${icon(emojiIds, 'pc_ticket', '🎟️')} Pet Crackers Support Desk`,
-      'Need a hand? Choose an area below and tell us what you need. Your form opens a **private support channel** with the team.', 'support'),
-    text('💬 **General Help** · Questions and guidance\n🛡️ **Player Report** · A private report about a player\n📜 **Appeal** · Request a review\n🤝 **Partnership** · Collaborations and community projects'),
-    separator(), new ActionRowBuilder().addComponents(menu),
+      'Choose a category below to create a **private ticket**. Our team reviews requests individually, while our AI can answer common questions instantly when configured.', 'support'),
+    text('### 💬 Support Options\n'
+      + '**General Support** · Community questions or account help\n'
+      + '**Report Someone** · Serious issues with evidence\n'
+      + '**Host a Giveaway** · Submit a giveaway proposal\n'
+      + '**Giveaway Claim** · Claim a legitimately won prize\n'
+      + '**Helper Application** · Volunteer for the community\n'
+      + '**Server Appeal / Partnership** · Formal reviews and collaborations'),
+    new ActionRowBuilder().addComponents(menu('support', SUPPORT_IDS.select, 'Support Options')),
+    separator(),
+    text('### 🎮 Ingame Options\n'
+      + '**Game-Breaking Bug** · Critical bugs or exploits\n'
+      + '**Tradeban Appeal** · Request a restriction review\n'
+      + '**Blacklist Appeal** · Request a blacklist review\n'
+      + '**In-Game Help** · Pets, worlds, progression and future features'),
+    new ActionRowBuilder().addComponents(menu('ingame', SUPPORT_IDS.ingame, 'Ingame Options')),
+    separator(),
     new ActionRowBuilder().addComponents(
+      button(SUPPORT_IDS.ai, 'Get Help from Our AI', ButtonStyle.Success, emoji(emojiIds, 'pc_code', '🤖')),
       button(SUPPORT_IDS.mine, 'My Ticket', ButtonStyle.Primary, emoji(emojiIds, 'pc_mail', '📂')),
       button(SUPPORT_IDS.help, 'Helpful Info', ButtonStyle.Secondary, emoji(emojiIds, 'pc_book', '📖')),
     ),
-    text('-# One active support ticket per person. Add screenshots or files inside your private channel after it opens. Never share passwords, bot tokens or recovery codes.'),
+    text('-# Only one active ticket per member. AI help is optional and may be unavailable until connected. Ask your question in the AI form; it is sent to OpenAI, never your whole ticket or attachments. Do not send passwords, recovery codes or API keys.'),
   ]);
 }
 function buildSupportModal({ nonce, kind }) {
@@ -107,6 +134,9 @@ function buildSupportTicket(record, { emojiIds = {} } = {}) {
       button(SUPPORT_IDS.info + record.nonce, 'Request Info', ButtonStyle.Secondary, emoji(emojiIds, 'pc_chat', '💬'), !open || full),
       button(SUPPORT_IDS.history + record.nonce, 'Ticket History', ButtonStyle.Secondary, emoji(emojiIds, 'pc_book', '📖'), !open && !closed),
     ),
+    new ActionRowBuilder().addComponents(
+      button(SUPPORT_IDS.aiTicket + record.nonce, 'Get Help from Our AI', ButtonStyle.Success, emoji(emojiIds, 'pc_code', '🤖'), !open),
+    ),
     separator(), new ActionRowBuilder().addComponents(
       button(SUPPORT_IDS.claim + record.nonce, 'Claim', ButtonStyle.Success, emoji(emojiIds, 'pc_check', '✅'), !open || !!record.assigneeId || full),
       button(SUPPORT_IDS.release + record.nonce, 'Release', ButtonStyle.Secondary, emoji(emojiIds, 'pc_refresh', '↩️'), !open || !record.assigneeId || full),
@@ -117,6 +147,16 @@ function buildSupportTicket(record, { emojiIds = {} } = {}) {
       : closed ? '-# Archived and read-only. You or an administrator can reopen this same channel when you have no other active support ticket.'
         : '-# Use Add Details to reply to a question. Upload screenshots or files directly in this private channel. Claim and Request Info are administrator actions.'),
   ]);
+}
+function buildSupportAiModal(formNonce) {
+  ticketIds(formNonce);
+  return new ModalBuilder().setCustomId(SUPPORT_IDS.aiSend + formNonce)
+    .setTitle('Pet Crackers · AI Help')
+    .addLabelComponents(new LabelBuilder().setLabel('What do you need help with?')
+      .setDescription('Only this question is sent to OpenAI. Do not share passwords, private reports or recovery codes.')
+      .setTextInputComponent(new TextInputBuilder().setCustomId('question')
+        .setStyle(TextInputStyle.Paragraph).setRequired(true).setMinLength(5)
+        .setMaxLength(800).setPlaceholder('Example: How will Pet Crackers pets and rebirths work?')));
 }
 function buildSupportActionModal({ nonce, action }) {
   ticketIds(nonce);
@@ -180,5 +220,5 @@ function buildSupportStatus(value, channelId) {
   return message([text(value + (/^[0-9]{16,22}$/.test(channelId || '') ? '\n\n<#' + channelId + '>' : ''))], true);
 }
 
-module.exports = { SUPPORT_VERSION, SUPPORT_IDS, SUPPORT_AREAS, SUPPORT_LIMITS, ticketIds, historyIds,
-  buildSupportPanel, buildSupportModal, buildSupportActionModal, buildSupportTicket, buildSupportHistory, buildSupportHelp, buildSupportStatus };
+module.exports = { SUPPORT_VERSION, SUPPORT_PANEL_VERSION, SUPPORT_IDS, SUPPORT_AREAS, SUPPORT_LIMITS, ticketIds, historyIds,
+  buildSupportPanel, buildSupportModal, buildSupportAiModal, buildSupportActionModal, buildSupportTicket, buildSupportHistory, buildSupportHelp, buildSupportStatus };
