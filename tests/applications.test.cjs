@@ -1073,6 +1073,24 @@ test('application grants check the private source from the final role guard afte
   }
 });
 
+test('upgrades the existing three-button team panel in place to visible support dropdowns', async t => {
+  const env = await environment(t);
+  const payload = buildApplicationPanel();
+  // Recreate the exact previous panel before this revision: three app buttons,
+  // with no support menus. Do not send a new message to migrate it.
+  const old = env.guild.source.addMessage({ ...payload, components: payload.components.slice(0, 6) });
+  const result = await run(env);
+  assert.equal(result.status, 'complete', JSON.stringify(result));
+  const state = await readState(env);
+  assert.equal(state.messageId, old.id);
+  const refreshed = env.guild.source.messages.cache.get(old.id);
+  const ids = refreshed.components.flatMap(component => component.components || []).map(x => x.custom_id).filter(Boolean);
+  for (const id of ['pc:apply:tester', 'pc:apply:creator', 'pc:apply:mine',
+    'pc:support:area', 'pc:support:ingame', 'pc:support:ai']) assert.ok(ids.includes(id), id);
+  const sent = env.guild.mutations.filter(row => row.method === 'send' && row.channelId === SOURCE_ID);
+  assert.equal(sent.length, 0, 'No duplicate public team message.');
+});
+
 test('public application panel binds to saved support channel, remains idempotent and respects manual deletion', async t => {
   const env = await prepared(t);
   const state = await readState(env);
