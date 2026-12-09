@@ -3,7 +3,8 @@
 const { ActionRowBuilder, ButtonBuilder, ButtonStyle, LabelBuilder, MessageFlags, ModalBuilder,
   SeparatorBuilder, StringSelectMenuBuilder, StringSelectMenuOptionBuilder, TextDisplayBuilder, TextInputBuilder, TextInputStyle } = require('discord.js');
 const { icon, emoji, brandedPanelHeader } = require('./community-theme.cjs');
-const { buildLocalizedInfo, ui, infoLocale } = require('./localized-content.cjs');
+const { buildLocalizedInfo, ui } = require('./localized-content.cjs');
+const { term } = require('./ui-terms.cjs');
 const { SUPPORT_HISTORY_LIMIT, SUPPORT_NOTE_LIMIT, validateSupportWorkflow, lastSupportNote } = require('./support-workflow.cjs');
 
 const SUPPORT_VERSION = 'pet-crackers-support-1';
@@ -129,16 +130,16 @@ function buildSupportPanel({ emojiIds = {} } = {}) {
       + '-# Never share passwords, login codes or API keys.'),
   ]);
 }
-function buildSupportModal({ nonce, kind }) {
+function buildSupportModal({ nonce, kind, locale = 'en' }) {
   ticketIds(nonce);
   if (!SUPPORT_AREAS[kind]) throw new TypeError('Unknown support area.');
   const input = (id, label, description, required, style) => new LabelBuilder().setLabel(label).setDescription(description).setTextInputComponent(
     new TextInputBuilder().setCustomId(id).setStyle(style).setRequired(required).setMaxLength(SUPPORT_LIMITS[id]),
   );
   return new ModalBuilder().setCustomId(SUPPORT_IDS.submit + nonce).setTitle('Support · ' + SUPPORT_AREAS[kind].label).addLabelComponents(
-    input('subject', 'What do you need help with?', 'Give your request a short, clear title.', true, TextInputStyle.Short),
-    input('details', 'Details', 'Explain what happened and what help you need. Attach evidence in the private channel afterwards.', true, TextInputStyle.Paragraph),
-    input('username', 'Roblox username (optional)', 'Your account username only. Do not enter a password.', false, TextInputStyle.Short),
+    input('subject', term(locale, 'subject'), locale === 'en' ? 'Give your request a short, clear title.' : term(locale, 'description'), true, TextInputStyle.Short),
+    input('details', term(locale, 'details'), locale === 'en' ? 'Explain what happened and what help you need. Attach evidence in the private channel afterwards.' : term(locale, 'description'), true, TextInputStyle.Paragraph),
+    input('username', term(locale, 'username'), 'Username only. Never enter a password.', false, TextInputStyle.Short),
   );
 }
 function buildSupportTicket(record, { emojiIds = {} } = {}) {
@@ -183,8 +184,8 @@ function buildSupportAiModal(formNonce, locale = 'en') {
   ticketIds(formNonce);
   return new ModalBuilder().setCustomId(SUPPORT_IDS.aiSend + formNonce)
     .setTitle('Pet Crackers · ' + ui(locale, 'ai'))
-    .addLabelComponents(new LabelBuilder().setLabel('What do you need help with?')
-      .setDescription('Your question goes to Google Gemini, which may use it to improve products. Never share secrets.')
+    .addLabelComponents(new LabelBuilder().setLabel(term(locale, 'question'))
+      .setDescription(term(locale, 'questionPrivacy'))
       .setTextInputComponent(new TextInputBuilder().setCustomId('question')
         .setStyle(TextInputStyle.Paragraph).setRequired(true).setMinLength(5)
         .setMaxLength(800).setPlaceholder('Example: How will Pet Crackers pets and rebirths work?')));
