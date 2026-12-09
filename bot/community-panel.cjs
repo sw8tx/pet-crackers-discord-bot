@@ -21,6 +21,7 @@ const SAFE_CODES = new Set([
   'DISCORD_PERMISSION_DENIED', 'PANEL_RETRY_PENDING',
 ]);
 const EXPECTED_BUTTONS = new Set(TOPICS.map(topic => CUSTOM_ID_PREFIX + topic));
+const LANGUAGE_BUTTONS = new Set([...EXPECTED_BUTTONS, 'pc:lang:open']);
 // The user explicitly requested this redesigned panel to be posted again. This
 // allowance is fixed to that request; later revisions must not opt in implicitly.
 const REPOST_REVISION = 'pet-crackers-panel-3';
@@ -111,8 +112,10 @@ function isOwnedPanel(message, botId) {
   if (!isSnowflake(botId) || !message || !isSnowflake(message.id) || message.author?.id !== botId || message.webhookId || message.webhook_id) return false;
   try {
     const ids = componentIds(message.components);
-    return ids.length === EXPECTED_BUTTONS.size && new Set(ids).size === EXPECTED_BUTTONS.size &&
-      ids.every(id => EXPECTED_BUTTONS.has(id));
+    const actual = new Set(ids);
+    return actual.size === ids.length &&
+      ((actual.size === EXPECTED_BUTTONS.size && ids.every(id => EXPECTED_BUTTONS.has(id))) ||
+       (actual.size === LANGUAGE_BUTTONS.size && ids.every(id => LANGUAGE_BUTTONS.has(id))));
   } catch { return false; }
 }
 
