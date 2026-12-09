@@ -28,7 +28,7 @@ const MODULES = {
   './game-stats.cjs': ['provisionGameStats', 'handleGameStatsInteraction'],
   './giveaways.cjs': ['provisionGiveaways', 'handleGiveawayInteraction'],
   './server-guard.cjs': ['provisionServerGuard', 'handleGuardMessage', 'handleGuardInteraction'],
-  './support-desk.cjs': ['provisionSupportDesk', 'handleSupportInteraction'],
+  './support-desk.cjs': ['provisionSupportDesk', 'handleSupportInteraction', 'handleSupportAiMention'],
   './server-health.cjs': ['provisionServerHealth', 'handleServerHealthInteraction'],
   './game-codes.cjs': ['provisionGameCodes', 'handleGameCodeInteraction'],
 };

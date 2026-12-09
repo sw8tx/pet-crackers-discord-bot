@@ -358,8 +358,10 @@ function legacySummary(message, id) {
 test('real SDK emits a flat V2 support panel, genuine category select and bounded Label modals', () => {
   const panel = buildSupportPanel(); validateV2(panel);
   assert.equal(panel.components.some(component => component.type === ComponentType.Container), false);
-  const menu = panel.components.find(component => component.components?.[0]?.type === ComponentType.StringSelect).components[0];
-  assert.equal(menu.options.length, 4); assert.deepEqual(menu.options.map(item => item.value), Object.keys(AREAS));
+  const menus = panel.components.filter(component => component.components?.[0]?.type === ComponentType.StringSelect).map(component => component.components[0]);
+  assert.equal(menus.length, 2);
+  assert.deepEqual(menus.map(menu => menu.custom_id), [IDS.select, IDS.ingame]);
+  assert.deepEqual(menus.flatMap(menu => menu.options.map(item => item.value)), Object.keys(AREAS));
   for (const kind of Object.keys(AREAS)) {
     const modal = buildSupportModal({ nonce: 'a'.repeat(24), kind }).toJSON();
     assert.equal(modal.components.length, 3);
@@ -372,7 +374,7 @@ test('real SDK emits a flat V2 support panel, genuine category select and bounde
     assert.ok(messageText(card).length <= 4000);
     assert.match(messageText(card), /@\u200B/); assert.match(messageText(card), /\\_/);
   }
-  validateV2(buildSupportHelp()); assert.match(messageText(panel), /inside your private channel after it opens/);
+  validateV2(buildSupportHelp()); assert.match(messageText(panel), /private ticket/);
 });
 
 test('one support panel is independent of the application panel, idempotent and preserves manual deletion', async t => {

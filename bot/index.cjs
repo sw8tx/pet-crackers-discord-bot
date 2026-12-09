@@ -60,7 +60,7 @@ const { provisionMemberHub, handleMemberHubInteraction } = loadFeature('./member
 const { provisionGameStats, handleGameStatsInteraction } = loadFeature('./game-stats.cjs');
 const { provisionGiveaways, handleGiveawayInteraction } = loadFeature('./giveaways.cjs');
 const { provisionServerGuard, handleGuardMessage, handleGuardInteraction } = loadFeature('./server-guard.cjs');
-const { provisionSupportDesk, handleSupportInteraction } = loadFeature('./support-desk.cjs');
+const { provisionSupportDesk, handleSupportInteraction, handleSupportAiMention } = loadFeature('./support-desk.cjs');
 const { provisionServerHealth, handleServerHealthInteraction } = loadFeature('./server-health.cjs');
 const { provisionGameCodes, handleGameCodeInteraction } = loadFeature('./game-codes.cjs');
 const { provisionModeration, handlePurgeInteraction, auditInteraction } = loadFeature('./moderation.cjs');
@@ -395,6 +395,13 @@ client.on(Events.MessageCreate, message => {
       lastGuardErrorAt = performance.now();
     }
   });
+  // Direct @mentions inside private tickets opt in to an automatic AI answer.
+  // Never inspect message content or call the API for unmentioned messages.
+  if (message?.mentions?.users?.has?.(client.user?.id)) {
+    void trackWork(() => handleSupportAiMention(message)).catch(() => {
+      // Keep user text, credential-bearing errors and private chat out of logs.
+    });
+  }
   void trackWork(() => handleXpMessage(message)).catch(() => {
     // Never log message text, member data, or raw Discord error objects.
     if (performance.now() - lastXpErrorAt > 60000) {

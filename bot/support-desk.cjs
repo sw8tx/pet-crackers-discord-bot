@@ -525,7 +525,8 @@ async function answer(interaction, value, channelId) {
 }
 async function openForm(interaction, dir, options) {
   const kind = interaction.values?.[0];
-  if (interaction.values?.length !== 1 || !Object.hasOwn(AREAS, kind)) throw problem('SUPPORT_FORM_INVALID');
+  if (interaction.values?.length !== 1 || !Object.hasOwn(AREAS, kind) ||
+      AREAS[kind].group !== (interaction.customId === IDS.ingame ? 'ingame' : 'support')) throw problem('SUPPORT_FORM_INVALID');
   let form; let current;
   await updateState(interaction.client, dir, async (state, context) => {
     publicSource(interaction, context);

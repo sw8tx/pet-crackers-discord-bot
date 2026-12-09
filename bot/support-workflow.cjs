@@ -2,7 +2,7 @@
 
 // Pure support-record logic. Discord access, private ownership and current
 // administrator checks remain the responsibility of support-desk.cjs.
-const SUPPORT_TICKET_UI_VERSION = 'pet-crackers-support-ticket-2';
+const SUPPORT_TICKET_UI_VERSION = 'pet-crackers-support-ticket-3';
 const SUPPORT_HISTORY_LIMIT = 100;
 const SUPPORT_NOTE_LIMIT = 1000;
 const SUPPORT_RECORD_MAX_BYTES = 512 * 1024;
