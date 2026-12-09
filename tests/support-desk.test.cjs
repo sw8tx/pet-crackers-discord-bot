@@ -389,6 +389,30 @@ test('one support panel is independent of the application panel, idempotent and 
   assert.equal((await run(env)).code, 'MESSAGE_UNAVAILABLE'); assert.equal(env.guild.mutations.length, before);
 });
 
+test('team dropdown opens a private staff-reviewed request without assigning a moderation role', async t => {
+  const { buildApplicationPanel } = require('../bot/application-content.cjs');
+  const env = await prepared(t);
+  const oldSupport = (await readState(env)).messageId;
+  const combined = env.guild.source.addMessage(buildApplicationPanel());
+  const binding = { schema: 1, guildId: GUILD_ID, channelId: SOURCE_ID, messageId: combined.id };
+  await fs.writeFile(path.join(env.dataDir, 'applications.json'), JSON.stringify(binding));
+  await fs.writeFile(path.join(env.dataDir, 'applications-panel.json'), JSON.stringify(binding));
+  assert.equal((await run(env)).status, 'complete');
+  const pick = interaction(env, IDS.team, { message: combined, values: ['team_discord_mod'],
+    isButton: () => false, isStringSelectMenu: () => true });
+  await handle(env, pick);
+  assert.ok(pick.calls.some(row => row.method === 'modal'), allText(pick));
+  const form = (await readState(env)).forms[USER_ID];
+  assert.equal(form.kind, 'team_discord_mod');
+  const submitForm = submit(env, form.nonce, { message: combined });
+  await handle(env, submitForm);
+  const record = await readRecord(env, form.nonce);
+  assert.equal(record.kind, 'team_discord_mod');
+  assert.equal(record.status, 'open', allText(submitForm));
+  assert.equal(record.sourceMessageId, oldSupport);
+  assert.equal(env.guild.mutations.filter(row => row.method === 'role.create' || row.method === 'role.add').length, 0);
+});
+
 test('existing applications post exposes working Support/Ingame dropdowns without duplicate support panels', async t => {
   const { buildApplicationPanel } = require('../bot/application-content.cjs');
   const env = await prepared(t);

@@ -961,6 +961,19 @@ test('new application activity cannot consume the final decision reserve and cor
   }
 });
 
+test('new published team panel has exactly three dropdown menus with five team positions', () => {
+  const payload = buildApplicationPanel();
+  validateV2(payload);
+  const all = payload.components.flatMap(row => row.components || []);
+  const menus = all.filter(item => item.type === ComponentType.StringSelect);
+  assert.equal(menus.length, 3);
+  assert.deepEqual(menus.map(item => item.placeholder), ['Support Options', 'Ingame Options', 'Join the Team']);
+  assert.deepEqual(menus[2].options.map(option => option.value), [
+    'team_creator', 'team_discord_mod', 'team_ingame_mod', 'team_helper', 'team_tester',
+  ]);
+  assert.ok(menus[2].options.every(option => !!option.emoji));
+});
+
 test('real SDK application components are flat, bounded, English and use genuine Label modals', () => {
   const panel = buildApplicationPanel();
   validateV2(panel);
