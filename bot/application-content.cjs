@@ -10,7 +10,7 @@ const { SUPPORT_IDS, SUPPORT_AREAS } = require('./support-content.cjs');
 const { APPLICATION_HISTORY_LIMIT, APPLICATION_NOTE_LIMIT, validateApplicationWorkflow, lastApplicationNote } = require('./application-workflow.cjs');
 
 const APPLICATION_VERSION = 'pet-crackers-applications-1';
-const APPLICATION_PANEL_VERSION = 'pet-crackers-applications-portal-2';
+const APPLICATION_PANEL_VERSION = 'pet-crackers-applications-portal-3';
 const APPLICATION_IDS = Object.freeze({
   tester: 'pc:apply:tester', creator: 'pc:apply:creator', mine: 'pc:apply:mine',
   submit: 'pc:apply:submit:', approve: 'pc:apply:approve:', decline: 'pc:apply:decline:',
@@ -81,6 +81,8 @@ function buildApplicationPanel({ emojiIds = {} } = {}) {
     new ActionRowBuilder().addComponents(supportMenu('support', SUPPORT_IDS.select, 'Support Options', emojiIds)),
     text('**🎮 Ingame Options**\nGame-Breaking Bug · Tradeban Appeal · Blacklist Appeal · In-Game Help'),
     new ActionRowBuilder().addComponents(supportMenu('ingame', SUPPORT_IDS.ingame, 'Ingame Options', emojiIds)),
+    text('**👑 Join the Team**\n🎬 Content Creator · 🛡️ Discord Moderator · ⚔️ Ingame Moderator · 💚 Helper · 🧪 Game Tester'),
+    new ActionRowBuilder().addComponents(supportMenu('team', SUPPORT_IDS.team, 'Join the Team', emojiIds)),
     new ActionRowBuilder().addComponents(
       button(SUPPORT_IDS.ai, 'Get Help from Our AI', ButtonStyle.Success, emoji(emojiIds, 'pc_code', '🤖')),
     ),

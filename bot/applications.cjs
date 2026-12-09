@@ -22,8 +22,9 @@ const {
   buildApplicationSummary, buildApplicationStatus, buildApplicationHistory, privateIds, applicationHistoryIds,
 } = require('./application-content.cjs');
 
-const LEGACY_PANEL_IDS = [IDS.tester, IDS.creator, IDS.mine];
-const PANEL_IDS = [...LEGACY_PANEL_IDS, 'pc:support:area', 'pc:support:ingame', 'pc:support:ai'];
+const ORIGINAL_PANEL_IDS = [IDS.tester, IDS.creator, IDS.mine];
+const LEGACY_PANEL_IDS = [...ORIGINAL_PANEL_IDS, 'pc:support:area', 'pc:support:ingame', 'pc:support:ai'];
+const PANEL_IDS = [...LEGACY_PANEL_IDS, 'pc:support:team'];
 const FORM_TTL = 15 * 60 * 1000;
 const READ = P.ViewChannel | P.ReadMessageHistory;
 const WRITE = P.SendMessages | P.AttachFiles;
@@ -167,7 +168,8 @@ function isAdmin(interaction, guild) {
 function verifyPublic(interaction, state, botId) {
   if (interaction.guildId !== state.guildId || interaction.channelId !== state.channelId ||
       interaction.message?.id !== state.messageId || !(isOwnedMessage(interaction.message, botId, PANEL_IDS) ||
-      isOwnedMessage(interaction.message, botId, LEGACY_PANEL_IDS))) throw problem('FORM_INVALID');
+      isOwnedMessage(interaction.message, botId, LEGACY_PANEL_IDS) ||
+      isOwnedMessage(interaction.message, botId, ORIGINAL_PANEL_IDS))) throw problem('FORM_INVALID');
 }
 function verifyPrivate(interaction, record, botId) {
   if (interaction.guildId !== record.guildId || interaction.channelId !== record.channelId ||
@@ -548,7 +550,7 @@ async function provisionApplications(client, options = {}) {
         const emojiIds = await readEmojiIds(dir, themeContext.guild);
         const panel = await ensurePublicPanel(client, { dataDir: dir, feature: 'applications-panel', channelKey: 'support',
           version: APPLICATION_PANEL_VERSION, payload: buildApplicationPanel({ emojiIds }), expectedIds: PANEL_IDS,
-          legacyExpectedIds: LEGACY_PANEL_IDS, now: options.now });
+          legacyExpectedIds: [LEGACY_PANEL_IDS, ORIGINAL_PANEL_IDS], now: options.now });
         Object.assign(result, panel, { status: 'pending' });
         await lock(dir + ':applications-state', async () => {
           const existing = await readJson(indexPath(dir), 4 * 1024 * 1024);

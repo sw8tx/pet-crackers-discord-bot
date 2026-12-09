@@ -7,7 +7,7 @@ const { SUPPORT_HISTORY_LIMIT, SUPPORT_NOTE_LIMIT, validateSupportWorkflow, last
 
 const SUPPORT_VERSION = 'pet-crackers-support-1';
 const SUPPORT_PANEL_VERSION = 'pet-crackers-support-panel-2';
-const SUPPORT_IDS = Object.freeze({ select: 'pc:support:area', ingame: 'pc:support:ingame', mine: 'pc:support:mine', help: 'pc:support:help', ai: 'pc:support:ai', aiTicket: 'pc:support:ai-ticket:', aiSend: 'pc:support:ai-send:',
+const SUPPORT_IDS = Object.freeze({ select: 'pc:support:area', ingame: 'pc:support:ingame', team: 'pc:support:team', mine: 'pc:support:mine', help: 'pc:support:help', ai: 'pc:support:ai', aiTicket: 'pc:support:ai-ticket:', aiSend: 'pc:support:ai-send:',
   submit: 'pc:support:submit:', claim: 'pc:support:claim:', release: 'pc:support:release:', close: 'pc:support:close:', reopen: 'pc:support:reopen:',
   info: 'pc:support:info:', details: 'pc:support:details:', history: 'pc:support:history:', note: 'pc:support:note:',
   first: 'pc:support:first:', previous: 'pc:support:previous:', next: 'pc:support:next:', last: 'pc:support:last:' });
@@ -23,6 +23,11 @@ const SUPPORT_AREAS = Object.freeze({
   tradeban_appeal: { group: 'ingame', label: 'Tradeban Appeal', emoji: '🔄', icon: 'pc_refresh', description: 'Ask staff to review a future trade restriction.' },
   blacklist_appeal: { group: 'ingame', label: 'Blacklist Appeal', emoji: '🔒', icon: 'pc_lock', description: 'Ask staff to review a ban or blacklist.' },
   game_help: { group: 'ingame', label: 'In-Game Help', emoji: '🎮', icon: 'pc_paw', description: 'Questions about pets, coins and progression.' },
+  team_creator: { group: 'team', label: 'Content Creator', emoji: '🎬', icon: 'pc_crown', description: 'Apply to create videos and streams.' },
+  team_discord_mod: { group: 'team', label: 'Discord Moderator', emoji: '🛡️', icon: 'pc_shield', description: 'Apply to help moderate Discord.' },
+  team_ingame_mod: { group: 'team', label: 'Ingame Moderator', emoji: '⚔️', icon: 'pc_sword', description: 'Apply for future game moderation.' },
+  team_helper: { group: 'team', label: 'Helper', emoji: '💚', icon: 'pc_heart', description: 'Apply to help community members.' },
+  team_tester: { group: 'team', label: 'Game Tester', emoji: '🧪', icon: 'pc_potion', description: 'Apply to test game updates.' },
 });
 const SUPPORT_LIMITS = Object.freeze({ subject: 100, details: 1500, username: 20 });
 const text = value => new TextDisplayBuilder().setContent(value);
@@ -89,6 +94,10 @@ function buildSupportPanel({ emojiIds = {} } = {}) {
       + '**Blacklist Appeal** · Request a blacklist review\n'
       + '**In-Game Help** · Pets, worlds, progression and future features'),
     new ActionRowBuilder().addComponents(menu('ingame', SUPPORT_IDS.ingame, 'Ingame Options')),
+    separator(),
+    text('### 👑 Join the Team\n'
+      + '🎬 Content Creator · 🛡️ Discord Moderator · ⚔️ Ingame Moderator · 💚 Helper · 🧪 Game Tester'),
+    new ActionRowBuilder().addComponents(menu('team', SUPPORT_IDS.team, 'Join the Team')),
     separator(),
     new ActionRowBuilder().addComponents(
       button(SUPPORT_IDS.ai, 'Get Help from Our AI', ButtonStyle.Success, emoji(emojiIds, 'pc_code', '🤖')),

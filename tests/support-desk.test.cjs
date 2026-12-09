@@ -359,8 +359,8 @@ test('real SDK emits a flat V2 support panel, genuine category select and bounde
   const panel = buildSupportPanel(); validateV2(panel);
   assert.equal(panel.components.some(component => component.type === ComponentType.Container), false);
   const menus = panel.components.filter(component => component.components?.[0]?.type === ComponentType.StringSelect).map(component => component.components[0]);
-  assert.equal(menus.length, 2);
-  assert.deepEqual(menus.map(menu => menu.custom_id), [IDS.select, IDS.ingame]);
+  assert.equal(menus.length, 3);
+  assert.deepEqual(menus.map(menu => menu.custom_id), [IDS.select, IDS.ingame, IDS.team]);
   assert.deepEqual(menus.flatMap(menu => menu.options.map(item => item.value)), Object.keys(AREAS));
   for (const kind of Object.keys(AREAS)) {
     const modal = buildSupportModal({ nonce: 'a'.repeat(24), kind }).toJSON();
