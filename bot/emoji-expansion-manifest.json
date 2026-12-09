@@ -1,0 +1,66 @@
+{
+  "schema": 1,
+  "version": "pet-crackers-icons-2",
+  "emojis": [
+    {
+      "name": "pc_verified",
+      "file": "pc_verified.webp",
+      "sha256": "4e9984fdcd7f1933ce6f9ea40717b3ff70b3b4302ec34118964bfa81dc710cfb",
+      "bytes": 5446
+    },
+    {
+      "name": "pc_roblox_plus",
+      "file": "pc_roblox_plus.webp",
+      "sha256": "1afdb084e0b3bd04dfec7f90ec86c328c74d47327cf9b92ec668d99ff109c602",
+      "bytes": 3314
+    },
+    {
+      "name": "pc_code",
+      "file": "pc_code.webp",
+      "sha256": "9b6ac32ae63c4b3a73a4571c3881e972316fc1768fac65b9011f70fe52671d1a",
+      "bytes": 2388
+    },
+    {
+      "name": "pc_yes",
+      "file": "pc_yes.webp",
+      "sha256": "45d4c024a30dd92f6314e6967f6e6d399c862bfb7efc395e833637438dcc39e1",
+      "bytes": 4078
+    },
+    {
+      "name": "pc_no",
+      "file": "pc_no.webp",
+      "sha256": "207e3773f1c0a32280fe5f07a2c23e8b7d9ab71e2492673895958133a299526a",
+      "bytes": 3990
+    },
+    {
+      "name": "pc_maybe",
+      "file": "pc_maybe.webp",
+      "sha256": "20fd045ca7a734560dc513e49b9ff40d093ce09d4fb746cdf660a92d87b6edbf",
+      "bytes": 3930
+    },
+    {
+      "name": "pc_gold_signet",
+      "file": "pc_gold_signet.webp",
+      "sha256": "0850ad24e0893955657f5b372c53b09466deabbb2e77489916cc4cd1657e40bb",
+      "bytes": 4654
+    },
+    {
+      "name": "pc_crown_band",
+      "file": "pc_crown_band.webp",
+      "sha256": "5b4a405db8c91fdc6a3eca4dbc52824342e425d67e4eec7d47426749422a6097",
+      "bytes": 5254
+    },
+    {
+      "name": "pc_idle_pet",
+      "file": "pc_idle_pet.webp",
+      "sha256": "100e429fbe61cd5d66d2a2a89cd51ee3442be71172624b33e3e6768cf4d0a324",
+      "bytes": 3568
+    },
+    {
+      "name": "pc_dev_console",
+      "file": "pc_dev_console.webp",
+      "sha256": "f60031267eaa8838c8bcf180e2e0181560d2588389a35c8738565de543b61adb",
+      "bytes": 2444
+    }
+  ]
+}

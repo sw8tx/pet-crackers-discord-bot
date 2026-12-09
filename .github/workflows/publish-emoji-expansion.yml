@@ -1,0 +1,41 @@
+name: Build Pet Crackers emoji expansion
+on:
+  push:
+    branches:
+      - feat/pet-crackers-emojis-2026-12-09
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: ${{ !contains(github.event.head_commit.message, '[emoji-release]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: python3 -m pip install Pillow
+      - name: Restore transparent emoji renderer
+        run: |
+          python3 - <<'PY'
+          import base64,zlib,pathlib
+          src=pathlib.Path('scripts/render_emote_expansion.py.zb64').read_text().strip()
+          pathlib.Path('scripts/render_emote_expansion.py').write_bytes(zlib.decompress(base64.b64decode(src)))
+          PY
+      - name: Render 10 independent WebP icons and hashes
+        run: python3 scripts/render_emote_expansion.py
+      - run: npm ci --prefix bot --ignore-scripts --no-audit --no-fund
+      - run: npm run check
+      - run: npm test
+      - run: node scripts/build-release.cjs 2026.12.09.2
+      - run: npm run release:verify
+      - name: Commit verified assets and immutable updater bundle
+        run: |
+          git config user.name "pet-crackers-release-bot"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add scripts/render_emote_expansion.py assets/emotes/pet-crackers-icons-2 bot/emoji-expansion-manifest.json bot/release-info.json releases/2026.12.09.2.json bootstrap.json latest.json
+          git commit -m "Publish Pet Crackers emoji expansion 2026.12.09.2 [emoji-release]"
+          git push origin HEAD:feat/pet-crackers-emojis-2026-12-09

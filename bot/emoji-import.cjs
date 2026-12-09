@@ -10,7 +10,9 @@ const { fetchSetupBotMember } = require('./server-layout.cjs');
 const { validateLayoutState } = require('./layout-state.cjs');
 
 const PACK_VERSION = 'pet-crackers-icons-1';
+const EXTRA_PACK_VERSION = 'pet-crackers-icons-2';
 const ASSET_ROOT = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/emotes/pet-crackers-icons-1/';
+const EXTRA_ASSET_ROOT = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/emotes/pet-crackers-icons-2/';
 const MAX_EMOJI_BYTES = 256 * 1024;
 const SAFE_CODES = new Set([
   'STATE_INVALID', 'STATE_WRITE_FAILED', 'GUILD_SELECTION_REQUIRED', 'SAVED_GUILD_UNAVAILABLE',
@@ -27,9 +29,10 @@ function isSnowflake(value) { return typeof value === 'string' && /^[0-9]{16,22}
 function defaultDataDir() {
   return process.env.PET_CRACKERS_DATA_DIR || path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), '.local', 'share'), 'PetCrackersBot');
 }
-function validateManifest(manifest) {
-  if (!isObject(manifest) || manifest.schema !== 1 || manifest.version !== PACK_VERSION ||
-      !Array.isArray(manifest.emojis) || manifest.emojis.length !== 25) throw problem('MANIFEST_INVALID');
+function validateManifest(manifest, expectedVersion = PACK_VERSION) {
+  const expectedLength = expectedVersion === PACK_VERSION ? 25 : expectedVersion === EXTRA_PACK_VERSION ? 10 : 0;
+  if (!isObject(manifest) || !expectedLength || manifest.schema !== 1 || manifest.version !== expectedVersion ||
+      !Array.isArray(manifest.emojis) || manifest.emojis.length !== expectedLength) throw problem('MANIFEST_INVALID');
   const names = new Set();
   for (const emoji of manifest.emojis) {
     if (!isObject(emoji) || typeof emoji.name !== 'string' || !/^pc_[a-z0-9_]{1,29}$/.test(emoji.name) ||
@@ -128,8 +131,8 @@ async function writeJson(filename, value) {
   } finally { await fs.unlink(temporary).catch(() => {}); }
 }
 
-async function downloadEmoji(spec, fetchImpl) {
-  const url = ASSET_ROOT + spec.file;
+async function downloadEmoji(spec, fetchImpl, assetRoot = ASSET_ROOT) {
+  const url = assetRoot + spec.file;
   let response;
   try {
     // The asset host receives no Discord credentials or ambient authentication.
@@ -180,14 +183,19 @@ function safeErrorCode(error) {
 }
 
 async function provisionEmojisPass(client, options = {}) {
-  const result = { status: 'pending', version: PACK_VERSION, guildId: null, created: 0, reused: 0, imported: 0, total: 25 };
+  const extra = options.pack === 'extra';
+  const version = extra ? EXTRA_PACK_VERSION : PACK_VERSION;
+  const stateName = extra ? 'emoji-import-extra' : 'emoji-import';
+  const assetRoot = extra ? EXTRA_ASSET_ROOT : ASSET_ROOT;
+  const result = { status: 'pending', version, guildId: null, created: 0, reused: 0, imported: 0, total: extra ? 10 : 25 };
   let statusFilename;
   try {
     const dataDir = path.resolve(options.dataDir || defaultDataDir());
-    const filename = path.join(dataDir, 'emoji-import.json');
-    statusFilename = path.join(dataDir, 'emoji-import-status.json');
+    const filename = path.join(dataDir, stateName + '.json');
+    statusFilename = path.join(dataDir, stateName + '-status.json');
+    if (options.pack !== undefined && options.pack !== 'extra') throw problem('STATE_INVALID');
     let manifest;
-    try { manifest = validateManifest(require('./emoji-manifest.json')); }
+    try { manifest = validateManifest(require(extra ? './emoji-expansion-manifest.json' : './emoji-manifest.json'), version); }
     catch { throw problem('MANIFEST_INVALID'); }
     let [state, layout] = await Promise.all([readJson(filename), readJson(path.join(dataDir, 'server-layout.json'))]);
     if (state !== null) validateState(state, manifest);
@@ -229,7 +237,7 @@ async function provisionEmojisPass(client, options = {}) {
     const images = new Map();
     // Validate all remaining bytes before the first upload. Remote names and
     // capacity are checked again after these potentially slow downloads.
-    for (const spec of initial.missing) images.set(spec.name, await downloadEmoji(spec, fetchImpl));
+    for (const spec of initial.missing) images.set(spec.name, await downloadEmoji(spec, fetchImpl, assetRoot));
     const waitMs = options.waitMs ?? 1000;
     if (!Number.isFinite(waitMs) || waitMs < 0 || waitMs > 60000) throw problem('STATE_INVALID');
     for (const [index, spec] of initial.missing.entries()) {
@@ -268,4 +276,4 @@ async function provisionEmojis(client, options = {}) {
   return lock(dataDir + ':emoji-import', () => provisionEmojisPass(client, { ...options, dataDir }));
 }
 
-module.exports = { provisionEmojis, validateManifest, validateEmojiImportState: validateState, ASSET_ROOT, MAX_EMOJI_BYTES };
+module.exports = { provisionEmojis, validateManifest, validateEmojiImportState: validateState, ASSET_ROOT, EXTRA_ASSET_ROOT, EXTRA_PACK_VERSION, MAX_EMOJI_BYTES };

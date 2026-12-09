@@ -166,6 +166,8 @@ function buildIconGuide(emojiIds = {}) {
     [['pc_potion', '🧪', 'Potion'], ['pc_boost', '🚀', 'Boost'], ['pc_luck', '🍀', 'Luck'], ['pc_ticket', '🎟️', 'Ticket'], ['pc_key', '🔑', 'Key']],
     [['pc_shield', '🛡️', 'Shield'], ['pc_lock', '🔒', 'Lock'], ['pc_bell', '🔔', 'Bell'], ['pc_book', '📖', 'Book'], ['pc_scroll', '📜', 'Scroll']],
     [['pc_mail', '✉️', 'Mail'], ['pc_chat', '💬', 'Chat'], ['pc_check', '✅', 'Check'], ['pc_alert', '⚠️', 'Alert'], ['pc_refresh', '🔄', 'Refresh']],
+    [['pc_verified', '🔵', 'Verified'], ['pc_roblox_plus', '➕', 'Roblox Plus'], ['pc_code', '💻', 'Code'], ['pc_yes', '✅', 'Yes'], ['pc_no', '❌', 'No']],
+    [['pc_maybe', '❔', 'Maybe'], ['pc_gold_signet', '💍', 'Gold Signet'], ['pc_crown_band', '💍', 'Crown Band'], ['pc_idle_pet', '😴', 'Idle Pet'], ['pc_dev_console', '⌨️', 'Dev Console']],
   ];
   return message([
     text('## ' + icon(emojiIds, 'pc_heart', '💜') + ' A Little More Pet Crackers'),
