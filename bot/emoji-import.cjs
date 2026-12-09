@@ -11,8 +11,10 @@ const { validateLayoutState } = require('./layout-state.cjs');
 
 const PACK_VERSION = 'pet-crackers-icons-1';
 const EXTRA_PACK_VERSION = 'pet-crackers-icons-2';
+const PRESENCE_PACK_VERSION = 'pet-crackers-status-1';
 const ASSET_ROOT = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/emotes/pet-crackers-icons-1/';
 const EXTRA_ASSET_ROOT = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/emotes/pet-crackers-icons-2/';
+const PRESENCE_ASSET_ROOT = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/emotes/pet-crackers-status-1/';
 const MAX_EMOJI_BYTES = 256 * 1024;
 const SAFE_CODES = new Set([
   'STATE_INVALID', 'STATE_WRITE_FAILED', 'GUILD_SELECTION_REQUIRED', 'SAVED_GUILD_UNAVAILABLE',
@@ -30,7 +32,7 @@ function defaultDataDir() {
   return process.env.PET_CRACKERS_DATA_DIR || path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), '.local', 'share'), 'PetCrackersBot');
 }
 function validateManifest(manifest, expectedVersion = PACK_VERSION) {
-  const expectedLength = expectedVersion === PACK_VERSION ? 25 : expectedVersion === EXTRA_PACK_VERSION ? 10 : 0;
+  const expectedLength = expectedVersion === PACK_VERSION ? 25 : expectedVersion === EXTRA_PACK_VERSION ? 10 : expectedVersion === PRESENCE_PACK_VERSION ? 1 : 0;
   if (!isObject(manifest) || !expectedLength || manifest.schema !== 1 || manifest.version !== expectedVersion ||
       !Array.isArray(manifest.emojis) || manifest.emojis.length !== expectedLength) throw problem('MANIFEST_INVALID');
   const names = new Set();
@@ -184,18 +186,19 @@ function safeErrorCode(error) {
 
 async function provisionEmojisPass(client, options = {}) {
   const extra = options.pack === 'extra';
-  const version = extra ? EXTRA_PACK_VERSION : PACK_VERSION;
-  const stateName = extra ? 'emoji-import-extra' : 'emoji-import';
-  const assetRoot = extra ? EXTRA_ASSET_ROOT : ASSET_ROOT;
-  const result = { status: 'pending', version, guildId: null, created: 0, reused: 0, imported: 0, total: extra ? 10 : 25 };
+  const presence = options.pack === 'presence';
+  const version = presence ? PRESENCE_PACK_VERSION : extra ? EXTRA_PACK_VERSION : PACK_VERSION;
+  const stateName = presence ? 'emoji-import-presence' : extra ? 'emoji-import-extra' : 'emoji-import';
+  const assetRoot = presence ? PRESENCE_ASSET_ROOT : extra ? EXTRA_ASSET_ROOT : ASSET_ROOT;
+  const result = { status: 'pending', version, guildId: null, created: 0, reused: 0, imported: 0, total: presence ? 1 : extra ? 10 : 25 };
   let statusFilename;
   try {
     const dataDir = path.resolve(options.dataDir || defaultDataDir());
     const filename = path.join(dataDir, stateName + '.json');
     statusFilename = path.join(dataDir, stateName + '-status.json');
-    if (options.pack !== undefined && options.pack !== 'extra') throw problem('STATE_INVALID');
+    if (options.pack !== undefined && options.pack !== 'extra' && options.pack !== 'presence') throw problem('STATE_INVALID');
     let manifest;
-    try { manifest = validateManifest(require(extra ? './emoji-expansion-manifest.json' : './emoji-manifest.json'), version); }
+    try { manifest = validateManifest(require(presence ? './emoji-presence-manifest.json' : extra ? './emoji-expansion-manifest.json' : './emoji-manifest.json'), version); }
     catch { throw problem('MANIFEST_INVALID'); }
     let [state, layout] = await Promise.all([readJson(filename), readJson(path.join(dataDir, 'server-layout.json'))]);
     if (state !== null) validateState(state, manifest);
@@ -276,4 +279,4 @@ async function provisionEmojis(client, options = {}) {
   return lock(dataDir + ':emoji-import', () => provisionEmojisPass(client, { ...options, dataDir }));
 }
 
-module.exports = { provisionEmojis, validateManifest, validateEmojiImportState: validateState, ASSET_ROOT, EXTRA_ASSET_ROOT, EXTRA_PACK_VERSION, MAX_EMOJI_BYTES };
+module.exports = { provisionEmojis, validateManifest, validateEmojiImportState: validateState, ASSET_ROOT, EXTRA_ASSET_ROOT, EXTRA_PACK_VERSION, PRESENCE_ASSET_ROOT, PRESENCE_PACK_VERSION, MAX_EMOJI_BYTES };
