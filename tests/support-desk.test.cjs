@@ -444,6 +444,30 @@ test('existing applications post exposes working Support/Ingame dropdowns withou
   assert.equal(record.sourceMessageId, oldSupport);
 });
 
+test('emoji-rich Support Desk replaces text in the same verified Discord message without repost', async t => {
+  const env = await prepared(t);
+  const old = (await readState(env)).messageId;
+  const message = env.guild.source.messages.cache.get(old);
+  const oldComponents = clone(message.components);
+  // Preserve all six known controls while simulating the previous plain text.
+  message.components[0].content = '🎟️ Pet Crackers Support Desk';
+  const sent = sends(env).filter(row => row.channelId === SOURCE_ID).length;
+  const first = await rescueSupportPanel(env.client, options(env));
+  assert.equal(first.status, 'complete', JSON.stringify(first));
+  assert.equal(first.posted, false);
+  assert.equal(first.updated, true);
+  assert.equal(first.messageId, old);
+  assert.equal(sends(env).filter(row => row.channelId === SOURCE_ID).length, sent);
+  assert.match(messageText(message), /Join the Team/);
+  assert.match(messageText(message), /Need a hand/);
+  assert.notDeepEqual(message.components, oldComponents);
+  const edited = env.guild.mutations.filter(row => row.method === 'message.edit' && row.channelId === SOURCE_ID).length;
+  const again = await rescueSupportPanel(env.client, options(env));
+  assert.equal(again.status, 'complete', JSON.stringify(again));
+  assert.equal(again.updated, false);
+  assert.equal(env.guild.mutations.filter(row => row.method === 'message.edit' && row.channelId === SOURCE_ID).length, edited);
+});
+
 test('explicit rescue publishes one real three-menu support panel after old post was deleted', async t => {
   const env = await prepared(t);
   const old = (await readState(env)).messageId;
