@@ -39,10 +39,67 @@ function reserveAiRequest(memberId, clock = Date.now()) {
     if (!fresh.length) traffic.delete(id);
     else { traffic.set(id, fresh); all += fresh.length; }
   }
-  if (inFlight.has(memberId) || recent.length >= LIMIT_PER_USER || all >= LIMIT_GLOBAL) return { code: 'AI_RATE_LIMITED' };
+  if (inFlight.has(memberId)) return { code: 'AI_MEMBER_BUSY' };
+  if (recent.length >= LIMIT_PER_USER) return { code: 'AI_MEMBER_COOLDOWN' };
+  if (all >= LIMIT_GLOBAL) return { code: 'AI_SERVER_BUSY' };
   recent.push(clock); traffic.set(memberId, recent); inFlight.add(memberId);
-  return { release: () => inFlight.delete(memberId) };
+  let released = false;
+  return { release: outcome => {
+    if (released) return;
+    released = true;
+    inFlight.delete(memberId);
+    // A failed call due to missing credits, configuration or a transient
+    // service issue must not consume the member's scarce 3-per-5-min quota.
+    // Keep successful requests and real upstream rate-limit attempts counted.
+    if (outcome?.status === 'complete' || outcome?.code === 'AI_PROVIDER_RATE_LIMITED' ||
+        outcome?.code === 'AI_429_UNCLASSIFIED') return;
+    const saved = traffic.get(memberId);
+    if (!saved) return;
+    const index = saved.indexOf(clock);
+    if (index >= 0) saved.splice(index, 1);
+    if (!saved.length) traffic.delete(memberId);
+  } };
 }
+
+const MAX_ERROR_BYTES = 8192;
+const QUOTA_CODES = Object.freeze({
+  credit_balance_exhausted: 'AI_CREDITS_EXHAUSTED',
+  insufficient_quota: 'AI_CREDITS_EXHAUSTED',
+  organization_spend_limit_exceeded: 'AI_ORGANIZATION_SPEND_LIMIT',
+  project_spend_limit_exceeded: 'AI_PROJECT_SPEND_LIMIT',
+  api_key_spend_limit_exceeded: 'AI_KEY_SPEND_LIMIT',
+  organization_usage_limit_exceeded: 'AI_ORGANIZATION_USAGE_LIMIT',
+  billing_hard_limit_reached: 'AI_ORGANIZATION_SPEND_LIMIT',
+});
+async function classifyApiFailure(response) {
+  const status = Number(response?.status);
+  if (status === 401) return 'AI_INVALID_API_KEY';
+  if (status === 403) return 'AI_API_ACCESS_DENIED';
+  if (status !== 429) return 'AI_API_UNAVAILABLE';
+
+  // Parse only known safe error.code/type tokens. Never expose the provider's
+  // raw response, user prompt, API key, account details or free-form messages.
+  let code = null, type = null;
+  try {
+    const size = Number(response.headers?.get?.('content-length'));
+    if (Number.isFinite(size) && size > MAX_ERROR_BYTES) {
+      await response.body?.cancel?.().catch(() => {});
+      return 'AI_429_UNCLASSIFIED';
+    }
+    const raw = await response.text();
+    if (Buffer.byteLength(raw, 'utf8') <= MAX_ERROR_BYTES) {
+      const detail = JSON.parse(raw)?.error;
+      if (typeof detail?.code === 'string' && /^[a-z][a-z0-9_]{0,80}$/.test(detail.code)) code = detail.code;
+      if (typeof detail?.type === 'string' && /^[a-z][a-z0-9_]{0,80}$/.test(detail.type)) type = detail.type;
+    }
+  } catch { /* An unknown 429 is never mislabeled as a temporary rate limit. */ }
+  if (code && Object.hasOwn(QUOTA_CODES, code)) return QUOTA_CODES[code];
+  if (type === 'insufficient_quota') return 'AI_BILLING_ISSUE';
+  if (['rate_limit_exceeded', 'slow_down', 'rate_limit_error'].includes(code) ||
+      type === 'rate_limit_error') return 'AI_PROVIDER_RATE_LIMITED';
+  return 'AI_429_UNCLASSIFIED';
+}
+
 async function askSupportAi(questionInput, options = {}) {
   const question = sanitizedQuestion(questionInput);
   if (!question) return { status: 'unavailable', code: 'AI_INVALID' };
@@ -58,8 +115,10 @@ async function askSupportAi(questionInput, options = {}) {
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
     if (!response || response.status !== 200 || response.redirected || (response.url && response.url !== ENDPOINT)) {
-      await response?.body?.cancel?.().catch(() => {});
-      return { status: 'unavailable', code: response?.status === 429 ? 'AI_RATE_LIMITED' : 'AI_API_UNAVAILABLE' };
+      const trustedApiResponse = response && !response.redirected && (!response.url || response.url === ENDPOINT);
+      const code = trustedApiResponse ? await classifyApiFailure(response) : 'AI_API_UNAVAILABLE';
+      if (response?.status !== 429) await response?.body?.cancel?.().catch(() => {});
+      return { status: 'unavailable', code };
     }
     const size = Number(response.headers?.get?.('content-length'));
     if (Number.isFinite(size) && size > 32768) return { status: 'unavailable', code: 'AI_API_UNAVAILABLE' };
@@ -77,14 +136,28 @@ async function askSupportAi(questionInput, options = {}) {
   }
 }
 function aiNotice(result) {
-  if (result.status === 'complete')
+  if (result?.status === 'complete')
     return '🤖 **Pet Crackers AI · Automatic suggestion**\n\n' +
       result.text.replace(/@/g, '@\u200B').replace(/</g, '<\u200B') +
       '\n\n-# AI answers may be incorrect. The staff team makes all final decisions.';
-  if (result.code === 'AI_NOT_CONFIGURED')
-    return '🤖 **Our AI is not connected yet.** The server team can help you in a normal support ticket. No question was sent.';
-  if (result.code === 'AI_RATE_LIMITED')
-    return '🤖 **AI requests are temporarily limited.** Please try again later or ask a team member.';
-  return '🤖 **AI help is temporarily unavailable.** Your ticket is unchanged. Please ask the support team.';
+  const reasons = {
+    AI_NOT_CONFIGURED: '🤖 **Our AI is not connected yet.** Ask a team member for help. No question was sent.',
+    AI_INVALID_API_KEY: '🔑 **Our AI API key was rejected.** Server staff need to check the private OpenAI key in Railway.',
+    AI_API_ACCESS_DENIED: '🔒 **Our AI cannot access this API model or project.** Please ask server staff to check API permissions.',
+    AI_CREDITS_EXHAUSTED: '💳 **Pet Crackers AI has no available API credits.** Staff need to check the OpenAI API billing balance. Retrying alone will not fix this.',
+    AI_BILLING_ISSUE: '💳 **Pet Crackers AI has an API billing or quota issue.** Server staff should check the linked OpenAI API organization and credits.',
+    AI_ORGANIZATION_SPEND_LIMIT: '💳 **The OpenAI API organization reached its spend limit.** Server staff must review its API billing settings.',
+    AI_PROJECT_SPEND_LIMIT: '💳 **Our AI project reached its spend limit.** Server staff must review the project budget.',
+    AI_KEY_SPEND_LIMIT: '💳 **The AI API key reached its monthly spend limit.** Server staff must review the key budget.',
+    AI_ORGANIZATION_USAGE_LIMIT: '💳 **Our AI organization reached its approved usage limit.** Server staff must check the API organization limits.',
+    AI_MEMBER_BUSY: '⏳ **One AI question at a time, please.** Your previous request is still being processed.',
+    AI_MEMBER_COOLDOWN: '⏳ **You have reached 3 AI questions in 5 minutes.** Please try again after the cooldown.',
+    AI_SERVER_BUSY: '⏳ **Our AI is busy with other requests.** Please try again shortly.',
+    AI_PROVIDER_RATE_LIMITED: '⏳ **OpenAI temporarily rate-limited the bot.** Please try again later or ask staff for help.',
+    AI_429_UNCLASSIFIED: '⚠️ **OpenAI returned HTTP 429.** This may be a rate or billing limit. Server staff should check API credits and limits.',
+  };
+  return reasons[result?.code] ||
+    '🤖 **AI help is temporarily unavailable.** Your ticket is unchanged. Please ask the support team.';
 }
-module.exports = { ENDPOINT, MODEL, MAX_QUESTION, MAX_REPLY, askSupportAi, sanitizedQuestion, reserveAiRequest, aiNotice };
+
+module.exports = { ENDPOINT, MODEL, MAX_QUESTION, MAX_REPLY, askSupportAi, sanitizedQuestion, reserveAiRequest, classifyApiFailure, aiNotice };

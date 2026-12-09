@@ -633,10 +633,11 @@ async function submitAiForm(interaction, dir, id, options) {
   });
   const reservation = reserveAiRequest(interaction.user.id);
   if (!reservation.release) return answer(interaction, aiNotice({ status: 'unavailable', code: reservation.code }));
+  let result;
   try {
-    const result = await askSupportAi(question, options);
+    result = await askSupportAi(question, options);
     return answer(interaction, aiNotice(result));
-  } finally { reservation.release(); }
+  } finally { reservation.release(result); }
 }
 // Only messages that explicitly @mention this bot inside the original validated
 // private ticket request AI answers. No MessageContent intent is required for
@@ -665,8 +666,9 @@ async function handleSupportAiMention(message, options = {}) {
   } catch { return false; }
   const reservation = reserveAiRequest(message.author.id);
   if (!reservation.release) return false;
+  let result;
   try {
-    const result = await askSupportAi(question, options);
+    result = await askSupportAi(question, options);
     if (result.code === 'AI_NOT_CONFIGURED') return false;
     // The channel may be closed or changed during the network call. Never
     // post into an unverified destination.
@@ -681,7 +683,7 @@ async function handleSupportAiMention(message, options = {}) {
       allowedMentions: { parse: [], repliedUser: false } });
     return true;
   } catch { return false; }
-  finally { reservation.release(); }
+  finally { reservation.release(result); }
 }
 
 async function submit(interaction, dir, id, options) {
