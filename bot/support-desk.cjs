@@ -717,7 +717,8 @@ async function change(interaction, dir, id, action, options, acknowledgement) {
   return lock(ticketLock(dir, id), async () => {
     const ack = await acknowledgement; if (ack) throw ack;
     let context = await bound(interaction.client, dir);
-    options = { ...options, emojiIds: options.emojiIds ?? await readEmojiIds(dir, context.guild) };
+    options = { ...options, locale: await getUserLocale(interaction.guildId, interaction.user.id, options),
+      emojiIds: options.emojiIds ?? await readEmojiIds(dir, context.guild) };
     let record = await readRecord(dir, id, context.state);
     privateSource(interaction, record, context.botId);
     // Finish a durable transition before accepting its successor. This also
@@ -1012,7 +1013,7 @@ async function handleSupportInteraction(interaction, options = {}) {
     if (selected.action === 'ai' || selected.action === 'ai_ticket') {
       const form = await openAiForm(interaction, dir, selected.action === 'ai_ticket' ? selected.id : null, options);
       acknowledgementStarted = true;
-      await interaction.showModal(buildSupportAiModal(form.nonce));
+      await interaction.showModal(buildSupportAiModal(form.nonce, await getUserLocale(interaction.guildId, interaction.user.id, options)));
       acknowledgementConfirmed = true;
       return true;
     }
