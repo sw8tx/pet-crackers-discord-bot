@@ -359,8 +359,8 @@ test('real SDK emits a flat V2 support panel, genuine category select and bounde
   const panel = buildSupportPanel(); validateV2(panel);
   assert.equal(panel.components.some(component => component.type === ComponentType.Container), false);
   const menus = panel.components.filter(component => component.components?.[0]?.type === ComponentType.StringSelect).map(component => component.components[0]);
-  assert.equal(menus.length, 2);
-  assert.deepEqual(menus.map(menu => menu.custom_id), [IDS.select, IDS.ingame]);
+  assert.equal(menus.length, 3);
+  assert.deepEqual(menus.map(menu => menu.custom_id), [IDS.select, IDS.ingame, IDS.team]);
   assert.deepEqual(menus.flatMap(menu => menu.options.map(item => item.value)), Object.keys(AREAS));
   for (const kind of Object.keys(AREAS)) {
     const modal = buildSupportModal({ nonce: 'a'.repeat(24), kind }).toJSON();
@@ -387,6 +387,30 @@ test('one support panel is independent of the application panel, idempotent and 
   assert.equal(existing.components[0].content, 'Existing applications panel');
   env.guild.source.messages.cache.delete(state.messageId);
   assert.equal((await run(env)).code, 'MESSAGE_UNAVAILABLE'); assert.equal(env.guild.mutations.length, before);
+});
+
+test('team dropdown opens a private staff-reviewed request without assigning a moderation role', async t => {
+  const { buildApplicationPanel } = require('../bot/application-content.cjs');
+  const env = await prepared(t);
+  const oldSupport = (await readState(env)).messageId;
+  const combined = env.guild.source.addMessage(buildApplicationPanel());
+  const binding = { schema: 1, guildId: GUILD_ID, channelId: SOURCE_ID, messageId: combined.id };
+  await fs.writeFile(path.join(env.dataDir, 'applications.json'), JSON.stringify(binding));
+  await fs.writeFile(path.join(env.dataDir, 'applications-panel.json'), JSON.stringify(binding));
+  assert.equal((await run(env)).status, 'complete');
+  const pick = interaction(env, IDS.team, { message: combined, values: ['team_discord_mod'],
+    isButton: () => false, isStringSelectMenu: () => true });
+  await handle(env, pick);
+  assert.ok(pick.calls.some(row => row.method === 'modal'), allText(pick));
+  const form = (await readState(env)).forms[USER_ID];
+  assert.equal(form.kind, 'team_discord_mod');
+  const submitForm = submit(env, form.nonce, { message: combined });
+  await handle(env, submitForm);
+  const record = await readRecord(env, form.nonce);
+  assert.equal(record.kind, 'team_discord_mod');
+  assert.equal(record.status, 'open', allText(submitForm));
+  assert.equal(record.sourceMessageId, oldSupport);
+  assert.equal(env.guild.mutations.filter(row => row.method === 'role.create' || row.method === 'role.add').length, 0);
 });
 
 test('existing applications post exposes working Support/Ingame dropdowns without duplicate support panels', async t => {

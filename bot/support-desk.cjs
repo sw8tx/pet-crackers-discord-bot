@@ -16,11 +16,15 @@ const { SUPPORT_VERSION: VERSION, SUPPORT_PANEL_VERSION, SUPPORT_IDS: IDS, SUPPO
   buildSupportHistory, buildSupportHelp, buildSupportStatus } = require('./support-content.cjs');
 const { askSupportAi, sanitizedQuestion, reserveAiRequest, aiNotice } = require('./support-ai.cjs');
 
-const LEGACY_PANEL_IDS = [IDS.select, IDS.mine, IDS.help];
-const PANEL_IDS = [IDS.select, IDS.ingame, IDS.mine, IDS.help, IDS.ai];
-const APPLICATION_PORTAL_IDS = ['pc:apply:tester', 'pc:apply:creator', 'pc:apply:mine', IDS.select, IDS.ingame, IDS.ai];
-const panelOwned = (message, botId) => isOwnedMessage(message, botId, PANEL_IDS) || isOwnedMessage(message, botId, LEGACY_PANEL_IDS);
-const portalOwned = (message, botId) => isOwnedMessage(message, botId, APPLICATION_PORTAL_IDS);
+const ORIGINAL_PANEL_IDS = [IDS.select, IDS.mine, IDS.help];
+const LEGACY_PANEL_IDS = [IDS.select, IDS.ingame, IDS.mine, IDS.help, IDS.ai];
+const PANEL_IDS = [...LEGACY_PANEL_IDS, IDS.team];
+const APPLICATION_PORTAL_OLD_IDS = ['pc:apply:tester', 'pc:apply:creator', 'pc:apply:mine', IDS.select, IDS.ingame, IDS.ai];
+const APPLICATION_PORTAL_IDS = [...APPLICATION_PORTAL_OLD_IDS, IDS.team];
+const panelOwned = (message, botId) => isOwnedMessage(message, botId, PANEL_IDS) ||
+  isOwnedMessage(message, botId, LEGACY_PANEL_IDS) || isOwnedMessage(message, botId, ORIGINAL_PANEL_IDS);
+const portalOwned = (message, botId) => isOwnedMessage(message, botId, APPLICATION_PORTAL_IDS) ||
+  isOwnedMessage(message, botId, APPLICATION_PORTAL_OLD_IDS);
 const FORM_TTL = 15 * 60_000;
 const READ = P.ViewChannel | P.ReadMessageHistory;
 const WRITE = P.SendMessages | P.AttachFiles;
@@ -489,7 +493,7 @@ async function provisionSupportDesk(client, options = {}) {
         if (prior) await bound(client, dir); else await noOrphans(dir);
         const panel = await ensurePublicPanel(client, { ...options, dataDir: dir, feature: 'support-desk-panel', channelKey: 'support',
           version: SUPPORT_PANEL_VERSION, payload: buildSupportPanel(options), expectedIds: PANEL_IDS,
-          legacyExpectedIds: LEGACY_PANEL_IDS });
+          legacyExpectedIds: [LEGACY_PANEL_IDS, ORIGINAL_PANEL_IDS] });
         Object.assign(result, panel, { status: 'pending' });
         await lock(dir + ':support-state', async () => {
           const saved = await readJson(indexPath(dir), 4 * 1024 * 1024);
@@ -554,7 +558,7 @@ async function answer(interaction, value, channelId) {
 async function openForm(interaction, dir, options) {
   const kind = interaction.values?.[0];
   if (interaction.values?.length !== 1 || !Object.hasOwn(AREAS, kind) ||
-      AREAS[kind].group !== (interaction.customId === IDS.ingame ? 'ingame' : 'support')) throw problem('SUPPORT_FORM_INVALID');
+      AREAS[kind].group !== (interaction.customId === IDS.ingame ? 'ingame' : interaction.customId === IDS.team ? 'team' : 'support')) throw problem('SUPPORT_FORM_INVALID');
   let form; let current;
   await updateState(interaction.client, dir, async (state, context) => {
     publicSource(interaction, context);
@@ -966,7 +970,7 @@ async function mine(interaction, dir, alreadyActive = false) {
 function route(interaction) {
   const id = interaction?.customId;
   if (typeof id !== 'string') return null;
-  if (interaction.isStringSelectMenu?.() && [IDS.select, IDS.ingame].includes(id)) return { action: 'select', panel: true };
+  if (interaction.isStringSelectMenu?.() && [IDS.select, IDS.ingame, IDS.team].includes(id)) return { action: 'select', panel: true };
   if (interaction.isButton?.() && [IDS.mine, IDS.help, IDS.ai].includes(id))
     return { action: id === IDS.mine ? 'mine' : id === IDS.help ? 'help' : 'ai', panel: true };
   if (interaction.isButton?.() && id.startsWith(IDS.aiTicket) && nonce(id.slice(IDS.aiTicket.length)))

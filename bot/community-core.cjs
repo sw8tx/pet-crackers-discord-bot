@@ -200,7 +200,9 @@ async function ensurePublicPanel(client, options) {
   if (typeof feature !== 'string' || !/^[a-z][a-z0-9-]{0,50}$/.test(feature) ||
       typeof version !== 'string' || !/^[a-z0-9-]{1,80}$/.test(version) || !object(payload)) throw problem('STATE_INVALID');
   expectedSet(expectedIds);
-  if (legacyExpectedIds !== undefined) expectedSet(legacyExpectedIds);
+  const olderSets = legacyExpectedIds === undefined ? [] :
+    Array.isArray(legacyExpectedIds[0]) ? legacyExpectedIds : [legacyExpectedIds];
+  for (const oldIds of olderSets) expectedSet(oldIds);
   const dir = dataDirectory(options);
   return lock(dir + ':public-panel:' + feature, async () => {
     const filename = path.join(dir, feature + '.json');
@@ -234,13 +236,22 @@ async function ensurePublicPanel(client, options) {
     if (state.messageId) {
       try { message = await fetchOwnedMessage(channel, state.messageId, botId, expectedIds); }
       catch (error) {
-        if (error.code !== 'MESSAGE_CONFLICT' || legacyExpectedIds === undefined) throw error;
-        message = await fetchOwnedMessage(channel, state.messageId, botId, legacyExpectedIds);
+        if (error.code !== 'MESSAGE_CONFLICT' || !olderSets.length) throw error;
+        let found = null;
+        for (const oldIds of olderSets) {
+          try { found = await fetchOwnedMessage(channel, state.messageId, botId, oldIds); break; }
+          catch (legacyError) { if (legacyError.code !== 'MESSAGE_CONFLICT') throw legacyError; }
+        }
+        if (!found) throw error;
+        message = found;
       }
     } else {
       message = await findOwnedMessage(channel, botId, expectedIds);
-      if (!message && legacyExpectedIds !== undefined)
-        message = await findOwnedMessage(channel, botId, legacyExpectedIds);
+      // Do not infer absence from multiple independently incomplete scans.
+      for (const oldIds of olderSets) {
+        if (message) break;
+        message = await findOwnedMessage(channel, botId, oldIds);
+      }
     }
     if (message && !state.messageId) {
       state.messageId = message.id;

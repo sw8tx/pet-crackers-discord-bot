@@ -22,6 +22,7 @@ const MODULES = {
   './community-panel.cjs': ['provisionCommunityPanel', 'handlePanelInteraction'],
   './bug-reports.cjs': ['provisionBugReports', 'handleBugReportInteraction'],
   './applications.cjs': ['provisionApplications', 'handleApplicationInteraction'],
+  './repost-support-portal.cjs': ['repostSupportPortal'],
   './suggestions.cjs': ['provisionSuggestions', 'handleSuggestionInteraction'],
   './leveling.cjs': ['provisionLeveling', 'handleXpMessage', 'handleLevelInteraction', 'initializeFreshXpAfterCloudMove'],
   './member-hub.cjs': ['provisionMemberHub', 'handleMemberHubInteraction'],
@@ -60,7 +61,7 @@ function harness(overrides = {}) {
     calls.push({ name, args }); trace.push({ event: 'call', name });
     if (overrides[name]) return overrides[name](...args);
     if (name === 'cleanupPanelBanners') return { status: 'complete', total: 12, completed: 12, edited: 0 };
-    return name.startsWith('provision') || name === 'refreshVerifiedEmoji' ? { status: 'complete' } : true;
+    return name.startsWith('provision') || name === 'refreshVerifiedEmoji' || name === 'repostSupportPortal' ? { status: 'complete' } : true;
   }]))]));
   let nextTimer = 0;
   function timer(target, callback, delay) {

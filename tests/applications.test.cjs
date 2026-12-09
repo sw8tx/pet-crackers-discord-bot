@@ -10,6 +10,7 @@ const {
   PermissionsBitField, PermissionFlagsBits: P, OverwriteType, ModalSubmitFields, createComponentBuilder,
 } = require('../bot/node_modules/discord.js');
 const { provisionApplications, handleApplicationInteraction } = require('../bot/applications.cjs');
+const { repostSupportPortal } = require('../bot/repost-support-portal.cjs');
 const { buildApplicationPanel, buildApplicationModal, buildApplicationSummary, APPLICATION_LIMITS: LIMITS, APPLICATION_FIELDS: FIELDS,
   APPLICATION_IDS: IDS, privateIds } = require('../bot/application-content.cjs');
 const { APPLICATION_TICKET_UI_VERSION, APPLICATION_HISTORY_LIMIT, APPLICATION_RECORD_MAX_BYTES,
@@ -961,6 +962,19 @@ test('new application activity cannot consume the final decision reserve and cor
   }
 });
 
+test('new published team panel has exactly three dropdown menus with five team positions', () => {
+  const payload = buildApplicationPanel();
+  validateV2(payload);
+  const all = payload.components.flatMap(row => row.components || []);
+  const menus = all.filter(item => item.type === ComponentType.StringSelect);
+  assert.equal(menus.length, 3);
+  assert.deepEqual(menus.map(item => item.placeholder), ['Support Options', 'Ingame Options', 'Join the Team']);
+  assert.deepEqual(menus[2].options.map(option => option.value), [
+    'team_creator', 'team_discord_mod', 'team_ingame_mod', 'team_helper', 'team_tester',
+  ]);
+  assert.ok(menus[2].options.every(option => !!option.emoji));
+});
+
 test('real SDK application components are flat, bounded, English and use genuine Label modals', () => {
   const panel = buildApplicationPanel();
   validateV2(panel);
@@ -1071,6 +1085,44 @@ test('application grants check the private source from the final role guard afte
     assert.equal((await readRecord(env, record.nonce)).status, 'approved');
     assert.equal(roleGrants(env).length, 1);
   }
+});
+
+test('owner-requested repost creates exactly one new three-menu portal and preserves applications', async t => {
+  const env = await prepared(t);
+  const old = (await readState(env)).messageId;
+  const before = env.guild.mutations.filter(row => row.method === 'send' && row.channelId === SOURCE_ID).length;
+  const result = await repostSupportPortal(env.client, options(env));
+  assert.equal(result.status, 'complete', JSON.stringify(result));
+  assert.equal(result.posted, true);
+  const next = await readState(env);
+  assert.notEqual(next.messageId, old);
+  assert.equal(env.guild.source.messages.cache.has(next.messageId), true);
+  const panel = JSON.parse(await fs.readFile(path.join(env.dataDir, 'applications-panel.json'), 'utf8'));
+  assert.equal(panel.messageId, next.messageId);
+  const newMessage = env.guild.source.messages.cache.get(next.messageId);
+  const menus = newMessage.components.flatMap(row => row.components || []).filter(item => item.type === ComponentType.StringSelect);
+  assert.deepEqual(menus.map(item => item.placeholder), ['Support Options', 'Ingame Options', 'Join the Team']);
+  assert.match(messageText(env.guild.source.messages.cache.get(old)), /Open the latest Pet Crackers/);
+  const after = env.guild.mutations.filter(row => row.method === 'send' && row.channelId === SOURCE_ID).length;
+  assert.equal(after, before + 1);
+  assert.equal((await repostSupportPortal(env.client, options(env))).status, 'complete');
+  assert.equal(env.guild.mutations.filter(row => row.method === 'send' && row.channelId === SOURCE_ID).length, after);
+  const followup = await run(env);
+  assert.equal(followup.status, 'complete', JSON.stringify(followup));
+});
+
+test('lost successful portal POST is recovered by saved nonce and not duplicated', async t => {
+  const env = await prepared(t);
+  env.guild.losePanelResponseOnce = true;
+  const first = await repostSupportPortal(env.client, options(env));
+  assert.equal(first.status, 'pending');
+  assert.equal(first.code, 'REPOST_RETRY_PENDING');
+  const sent = env.guild.mutations.filter(row => row.method === 'send' && row.channelId === SOURCE_ID).length;
+  assert.equal(sent, 2);
+  assert.equal((await repostSupportPortal(env.client, options(env))).status, 'complete');
+  assert.equal(env.guild.mutations.filter(row => row.method === 'send' && row.channelId === SOURCE_ID).length, sent);
+  const state = await readState(env);
+  assert.ok(env.guild.source.messages.cache.has(state.messageId));
 });
 
 test('upgrades the existing three-button team panel in place to visible support dropdowns', async t => {

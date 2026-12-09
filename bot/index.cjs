@@ -54,6 +54,7 @@ const { provisionLevelRoles } = loadFeature('./level-roles.cjs');
 const { provisionCommunityPanel, handlePanelInteraction } = loadFeature('./community-panel.cjs');
 const { provisionBugReports, handleBugReportInteraction } = loadFeature('./bug-reports.cjs');
 const { provisionApplications, handleApplicationInteraction } = loadFeature('./applications.cjs');
+const { repostSupportPortal } = loadFeature('./repost-support-portal.cjs');
 const { provisionSuggestions, handleSuggestionInteraction } = loadFeature('./suggestions.cjs');
 const { provisionLeveling, handleXpMessage, handleLevelInteraction, initializeFreshXpAfterCloudMove } = loadFeature('./leveling.cjs');
 const { provisionMemberHub, handleMemberHubInteraction } = loadFeature('./member-hub.cjs');
@@ -161,7 +162,11 @@ async function setupCommunityFeature(key, label, provision) {
     job.status = 'retry';
   } finally { job.busy = false; }
 }
-const setupApplications = () => setupCommunityFeature('applications', 'Tester- und Creator-Bewerbungen', provisionApplications);
+const setupApplications = async () => {
+  await setupCommunityFeature('applications', 'Tester- und Creator-Bewerbungen', provisionApplications);
+  if (!migrationPending && !stopping && client.isReady())
+    await setupCommunityFeature('support-portal-repost', 'Neues Support- und Team-Panel', repostSupportPortal);
+};
 const setupSuggestions = () => setupCommunityFeature('suggestions', 'Vorschlaege und Abstimmungen', provisionSuggestions);
 const setupLeveling = () => setupCommunityFeature('leveling', 'XP und Level-Rollen', provisionLevelingWithRecovery);
 const setupMemberHub = () => setupCommunityFeature('member-hub', 'Willkommen und Rollenwahl', provisionMemberHub);
