@@ -58,7 +58,7 @@ test('private history shows full escaped original fields and full notes within g
   assert.ok(Number(buildSupportHistory(item, view).flags) & MessageFlags.Ephemeral);
 });
 
-test('support summary exposes all seven labelled controls and preserves closure at activity capacity', () => {
+test('support summary exposes all eight labelled controls and preserves closure at activity capacity', () => {
   const item = record();
   for (let number = 1; number < SUPPORT_HISTORY_LIMIT; number++) appendSupportEvent(item, {
     id: 'f:' + number.toString(16).padStart(24, '0'), kind: 'add_details', actorId: USER_ID, at: TIME, text: '*'.repeat(1000),
