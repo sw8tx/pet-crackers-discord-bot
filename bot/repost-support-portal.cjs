@@ -68,11 +68,11 @@ async function repostSupportPortal(client, options = {}) {
       if (!panel || !root || panel.schema !== 1 || root.schema !== 1 ||
           panel.guildId !== guild.id || root.guildId !== guild.id ||
           panel.channelId !== channel.id || root.channelId !== channel.id ||
-          !snowflake(panel.messageId) || !snowflake(root.messageId) ||
-          panel.version !== APPLICATION_PANEL_VERSION) throw reject('LAYOUT_PENDING');
+          !snowflake(panel.messageId) || !snowflake(root.messageId)) throw reject('LAYOUT_PENDING');
       let receipt = await readJson(receiptPath(dir), 32768);
       if (receipt) validReceipt(receipt, guild.id, channel.id, botId);
       else {
+        if (panel.version !== APPLICATION_PANEL_VERSION) throw reject('LAYOUT_PENDING');
         if (panel.messageId !== root.messageId) throw reject('GUILD_BINDING_CONFLICT');
         receipt = { schema: 1, request: REQUEST, guildId: guild.id, channelId: channel.id,
           botId, oldId: panel.messageId, newId: null,
@@ -80,7 +80,10 @@ async function repostSupportPortal(client, options = {}) {
         await writeJson(receiptPath(dir), receipt);
       }
       const save = () => writeJson(receiptPath(dir), receipt);
-      if (receipt.done) { result.status = 'complete'; return result; }
+      if (receipt.done) {
+        if (panel.messageId !== receipt.newId || root.messageId !== receipt.newId) throw reject('GUILD_BINDING_CONFLICT');
+        result.status = 'complete'; return result;
+      }
       if (![receipt.oldId, receipt.newId].includes(panel.messageId) ||
           ![receipt.oldId, receipt.newId].includes(root.messageId)) throw reject('GUILD_BINDING_CONFLICT');
 
