@@ -24,10 +24,10 @@ const EXPECTED_BUTTONS = new Set(TOPICS.map(topic => CUSTOM_ID_PREFIX + topic));
 const LANGUAGE_BUTTONS = new Set([...EXPECTED_BUTTONS, 'pc:lang:open']);
 // The user explicitly requested this redesigned panel to be posted again. This
 // allowance is fixed to that request; later revisions must not opt in implicitly.
-const REPOST_REVISION = 'pet-crackers-panel-3';
+const REPOST_REVISION = 'pet-crackers-panel-4';
 // Keep the previous request's marker readable when applying this new explicit
 // delivery request. Only the current fixed revision grants a new restoration.
-const ACCEPTED_REPOST_REVISIONS = new Set(['pet-crackers-panel-2', REPOST_REVISION]);
+const ACCEPTED_REPOST_REVISIONS = new Set(['pet-crackers-panel-2', 'pet-crackers-panel-3', REPOST_REVISION]);
 
 function problem(code) { return Object.assign(new Error(code), { code }); }
 function isObject(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
