@@ -8,6 +8,20 @@ const { ContainerBuilder, TextDisplayBuilder, MessageFlags, ButtonBuilder, Butto
 const LOCALES = Object.freeze(['en','de','es','fr','pt','it','nl','pl','tr','ru','ar','hi','id','ja']);
 const TOPIC_NAMES = Object.freeze(['rules','levels','boosters','creator','links','codes','giveaways','support','guide']);
 const TOPIC_EMOJI = Object.freeze(['📖','⭐','💜','🎬','🔗','🎟️','🎁','🎫','🧭']);
+const TOPIC_LINE_EMOJI = Object.freeze([
+  ['🤝','🔒','💬','🎮','🚨','📜'], ['✨','🏆','🎁'],
+  ['👑','⚡','🎁'], ['🎬','📝','⭐'], ['🔗','📱','🎮'],
+  ['🎟️','⏳','🎮'], ['🎁','📅','🔐'], ['🎫','📂','🛡️'],
+  ['📖','⭐','🧭'],
+].map(items => Object.freeze(items)));
+function decorateTopicBody(topic, body) {
+  const index = TOPIC_NAMES.indexOf(topic);
+  if (index < 0 || typeof body !== 'string') throw new TypeError('Unknown topic');
+  const icons = TOPIC_LINE_EMOJI[index];
+  // Only static official reference text, never user-supplied ticket content.
+  return body.split('\n').map((line, i) => line.trim()
+    ? icons[Math.min(i, icons.length - 1)] + '  ' + line : line).join('\n\n');
+}
 const FACTS = Object.freeze({
   en: [
     ["Server Rules","Respect everyone. No harassment, hate, threats or personal attacks.\nNo explicit content, scams, unsafe links or sharing private information.\nUse the right channels; avoid spam, excessive pings and unwanted advertising.\nNo cheating, exploits, account trading or scamming players.\nReport reproducible game bugs in {bug-reports}; report sensitive issues privately to staff.\nFollow staff instructions and Discord and Roblox community rules."],
@@ -214,7 +228,7 @@ function buildLocalizedInfo(topic, { channels = {}, locale = 'en', gameUrl } = {
   const container=new ContainerBuilder().setAccentColor(0xD22A33)
     .addTextDisplayComponents(text('## ' + TOPIC_EMOJI[number] + ' ' + title))
     .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
-    .addTextDisplayComponents(text(fill(body, channels, safeGame)))
+    .addTextDisplayComponents(text(decorateTopicBody(topic, fill(body, channels, safeGame))))
     .addTextDisplayComponents(text('-# 🔒 ' + ui(lang,'private')));
   return { flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral,
     allowedMentions: {parse:[],repliedUser:false}, components:[container.toJSON()] };
@@ -222,4 +236,4 @@ function buildLocalizedInfo(topic, { channels = {}, locale = 'en', gameUrl } = {
 function infoLocale(locale,topic) {
   const i=TOPIC_NAMES.indexOf(topic);return i < 0 ? null : FACTS[resolveLocale(locale)][i];
 }
-module.exports={ LOCALES, TOPIC_NAMES, resolveLocale, ui, infoLocale, fill, buildLocalizedInfo };
+module.exports={ LOCALES, TOPIC_NAMES, TOPIC_LINE_EMOJI, decorateTopicBody, resolveLocale, ui, infoLocale, fill, buildLocalizedInfo };
