@@ -1111,6 +1111,22 @@ test('owner-requested repost creates exactly one new three-menu portal and prese
   assert.equal(followup.status, 'complete', JSON.stringify(followup));
 });
 
+test('explicit repost proceeds from a verified older application panel version without duplicate posts', async t => {
+  const env = await prepared(t);
+  const oldIndex = await readState(env);
+  const filename = path.join(env.dataDir, 'applications-panel.json');
+  const older = JSON.parse(await fs.readFile(filename, 'utf8'));
+  older.version = 'pet-crackers-applications-portal-2';
+  await fs.writeFile(filename, JSON.stringify(older));
+
+  const result = await repostSupportPortal(env.client, options(env));
+  assert.equal(result.status, 'complete', JSON.stringify(result));
+  assert.equal(result.posted, true);
+  assert.notEqual((await readState(env)).messageId, oldIndex.messageId);
+  assert.equal((await repostSupportPortal(env.client, options(env))).status, 'complete');
+  assert.equal(env.guild.mutations.filter(row => row.method === 'send' && row.channelId === SOURCE_ID).length, 2);
+});
+
 test('lost successful portal POST is recovered by saved nonce and not duplicated', async t => {
   const env = await prepared(t);
   env.guild.losePanelResponseOnce = true;

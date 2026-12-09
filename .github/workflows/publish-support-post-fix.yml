@@ -1,0 +1,31 @@
+name: Publish unblocked Support Portal post
+on:
+  push:
+    branches:
+      - fix/support-post-now-2026-12-09
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: ${{ !contains(github.event.head_commit.message, '[support-post-release]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci --prefix bot --ignore-scripts --no-audit --no-fund
+      - run: npm run check
+      - run: npm test
+      - run: node scripts/build-release.cjs 2026.12.09.7
+      - run: npm run release:verify
+      - name: Commit verified source-matched release
+        run: |
+          git config user.name "pet-crackers-release-bot"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add bot/release-info.json releases/2026.12.09.7.json bootstrap.json latest.json
+          git commit -m "Publish Support Portal post fix 2026.12.09.7 [support-post-release]"
+          git push origin HEAD:fix/support-post-now-2026-12-09
