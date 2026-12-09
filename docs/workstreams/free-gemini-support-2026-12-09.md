@@ -1,0 +1,9 @@
+# No ChatGPT Pro required: Free Gemini Support (2026-12-09)
+
+The user explicitly requests AI answers without the ChatGPT paid subscription or OpenAI API balance. The bot's opt-in AI helper now uses **Google Gemini 3.5 Flash-Lite** via the free-tier Gemini Developer API REST `generateContent` endpoint. The OpenAI API endpoint, payment billing dependency and `OPENAI_API_KEY` lookup were removed from the Support AI function. There is deliberately **no paid OpenAI fallback**.
+
+A separate **`GEMINI_API_KEY`** must be created at https://aistudio.google.com/apikey and securely entered as a Railway service environment variable. Until the key is present, AI help shows a safe, actionable error while normal support tickets remain fully functional. The owner should choose an AI Studio project that actually has free-tier access and should not enable paid billing just to use this feature. Project/model availability varies, and the free tier has quotas. In Google's free API tier, submitted questions may be used to improve Google's products; the Discord AI modal and footer disclose this before submission.
+
+The same opt-in question-only privacy rule applies: no ticket history, attachments, Discord identity or secret is transmitted. The request payload contains only the explicit question, system instructions, and capped generation config. HTTP 429 informs the member of free-tier rate/quota exhaustion, not missing OpenAI credits. 401/403/404 receive separate non-sensitive messages. The existing per-member/global throttling, short timeout and staff escalation remain active. No API credentials, secret or full provider error is logged or committed. No separate Gemini cloud resources or billing changes are performed by this release.
+
+Release version 2026.12.09.11. Synthetic tests only, without live Gemini account access.
