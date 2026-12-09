@@ -7,6 +7,7 @@ const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
 const { getConfiguredGame } = require('./game-stats.cjs');
+const { getUserLocale } = require('./languages.cjs');
 const { readEmojiIds } = require('./community-theme.cjs');
 const { ChannelType, PermissionFlagsBits: P, MessageFlags, MessageFlagsBitField } = require('discord.js');
 const {
@@ -24,10 +25,10 @@ const EXPECTED_BUTTONS = new Set(TOPICS.map(topic => CUSTOM_ID_PREFIX + topic));
 const LANGUAGE_BUTTONS = new Set([...EXPECTED_BUTTONS, 'pc:lang:open']);
 // The user explicitly requested this redesigned panel to be posted again. This
 // allowance is fixed to that request; later revisions must not opt in implicitly.
-const REPOST_REVISION = 'pet-crackers-panel-4';
+const REPOST_REVISION = 'pet-crackers-panel-5';
 // Keep the previous request's marker readable when applying this new explicit
 // delivery request. Only the current fixed revision grants a new restoration.
-const ACCEPTED_REPOST_REVISIONS = new Set(['pet-crackers-panel-2', 'pet-crackers-panel-3', REPOST_REVISION]);
+const ACCEPTED_REPOST_REVISIONS = new Set(['pet-crackers-panel-2', 'pet-crackers-panel-3', 'pet-crackers-panel-4', REPOST_REVISION]);
 
 function problem(code) { return Object.assign(new Error(code), { code }); }
 function isObject(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
@@ -299,7 +300,8 @@ async function handlePanelInteraction(interaction, options = {}) {
     const emojiIds = guild ? await readEmojiIds(dataDir, guild) : {};
     const topic = interaction.customId.slice(CUSTOM_ID_PREFIX.length);
     const game = await getConfiguredGame(interaction.client, { dataDir });
-    const reply = { ...buildInfoReply(topic, { channels: layout.channelIds, emojiIds, gameUrl: game?.url }) };
+    const locale = await getUserLocale(interaction.guildId, interaction.user.id, { dataDir });
+    const reply = { ...buildInfoReply(topic, { channels: layout.channelIds, emojiIds, gameUrl: game?.url, locale }) };
     // Visibility is fixed by deferReply. Edit flags can add V2 but cannot change Ephemeral.
     if (reply.flags !== undefined) {
       const flags = new MessageFlagsBitField(reply.flags).bitfield & ~MessageFlags.Ephemeral;
