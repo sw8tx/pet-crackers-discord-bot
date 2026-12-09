@@ -124,7 +124,7 @@ function buildSupportPanel({ emojiIds = {} } = {}) {
     text('-# ' + icon(emojiIds, 'pc_lock', '🔒')
       + ' One active ticket per member · Team applications are reviewed by staff, never automatically approved.\n'
       + '-# ' + icon(emojiIds, 'pc_sparkles', '✨')
-      + ' AI answers can make mistakes. Only your question goes to the free Google Gemini API (which may use it to improve products), never your whole ticket.\n'
+      + ' AI replies may be inaccurate. Only your question goes to Google Gemini (which may use it to improve products), not your whole ticket.\n'
       + '-# Never share passwords, login codes or API keys.'),
   ]);
 }
@@ -183,7 +183,7 @@ function buildSupportAiModal(formNonce) {
   return new ModalBuilder().setCustomId(SUPPORT_IDS.aiSend + formNonce)
     .setTitle('Pet Crackers · AI Help')
     .addLabelComponents(new LabelBuilder().setLabel('What do you need help with?')
-      .setDescription('Sent to the free Google Gemini tier; Google may use it to improve products. Do not share secrets.')
+      .setDescription('Your question goes to Google Gemini, which may use it to improve products. Never share secrets.')
       .setTextInputComponent(new TextInputBuilder().setCustomId('question')
         .setStyle(TextInputStyle.Paragraph).setRequired(true).setMinLength(5)
         .setMaxLength(800).setPlaceholder('Example: How will Pet Crackers pets and rebirths work?')));
