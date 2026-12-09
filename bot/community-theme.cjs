@@ -76,6 +76,19 @@ async function readEmojiIds(dataDir, guild) {
       result[name] = item.id;
     }
   }
+  // Verified replacement is authoritative only after its durable completion.
+  try {
+    const refresh = await readJson(path.join(dataDir, 'emoji-verified-refresh.json'), 32768);
+    if (refresh?.schema === 1 && refresh.version === 'pet-crackers-verified-refresh-1' &&
+        refresh.guildId === guild.id && refresh.stage === 'complete' && snowflake(refresh.newId)) {
+      const current = guild.emojis?.cache?.get(refresh.newId);
+      if (current && current.name === 'pc_verified' && current.available !== false &&
+          !current.animated && !current.managed && current.guild?.id === guild.id &&
+          !current.roles?.cache?.size && (!Array.isArray(current._roles) || !current._roles.length))
+        result.pc_verified = refresh.newId;
+      else delete result.pc_verified;
+    }
+  } catch { delete result.pc_verified; }
   return result;
 }
 function icon(emojiIds, name, fallback) {
@@ -91,7 +104,7 @@ function brandedHeader(title, description, assetName) {
     .addTextDisplayComponents(new TextDisplayBuilder().setContent(title), new TextDisplayBuilder().setContent(description))
     .setThumbnailAccessory(new ThumbnailBuilder()
       .setURL('https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/emotes/' +
-        (extraNames.has(assetName) ? 'pet-crackers-icons-2/' : 'pet-crackers-icons-1/') + assetName + '.webp')
+        (assetName === 'pc_verified' ? 'pet-crackers-verified-1/' : extraNames.has(assetName) ? 'pet-crackers-icons-2/' : 'pet-crackers-icons-1/') + assetName + '.webp')
       .setDescription('Pet Crackers ' + assetName.slice(3).replaceAll('_', ' ') + ' icon'));
 }
 
