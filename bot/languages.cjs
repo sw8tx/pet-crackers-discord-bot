@@ -7,7 +7,8 @@ const {
   ActionRowBuilder, ApplicationCommandType, MessageFlags,
   StringSelectMenuBuilder, StringSelectMenuOptionBuilder, TextDisplayBuilder,
 } = require('discord.js');
-const { dataDirectory, loadLayout, readJson, writeJson, lock, snowflake, problem } = require('./community-core.cjs');
+const { dataDirectory, loadLayout, readJson, writeJson, lock, snowflake, problem,
+  isOwnedInteractionReply } = require('./community-core.cjs');
 
 const OPEN_ID = 'pc:lang:open';
 const SELECT_ID = 'pc:lang:select';
@@ -148,17 +149,23 @@ async function provisionLanguages(client, options = {}) {
   }
 }
 function isPrivateMenu(interaction, botId) {
-  const message = interaction.message;
-  if (!message || message.author?.id !== botId || message.webhookId || message.webhook_id ||
-      !message.flags?.has?.(MessageFlags.Ephemeral)) return false;
-  const components = message.components || [];
-  const ids = [];
-  function walk(node) {
-    if (node?.customId) ids.push(node.customId);
-    for (const child of node?.components || []) walk(child);
-  }
-  components.forEach(walk);
-  return ids.length === 1 && ids[0] === SELECT_ID;
+  // Ephemeral Discord interaction messages are authored by the bot but
+  // delivered through the bot's own application webhook. Reject foreign
+  // webhooks rather than rejecting every legitimate private menu.
+  return isOwnedInteractionReply(interaction.message, botId, [SELECT_ID]);
+}
+function editLanguageMenu(locale, saved = false) {
+  const { flags, ...payload } = languageMenu(locale, saved);
+  // A deferred reply/update is already ephemeral. The edit only adds V2.
+  return { ...payload, flags: MessageFlags.IsComponentsV2 };
+}
+function languageError(message) {
+  // Existing Components V2 messages cannot be edited into legacy content.
+  return {
+    flags: MessageFlags.IsComponentsV2,
+    components: [new TextDisplayBuilder().setContent('⚠️ ' + message).toJSON()],
+    allowedMentions: { parse: [], repliedUser: false },
+  };
 }
 async function handleLanguageInteraction(interaction, options = {}) {
   const command = interaction?.isChatInputCommand?.() && interaction.commandName === COMMAND.name;
@@ -167,39 +174,46 @@ async function handleLanguageInteraction(interaction, options = {}) {
   if (!(command || opening || selecting) || interaction.deferred || interaction.replied ||
       !snowflake(interaction.guildId) || !snowflake(interaction.user?.id) || interaction.user.bot)
     return false;
+
+  // Acknowledge before disk, Discord guild lookups or validation, always
+  // inside Discord's initial interaction deadline.
+  try {
+    if (selecting) await interaction.deferUpdate();
+    else await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  } catch {
+    // A lost initial ACK may already have reached Discord. Never retry it.
+    return true;
+  }
   try {
     const dir = dataDirectory(options);
     const context = await loadLayout(interaction.client, dir);
-    if (context.guild.id !== interaction.guildId) return false;
+    if (context.guild.id !== interaction.guildId) throw problem('GUILD_BINDING_CONFLICT');
     const state = await loadState(dir, context.guild.id, context.botId);
-    if (command && (!snowflake(state.commandId) || state.commandId !== interaction.commandId)) return false;
+    if (command && (!snowflake(state.commandId) || state.commandId !== interaction.commandId))
+      throw problem('COMMAND_STATE_UNCERTAIN');
     if (opening) {
-      // Only a button on the currently saved welcome panel may open this menu.
+      // Only the saved, bot-owned welcome panel may start a menu.
       const panel = await readJson(path.join(dir, 'community-panel.json'), 32768);
       if (panel?.guildId !== context.guild.id || panel?.channelId !== interaction.channelId ||
           panel?.messageId !== interaction.message?.id || interaction.message?.author?.id !== context.botId ||
-          interaction.message?.webhookId) return false;
+          interaction.message?.webhookId || interaction.message?.webhook_id)
+        throw problem('PANEL_MESSAGE_CONFLICT');
     }
-    if (selecting && !isPrivateMenu(interaction, context.botId)) return false;
     if (selecting) {
+      if (!isPrivateMenu(interaction, context.botId)) throw problem('MENU_NOT_OWNED');
       const value = interaction.values?.[0];
-      if (interaction.values?.length !== 1 || !Object.hasOwn(LANGUAGES, value)) return false;
-      await interaction.deferUpdate();
+      if (interaction.values?.length !== 1 || !Object.hasOwn(LANGUAGES, value))
+        throw problem('INVALID_LANGUAGE');
       await saveUserLocale(context.guild.id, context.botId, interaction.user.id, value, options);
-      const { flags, ...payload } = languageMenu(value, true);
-      await interaction.editReply(payload);
+      await interaction.editReply(editLanguageMenu(value, true));
     } else {
       const current = await getUserLocale(context.guild.id, interaction.user.id, options);
-      await interaction.reply(languageMenu(current));
+      await interaction.editReply(editLanguageMenu(current));
     }
   } catch {
-    // All errors are private; never publish a preference or expose saved state.
-    if (interaction.deferred) {
-      await interaction.editReply({ content: 'Could not save your language. Try /language-set again.', components: [] }).catch(() => {});
-    } else if (!interaction.replied) {
-      await interaction.reply({ content: 'Language settings are temporarily unavailable. Try again.',
-        flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } }).catch(() => {});
-    }
+    // Never leave an acknowledged interaction hanging or leak private state.
+    await interaction.editReply(languageError('Language settings could not be updated. Please open /language-set again.'))
+      .catch(() => {});
   }
   return true;
 }
