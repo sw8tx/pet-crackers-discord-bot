@@ -6,7 +6,7 @@ const {
   SectionBuilder, SeparatorBuilder, SeparatorSpacingSize, TextDisplayBuilder,
 } = require('discord.js');
 
-const PANEL_VERSION = 'pet-crackers-panel-3';
+const PANEL_VERSION = 'pet-crackers-panel-4';
 const CUSTOM_ID_PREFIX = 'pc:panel:';
 const TOPICS = Object.freeze(['visit_game', 'rules', 'levels', 'boosters', 'creator', 'links', 'codes', 'giveaways']);
 const ASSET_ROOT = 'https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/panels/community-red-2/';
@@ -71,7 +71,11 @@ function buildWelcomePanel({ channels = {}, emojiIds = {}, bannerUrl = BANNER_UR
     separator(),
     firstRow,
     secondRow,
-    text('-# Choose a topic. The information opens just for you.'),
+    separator(),
+    new ActionRowBuilder().addComponents(new ButtonBuilder()
+      .setCustomId('pc:lang:open').setLabel('Change Language')
+      .setStyle(ButtonStyle.Secondary).setEmoji({ name: '🌐' })),
+    text('-# Choose a topic or change your language. Your settings and information open privately.'),
   ]);
 }
 

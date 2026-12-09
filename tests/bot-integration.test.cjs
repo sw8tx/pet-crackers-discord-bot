@@ -20,6 +20,7 @@ const MODULES = {
   './verified-refresh.cjs': ['refreshVerifiedEmoji'],
   './level-roles.cjs': ['provisionLevelRoles'],
   './community-panel.cjs': ['provisionCommunityPanel', 'handlePanelInteraction'],
+  './languages.cjs': ['provisionLanguages', 'handleLanguageInteraction'],
   './bug-reports.cjs': ['provisionBugReports', 'handleBugReportInteraction'],
   './applications.cjs': ['provisionApplications', 'handleApplicationInteraction'],
   './repost-support-portal.cjs': ['repostSupportPortal'],
@@ -35,7 +36,7 @@ const MODULES = {
   './server-health.cjs': ['provisionServerHealth', 'handleServerHealthInteraction'],
   './game-codes.cjs': ['provisionGameCodes', 'handleGameCodeInteraction'],
 };
-const NEW_FEATURES = ['provisionMemberHub', 'provisionGameStats', 'provisionGiveaways', 'provisionServerGuard', 'provisionSupportDesk', 'provisionServerHealth', 'provisionGameCodes'];
+const NEW_FEATURES = ['provisionLanguages', 'provisionMemberHub', 'provisionGameStats', 'provisionGiveaways', 'provisionServerGuard', 'provisionSupportDesk', 'provisionServerHealth', 'provisionGameCodes'];
 const flush = () => new Promise(resolve => setImmediate(resolve));
 function latch() { let release; const promise = new Promise(resolve => { release = resolve; }); return { promise, release }; }
 
@@ -144,6 +145,9 @@ test('actual InteractionCreate dispatch routes every feature and slash command t
     [{ customId: 'pc:health:refresh' }, 'handleServerHealthInteraction'],
     [{ isChatInputCommand: () => true, commandName: 'server-status' }, 'handleServerHealthInteraction'],
     [{ isChatInputCommand: () => true, commandName: 'purge' }, 'handlePurgeInteraction'],
+    [{ isChatInputCommand: () => true, commandName: 'language-set' }, 'handleLanguageInteraction'],
+    [{ customId: 'pc:lang:open' }, 'handleLanguageInteraction'],
+    [{ customId: 'pc:lang:select' }, 'handleLanguageInteraction'],
     [{ isChatInputCommand: () => true, commandName: 'rank' }, 'handleLevelInteraction'],
     [{ isChatInputCommand: () => true, commandName: 'leaderboard' }, 'handleLevelInteraction'],
     [{ customId: 'pc:rules' }, 'handlePanelInteraction'],

@@ -61,7 +61,7 @@ test('Only the expressly typed question goes to Gemini; no ticket text, IDs, fil
     }
   });
   assert.equal(result.status, 'complete');
-  assert.match(aiNotice(result), /Free Gemini response/);
+  assert.match(aiNotice(result), /Support response/);
   assert.match(result.text, /Pets will be available/);
 });
 test('No key or invalid key returns a manual-support fallback; never falls back to OpenAI', async () => {
@@ -72,7 +72,7 @@ test('No key or invalid key returns a manual-support fallback; never falls back 
 });
 test('Free-tier provider quota does not trigger paid billing or incorrectly claim no credits', () => {
   const notice = aiNotice({code:'AI_FREE_QUOTA_LIMIT'});
-  assert.match(notice, /free Gemini AI quota/);
+  assert.match(notice, /AI responses are currently rate-limited/);
   assert.doesNotMatch(notice, /billing|credits|payment|purchase/);
 });
 test('Successful requests count against a three-in-five-minute cooldown; failed key/auth calls do not', () => {

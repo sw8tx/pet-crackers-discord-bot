@@ -6,7 +6,7 @@ const { icon, emoji, brandedPanelHeader } = require('./community-theme.cjs');
 const { SUPPORT_HISTORY_LIMIT, SUPPORT_NOTE_LIMIT, validateSupportWorkflow, lastSupportNote } = require('./support-workflow.cjs');
 
 const SUPPORT_VERSION = 'pet-crackers-support-1';
-const SUPPORT_PANEL_VERSION = 'pet-crackers-support-panel-3';
+const SUPPORT_PANEL_VERSION = 'pet-crackers-support-panel-4';
 const SUPPORT_IDS = Object.freeze({ select: 'pc:support:area', ingame: 'pc:support:ingame', team: 'pc:support:team', mine: 'pc:support:mine', help: 'pc:support:help', ai: 'pc:support:ai', aiTicket: 'pc:support:ai-ticket:', aiSend: 'pc:support:ai-send:',
   submit: 'pc:support:submit:', claim: 'pc:support:claim:', release: 'pc:support:release:', close: 'pc:support:close:', reopen: 'pc:support:reopen:',
   info: 'pc:support:info:', details: 'pc:support:details:', history: 'pc:support:history:', note: 'pc:support:note:',
@@ -124,7 +124,7 @@ function buildSupportPanel({ emojiIds = {} } = {}) {
     text('-# ' + icon(emojiIds, 'pc_lock', '🔒')
       + ' One active ticket per member · Team applications are reviewed by staff, never automatically approved.\n'
       + '-# ' + icon(emojiIds, 'pc_sparkles', '✨')
-      + ' AI answers can make mistakes. Only your question goes to the free Google Gemini API (which may use it to improve products), never your whole ticket.\n'
+      + ' AI replies may be inaccurate. Only your question goes to Google Gemini (which may use it to improve products), not your whole ticket.\n'
       + '-# Never share passwords, login codes or API keys.'),
   ]);
 }
@@ -183,7 +183,7 @@ function buildSupportAiModal(formNonce) {
   return new ModalBuilder().setCustomId(SUPPORT_IDS.aiSend + formNonce)
     .setTitle('Pet Crackers · AI Help')
     .addLabelComponents(new LabelBuilder().setLabel('What do you need help with?')
-      .setDescription('Sent to the free Google Gemini tier; Google may use it to improve products. Do not share secrets.')
+      .setDescription('Your question goes to Google Gemini, which may use it to improve products. Never share secrets.')
       .setTextInputComponent(new TextInputBuilder().setCustomId('question')
         .setStyle(TextInputStyle.Paragraph).setRequired(true).setMinLength(5)
         .setMaxLength(800).setPlaceholder('Example: How will Pet Crackers pets and rebirths work?')));
