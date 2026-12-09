@@ -121,7 +121,7 @@ function buildActiveGiveaways(records = []) {
     return `**${safeText(record.prize, 220)}**\n${record.winnerCount} winner${record.winnerCount === 1 ? '' : 's'} · Ends <t:${Math.floor(record.endsAt / 1000)}:R>`
       + (url ? ` · [Open giveaway](${url})` : ' · Publishing is being checked.');
   });
-  return message([text('## 🎁 Active Giveaways'), text(rows.length ? rows.join('\n\n') : 'No giveaways are open right now. Check back for the next community celebration!')], true);
+  return message([text('## 🎁 Active Giveaways'), text(rows.length ? rows.join('\n\n') : '🎁 No giveaways are open right now. Check back for the next community celebration!')], true);
 }
 function buildGiveawayStatus(content, record) {
   const url = record && giveawayUrl(record);
@@ -143,7 +143,7 @@ function buildGiveawayHistory({ records = [], filter = 'active', emojiIds = {} }
     return '**' + safeText(record.prize, 160) + '**\n' + detail + (url ? '\n[Open original giveaway](' + url + ')' : '');
   });
   return message([text(`## ${icon(emojiIds, 'pc_gift', '🎁')} ${filter === 'active' ? 'Active Giveaways' : 'Giveaway Results'}`),
-    text(rows.length ? rows.join('\n\n') : filter === 'active' ? 'No giveaways are open or awaiting a draw right now. Choose Saved Results to browse completed giveaways.' : 'No completed giveaways have been saved yet.'),
+    text(rows.length ? rows.join('\n\n') : filter === 'active' ? '🎁 No giveaways are open or awaiting a draw right now. Choose Saved Results to browse completed giveaways.' : '🏆 No completed giveaways have been saved yet.'),
     text('-# Only you can see this browser. Results are the saved original draw; browsing never redraws winners or sends messages. Staff arrange prize delivery.')], true);
 }
 

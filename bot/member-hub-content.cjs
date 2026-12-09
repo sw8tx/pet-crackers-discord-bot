@@ -148,10 +148,10 @@ function buildServerGuide({ channels = {}, emojiIds = {}, locale = 'en' } = {}) 
   return message([
     text('## ' + i('pc_scroll', '📜') + ' Find Your Way'),
     text(`${i('pc_paw', '🐾')} **Start Here**\n`
-      + `1. Read **Server Rules** in ${channel(channels, 'rules')}. The same panel contains useful links, perks and community information.\n`
-      + `2. In ${channel(channels, 'welcome')}, press **I've Read the Rules** for your **Community Member** badge.\n`
-      + '3. Use **Choose Roles** to select notification and platform roles. Select every role you want to keep, or none to opt out.\n'
-      + '4. Open **My Profile** for your saved XP, current roles and any pending change. Use **/rank** and **/leaderboard** to follow community progress.'),
+      + `📖 1. Read **Server Rules** in ${channel(channels, 'rules')}. The same panel contains useful links, perks and community information.\n`
+      + `✅ 2. In ${channel(channels, 'welcome')}, press **I've Read the Rules** for your **Community Member** badge.\n`
+      + '🎛️ 3. Use **Choose Roles** to select notification and platform roles. Select every role you want to keep, or none to opt out.\n'
+      + '🏆 4. Open **My Profile** for your saved XP, current roles and any pending change. Use **/rank** and **/leaderboard** to follow community progress.'),
     sep(),
     text(`${i('pc_bell', '🔔')} **News & game status** — ${channel(channels, 'announcements')} · ${channel(channels, 'updates')}\n`
       + `${i('pc_chat', '💬')} **Community** — ${channel(channels, 'general')} · ${channel(channels, 'media')} · ${channel(channels, 'hangout')}\n`

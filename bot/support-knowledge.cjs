@@ -2,7 +2,7 @@
 
 // Trusted public Pet Crackers facts only. Never infer live game features,
 // upcoming dates, giveaways, account permissions, trades or staff decisions.
-const { infoLocale, fill, ui, resolveLocale } = require('./localized-content.cjs');
+const { infoLocale, fill, ui, resolveLocale, decorateTopicBody } = require('./localized-content.cjs');
 
 const OFFICIAL_KNOWLEDGE = [
   'Pet Crackers is an upcoming Roblox pet collecting game. The game is not yet publicly launched and no verified public Roblox game URL or launch date is available.',
@@ -46,7 +46,7 @@ function handbookReply(locale, topic) {
   const language=resolveLocale(locale);
   const target=topic==='launch' ? 'links' : topic==='levels' ? 'levels' : topic==='codes' ? 'codes' : 'rules';
   const [title, body]=infoLocale(language,target);
-  const value=fill(body,{},null);
+  const value=decorateTopicBody(target,fill(body,{},null));
   return '**' + title + '**\n\n' + (value.length > 1100 ? value.slice(0,1095) + '…' : value) + '\n\n-# Pet Crackers · Official server information';
 }
 function handoffReply(locale, category) {

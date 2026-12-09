@@ -465,8 +465,8 @@ async function answer(interaction, content, record) {
 function codeHistory(interaction, options) {
   const dir = dataDirectory(options);
   return { ...options, dataDir: dir, feature: 'game-codes', pageSize: 5, initialFilter: 'active',
-    filters: [{ value: 'active', label: 'Active Codes', description: 'Current team-listed codes.' },
-      { value: 'archive', label: 'Expired & Withdrawn', description: 'Previous listings and their saved status.' }],
+    filters: [{ value: 'active', label: 'Active Codes', description: 'Current team-listed codes.', emoji: { name: '🎟️' } },
+      { value: 'archive', label: 'Expired & Withdrawn', description: 'Previous listings and their saved status.', emoji: { name: '📦' } }],
     async bind() {
       const context = await panelBinding(interaction.client, dir);
       return { guildId: context.state.guildId, channelId: context.state.channelId, botId: context.botId,

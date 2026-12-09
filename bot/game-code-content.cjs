@@ -43,7 +43,7 @@ function buildGameCodePanel({ emojiIds = {}, activeCount = 0, hasRecords = false
       'Official game codes listed by the Pet Crackers team. Copy a listed code and redeem it inside the game.', 'codes'),
     text(activeCount ? `**${activeCount} active code${activeCount === 1 ? '' : 's'} listed.** Open **Active Codes** to see them together.`
       : hasRecords ? '**No active codes right now.** Check back for the next team announcement.' : '**No codes published yet.** The team will share official codes here when they are ready.'),
-    text('🎁 **Check the reward** · Each card explains the team-listed reward.\n⏳ **Watch the expiry** · Expired or withdrawn codes stay marked on their original cards.'),
+    text('🎁 **Check the reward** · Each card explains the team-listed reward.\n⏳ **Watch the expiry** · Expired or withdrawn codes stay marked on their original cards.\n🔒 **Stay safe** · Never share account credentials to claim a code.'),
     separator(), new ActionRowBuilder().addComponents(
       button(CODE_IDS.active, 'Active Codes', ButtonStyle.Success, 'pc_key', '🔑', emojiIds),
       button(CODE_IDS.help, 'Redeem Guide', ButtonStyle.Secondary, 'pc_book', '📖', emojiIds),
@@ -76,12 +76,12 @@ function buildGameCodeCard({ code: record, emojiIds = {} } = {}) {
       !['listed', 'expired', 'withdrawn'].includes(record.status)) throw new TypeError('Invalid game code.');
   requireNonce(record.nonce);
   const parts = [text(`## ${icon(emojiIds, 'pc_key', '🔑')} Game Code`), text('### `' + record.code + '`'),
-    text('**Reward:** ' + safeText(record.reward, 550)),
+    text('🎁 **Reward:** ' + safeText(record.reward, 550)),
     text(`**Status:** ${{ listed: '🟢 Listed', expired: '⌛ Expired', withdrawn: '🔒 Withdrawn' }[record.status]}\n`
       + `**Listed by:** <@${record.hostId}> · <t:${Math.floor(record.createdAt / 1000)}:f>\n`
       + (record.expiresAt === null ? '**Expiry:** No expiry announced.'
         : `**Expiry:** <t:${Math.floor(record.expiresAt / 1000)}:R> · <t:${Math.floor(record.expiresAt / 1000)}:f>`))];
-  if (record.status === 'withdrawn') parts.push(text('**Withdrawal reason:** ' + safeText(record.withdrawReason, 550)));
+  if (record.status === 'withdrawn') parts.push(text('📝 **Withdrawal reason:** ' + safeText(record.withdrawReason, 550)));
   if (record.status === 'expired') parts.push(text('This listing has reached its announced expiry. It is no longer included in Active Codes.'));
   parts.push(separator(), new ActionRowBuilder().addComponents(
     button(CODE_IDS.withdraw + record.nonce, 'Withdraw Code', ButtonStyle.Danger, 'pc_lock', '🔒', emojiIds, record.status !== 'listed'),
@@ -95,7 +95,7 @@ function buildActiveGameCodes(records = [], { emojiIds = {} } = {}) {
       + (record.expiresAt === null ? '-# No expiry announced.' : `-# Expires <t:${Math.floor(record.expiresAt / 1000)}:R>`);
   });
   return message([text(`## ${icon(emojiIds, 'pc_key', '🔑')} Active Game Codes`),
-    text(rows.length ? rows.join('\n\n') : 'No active codes are published right now. Check the channel for the next team announcement.'),
+    text(rows.length ? rows.join('\n\n') : '📭 No active codes are published right now. Check the channel for the next team announcement.'),
     text('-# Redeem inside the game. The team supplies these listings; availability and rewards are not verified by the bot.')], true);
 }
 function buildGameCodeGuide({ emojiIds = {} } = {}) {
@@ -115,20 +115,20 @@ function buildGameCodeStatus(value, record) {
 function buildGameCodeHistory({ records = [], filter = 'active', emojiIds = {} } = {}) {
   if (!['active', 'archive'].includes(filter) || records.length > 5) throw new TypeError('Invalid game code history page.');
   const rows = records.map(record => {
-    if (record.historyAvailability === 'pending') return '**Publishing is being checked.**\nA saved listing will appear when its original card is confirmed.';
-    if (record.historyAvailability !== 'visible') return '**Original listing unavailable.**\nA removed code is not shown again here.';
+    if (record.historyAvailability === 'pending') return '⏳ **Publishing is being checked.**\nA saved listing will appear when its original card is confirmed.';
+    if (record.historyAvailability !== 'visible') return '🚫 **Original listing unavailable.**\nA removed code is not shown again here.';
     if (typeof record.code !== 'string' || !/^[A-Za-z0-9_-]{1,40}$/.test(record.code)) throw new TypeError('Invalid code history entry.');
     const status = record.historyExpired ? '⌛ Announced expiry reached' : { listed: '🟢 Listed', expired: '⌛ Expired', withdrawn: '🔒 Withdrawn' }[record.status];
     if (!status || ![record.guildId, record.channelId, record.messageId].every(snowflake)) throw new TypeError('Invalid code history status.');
     const url = 'https://discord.com/channels/' + record.guildId + '/' + record.channelId + '/' + record.messageId;
-    return '`' + record.code + '` · **' + status + '**\n' + safeText(record.reward, 200)
+    return '🎟️ `' + record.code + '` · **' + status + '**\n🎁 ' + safeText(record.reward, 200)
       + (record.expiresAt === null ? '\nNo expiry announced.' : `\nExpiry: <t:${Math.floor(record.expiresAt / 1000)}:f>`)
       + (record.status === 'withdrawn' ? '\nReason: ' + safeText(record.withdrawReason, 160) : '')
-      + '\n[Open original listing](' + url + ')';
+      + '\n🔗 [Open original listing](' + url + ')';
   });
   return message([text(`## ${icon(emojiIds, 'pc_key', '🔑')} ${filter === 'active' ? 'Active Game Codes' : 'Game Code Archive'}`),
-    text(rows.length ? rows.join('\n\n') : filter === 'active' ? 'No active codes are published right now. Choose **Expired & Withdrawn** to browse previous listings.' : 'No archived code listings have been saved yet.'),
-    text('-# Only you can see this browser. Codes keep their exact original letter case. The team supplies listings; the bot does not verify redemption or award rewards.')], true);
+    text(rows.length ? rows.join('\n\n') : filter === 'active' ? '📭 No active codes are published right now. Choose **Expired & Withdrawn** to browse previous listings.' : '📦 No archived code listings have been saved yet.'),
+    text('-# 🔒 Only you can see this browser. Codes keep their exact original letter case. The team supplies listings; the bot does not verify redemption or award rewards.')], true);
 }
 module.exports = { CODE_VERSION, CODE_IDS, CODE_LIMITS, gameCodeCardIds, buildGameCodePanel, buildGameCodeModal,
   buildGameCodeCard, buildActiveGameCodes, buildGameCodeGuide, buildGameCodeStatus, buildGameCodeHistory };

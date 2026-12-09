@@ -212,9 +212,9 @@ function buildSupportHistory(record, view, { emojiIds = {} } = {}) {
   const components = [text(`## ${icon(emojiIds, 'pc_book', '📖')} Ticket History`)];
   if (view.page === 0) components.push(
     text(`**${SUPPORT_AREAS[record.kind].label}** · Opened by <@${record.userId}>\n**Created:** <t:${Math.floor(record.createdAt / 1000)}:f>`),
-    separator(), text('**Subject**\n' + safeText(record.subject, SUPPORT_LIMITS.subject * 2)),
-    text('**Original request**\n' + safeText(record.details, SUPPORT_LIMITS.details * 2)),
-    text('**Roblox username:** ' + safeText(record.username, SUPPORT_LIMITS.username * 2)),
+    separator(), text('📝 **Subject**\n' + safeText(record.subject, SUPPORT_LIMITS.subject * 2)),
+    text('📩 **Original request**\n' + safeText(record.details, SUPPORT_LIMITS.details * 2)),
+    text('🐾 **Roblox username:** ' + safeText(record.username, SUPPORT_LIMITS.username * 2)),
   );
   else {
     const entry = history[view.page - 1];
