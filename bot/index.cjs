@@ -49,6 +49,7 @@ const xpRecoveryRequest = migrationPending ? null : readXpRecoveryRequest(proces
 const loadFeature = name => migrationPending ? {} : require(name);
 const { provisionServerLayout } = loadFeature('./server-layout.cjs');
 const { provisionEmojis } = loadFeature('./emoji-import.cjs');
+const { refreshVerifiedEmoji } = loadFeature('./verified-refresh.cjs');
 const { provisionLevelRoles } = loadFeature('./level-roles.cjs');
 const { provisionCommunityPanel, handlePanelInteraction } = loadFeature('./community-panel.cjs');
 const { provisionBugReports, handleBugReportInteraction } = loadFeature('./bug-reports.cjs');
@@ -227,9 +228,13 @@ async function setupEmojis() {
   try {
     const legacy = await trackWork(() => provisionEmojis(client));
     const extra = await trackWork(() => provisionEmojis(client, { pack: 'extra' }));
-    emojisComplete = legacy.status === 'complete' && extra.status === 'complete';
-    log(emojisComplete ? 'Pet-Crackers-Emojis (25 + 10) importiert.' :
-      'Emoji-Import wartet: ' + (legacy.status !== 'complete' ? legacy.code : extra.code));
+    const refresh = extra.status === 'complete'
+      ? await trackWork(() => refreshVerifiedEmoji(client))
+      : { status: 'pending', code: 'EMOJI_PACK_PENDING' };
+    emojisComplete = legacy.status === 'complete' && extra.status === 'complete' && refresh.status === 'complete';
+    log(emojisComplete ? 'Pet-Crackers-Emojis (35) bereit; altes Verified ersetzt.' :
+      'Emoji-Import wartet: ' + (legacy.status !== 'complete' ? legacy.code :
+        extra.status !== 'complete' ? extra.code : refresh.code));
   } catch {
     log('Emoji-Import wird spaeter erneut versucht.');
   } finally {

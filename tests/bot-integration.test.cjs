@@ -17,6 +17,7 @@ const MODULES = {
   './banner-cleanup.cjs': ['cleanupPanelBanners'],
   './server-layout.cjs': ['provisionServerLayout'],
   './emoji-import.cjs': ['provisionEmojis'],
+  './verified-refresh.cjs': ['refreshVerifiedEmoji'],
   './level-roles.cjs': ['provisionLevelRoles'],
   './community-panel.cjs': ['provisionCommunityPanel', 'handlePanelInteraction'],
   './bug-reports.cjs': ['provisionBugReports', 'handleBugReportInteraction'],
@@ -59,7 +60,7 @@ function harness(overrides = {}) {
     calls.push({ name, args }); trace.push({ event: 'call', name });
     if (overrides[name]) return overrides[name](...args);
     if (name === 'cleanupPanelBanners') return { status: 'complete', total: 12, completed: 12, edited: 0 };
-    return name.startsWith('provision') ? { status: 'complete' } : true;
+    return name.startsWith('provision') || name === 'refreshVerifiedEmoji' ? { status: 'complete' } : true;
   }]))]));
   let nextTimer = 0;
   function timer(target, callback, delay) {
