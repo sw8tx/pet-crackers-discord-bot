@@ -52,6 +52,7 @@ const { provisionEmojis } = loadFeature('./emoji-import.cjs');
 const { refreshVerifiedEmoji } = loadFeature('./verified-refresh.cjs');
 const { provisionLevelRoles } = loadFeature('./level-roles.cjs');
 const { provisionCommunityPanel, handlePanelInteraction } = loadFeature('./community-panel.cjs');
+const { provisionLanguages, handleLanguageInteraction } = loadFeature('./languages.cjs');
 const { provisionBugReports, handleBugReportInteraction } = loadFeature('./bug-reports.cjs');
 const { provisionApplications, handleApplicationInteraction } = loadFeature('./applications.cjs');
 const { repostSupportPortal } = loadFeature('./repost-support-portal.cjs');
@@ -344,6 +345,7 @@ client.on(Events.ClientReady, readyClient => {
       setupApplications(), setupSuggestions(), setupLeveling(), setupMemberHub(),
       setupGameStats(), setupGiveaways(), setupGuard(), setupSupportAndRescue(),
       setupHealth(), setupCodes(), setupModeration(),
+      setupCommunityFeature('languages', 'Private language selector', provisionLanguages),
     ];
     // Let normal bound panels refresh first; then clean old/static cards.
     void Promise.allSettled(jobs).then(() => {
@@ -358,7 +360,10 @@ client.on(Events.InteractionCreate, interaction => {
       await handleMigrationInteraction(interaction);
       return;
     }
-    if (typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:bugs:')) {
+    if ((interaction.isChatInputCommand?.() && interaction.commandName === 'language-set') ||
+        (typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:lang:'))) {
+      await handleLanguageInteraction(interaction);
+    } else if (typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:bugs:')) {
       await handleBugReportInteraction(interaction);
     } else if (typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:apply:')) {
       await handleApplicationInteraction(interaction, { audit: details => auditInteraction(interaction, details) });
@@ -471,6 +476,7 @@ const communityRetry = featureRetry(() => {
   void setupHealth();
   void setupCodes();
   void setupModeration();
+  void setupCommunityFeature('languages', 'Private language selector', provisionLanguages);
   if (!bannerCleanupFinished) void cleanOldBanners();
 });
 process.on('SIGINT', () => stop(0));
