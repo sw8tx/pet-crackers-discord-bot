@@ -17,12 +17,13 @@ const {
   normalizeApplicationNote, appendApplicationEvent, assertApplicationRecordBudget, assertApplicationDecisionBudget,
 } = require('./application-workflow.cjs');
 const {
-  APPLICATION_VERSION: VERSION, APPLICATION_IDS: IDS, APPLICATION_LIMITS: LIMITS,
+  APPLICATION_VERSION: VERSION, APPLICATION_PANEL_VERSION, APPLICATION_IDS: IDS, APPLICATION_LIMITS: LIMITS,
   APPLICATION_FIELDS: FIELDS, ROLE_NAMES, buildApplicationPanel, buildApplicationModal,
   buildApplicationSummary, buildApplicationStatus, buildApplicationHistory, privateIds, applicationHistoryIds,
 } = require('./application-content.cjs');
 
-const PANEL_IDS = [IDS.tester, IDS.creator, IDS.mine];
+const LEGACY_PANEL_IDS = [IDS.tester, IDS.creator, IDS.mine];
+const PANEL_IDS = [...LEGACY_PANEL_IDS, 'pc:support:area', 'pc:support:ingame', 'pc:support:ai'];
 const FORM_TTL = 15 * 60 * 1000;
 const READ = P.ViewChannel | P.ReadMessageHistory;
 const WRITE = P.SendMessages | P.AttachFiles;
@@ -165,7 +166,8 @@ function isAdmin(interaction, guild) {
 }
 function verifyPublic(interaction, state, botId) {
   if (interaction.guildId !== state.guildId || interaction.channelId !== state.channelId ||
-      interaction.message?.id !== state.messageId || !isOwnedMessage(interaction.message, botId, PANEL_IDS)) throw problem('FORM_INVALID');
+      interaction.message?.id !== state.messageId || !(isOwnedMessage(interaction.message, botId, PANEL_IDS) ||
+      isOwnedMessage(interaction.message, botId, LEGACY_PANEL_IDS))) throw problem('FORM_INVALID');
 }
 function verifyPrivate(interaction, record, botId) {
   if (interaction.guildId !== record.guildId || interaction.channelId !== record.channelId ||
@@ -545,7 +547,8 @@ async function provisionApplications(client, options = {}) {
         const themeContext = await loadLayout(client, dir);
         const emojiIds = await readEmojiIds(dir, themeContext.guild);
         const panel = await ensurePublicPanel(client, { dataDir: dir, feature: 'applications-panel', channelKey: 'support',
-          version: VERSION, payload: buildApplicationPanel({ emojiIds }), expectedIds: PANEL_IDS, now: options.now });
+          version: APPLICATION_PANEL_VERSION, payload: buildApplicationPanel({ emojiIds }), expectedIds: PANEL_IDS,
+          legacyExpectedIds: LEGACY_PANEL_IDS, now: options.now });
         Object.assign(result, panel, { status: 'pending' });
         await lock(dir + ':applications-state', async () => {
           const existing = await readJson(indexPath(dir), 4 * 1024 * 1024);
