@@ -67,6 +67,17 @@ async function bindSupportIndex(dir, guildId, channelId, messageId) {
       current = { schema: 1, version: SUPPORT_VERSION, guildId, channelId, messageId,
         categoryId: null, categoryAttempted: false, active: {}, latest: {}, forms: {},
         pendingReopens: {}, scanAfter: null, ticketCount: 0 };
+      // Bind the same verified message as the canonical public Support Desk
+      // before normal provisioning retries; never create another panel.
+      const panelFile = path.join(dir, 'support-desk-panel.json');
+      const oldPanel = await readJson(panelFile, 32768);
+      if (oldPanel && (oldPanel.schema !== 1 || oldPanel.guildId !== guildId || oldPanel.channelId !== channelId ||
+          (oldPanel.messageId !== null && !snowflake(oldPanel.messageId)))) throw problem('GUILD_BINDING_CONFLICT');
+      if (!oldPanel || oldPanel.messageId !== messageId) {
+        await writeJson(panelFile, { schema: 1, guildId, channelId, messageId,
+          nonce: crypto.randomBytes(12).toString('hex'), sendAttempted: true,
+          version: null, renderHash: null });
+      }
     } else {
       if (current.schema !== 1 || current.version !== SUPPORT_VERSION ||
           current.guildId !== guildId || current.channelId !== channelId ||
