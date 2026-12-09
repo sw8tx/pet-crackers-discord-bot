@@ -15,6 +15,7 @@ const { SUPPORT_VERSION: VERSION, SUPPORT_PANEL_VERSION, SUPPORT_IDS: IDS, SUPPO
   ticketIds, historyIds, buildSupportPanel, buildSupportModal, buildSupportAiModal, buildSupportActionModal, buildSupportTicket,
   buildSupportHistory, buildSupportHelp, buildSupportStatus } = require('./support-content.cjs');
 const { askSupportAi, sanitizedQuestion, reserveAiRequest, aiNotice } = require('./support-ai.cjs');
+const { getUserLocale } = require('./languages.cjs');
 
 const ORIGINAL_PANEL_IDS = [IDS.select, IDS.mine, IDS.help];
 const LEGACY_PANEL_IDS = [IDS.select, IDS.ingame, IDS.mine, IDS.help, IDS.ai];
@@ -635,7 +636,8 @@ async function submitAiForm(interaction, dir, id, options) {
   if (!reservation.release) return answer(interaction, aiNotice({ status: 'unavailable', code: reservation.code }));
   let result;
   try {
-    result = await askSupportAi(question, options);
+    const locale = await getUserLocale(interaction.guildId, interaction.user.id, options);
+    result = await askSupportAi(question, { ...options, locale });
     return answer(interaction, aiNotice(result));
   } finally { reservation.release(result); }
 }
@@ -668,7 +670,8 @@ async function handleSupportAiMention(message, options = {}) {
   if (!reservation.release) return false;
   let result;
   try {
-    result = await askSupportAi(question, options);
+    const locale = await getUserLocale(message.guildId, message.author.id, options);
+    result = await askSupportAi(question, { ...options, locale });
     if (result.code === 'AI_NOT_CONFIGURED') return false;
     // The channel may be closed or changed during the network call. Never
     // post into an unverified destination.
