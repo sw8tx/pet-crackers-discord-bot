@@ -469,7 +469,8 @@ test('explicit rescue publishes one real three-menu support panel after old post
   assert.equal(record.kind, 'team_helper');
   assert.equal(record.status, 'open', allText(submitForm));
   assert.equal((await rescueSupportPanel(env.client, options(env))).status, 'complete');
-  assert.equal(sends(env).length, before + 1, 'A verified completed send is never repeated.');
+  assert.equal(sends(env).filter(row => row.channelId === SOURCE_ID).length, before + 1,
+    'Private ticket summaries must not count as another public panel post.');
 });
 
 test('explicit rescue reuses an existing exact bot-owned support panel without posting', async t => {
