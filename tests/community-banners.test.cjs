@@ -32,7 +32,7 @@ const cases = [
   { name: 'Applications', build: buildApplicationPanel, asset: 'community-red-2/applications.webp',
     ids: [APPLICATION_IDS.tester, APPLICATION_IDS.creator, APPLICATION_IDS.mine], text: /private application channel/ },
   { name: 'Support Desk', build: buildSupportPanel, asset: 'community-red-2/support.webp',
-    ids: [SUPPORT_IDS.select, SUPPORT_IDS.mine, SUPPORT_IDS.help], text: /private support channel/ },
+    ids: [SUPPORT_IDS.select, SUPPORT_IDS.ingame, SUPPORT_IDS.ai, SUPPORT_IDS.mine, SUPPORT_IDS.help], text: /private ticket/ },
   { name: 'Suggestions', build: buildSuggestionPanel, asset: 'community-red-2/suggestions.webp',
     ids: [SUGGESTION_IDS.submit, SUGGESTION_IDS.mine, SUGGESTION_IDS.help], text: /Submissions and your name are public/ },
   { name: 'Giveaways', build: buildGiveawayPanel, asset: 'community-red-2/giveaways.webp',
