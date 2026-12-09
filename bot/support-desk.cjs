@@ -54,6 +54,8 @@ function validateState(state) {
       Object.keys(state.forms).length > 500 || Object.keys(state.pendingReopens).length > 500 ||
       !Number.isSafeInteger(state.ticketCount) || state.ticketCount < Object.keys(state.latest).length || state.ticketCount > 10000 ||
       (state.portalMessageId !== undefined && state.portalMessageId !== null && !snowflake(state.portalMessageId)) ||
+      (state.rescueMessageId !== undefined && state.rescueMessageId !== null && !snowflake(state.rescueMessageId)) ||
+      (state.rescuePreviousMessageId !== undefined && state.rescuePreviousMessageId !== null && !snowflake(state.rescuePreviousMessageId)) ||
       (state.scanAfter !== null && !nonce(state.scanAfter)) ||
       (state.migrationAfter !== undefined && state.migrationAfter !== null && !nonce(state.migrationAfter))) throw problem('STATE_INVALID');
   const active = new Set();
@@ -65,7 +67,7 @@ function validateState(state) {
   for (const [userId, form] of Object.entries(state.forms)) {
     if (!snowflake(userId) || !object(form) || form.userId !== userId || !nonce(form.nonce) || !Object.hasOwn(AREAS, form.kind) ||
         form.guildId !== state.guildId || form.channelId !== state.channelId ||
-        ![state.messageId, state.portalMessageId].includes(form.messageId) || !timestamp(form.expiresAt)) throw problem('STATE_INVALID');
+        ![state.messageId, state.portalMessageId, state.rescueMessageId, state.rescuePreviousMessageId].includes(form.messageId) || !timestamp(form.expiresAt)) throw problem('STATE_INVALID');
   }
   for (const [userId, intent] of Object.entries(state.pendingReopens)) {
     if (!snowflake(userId) || !object(intent) || !nonce(intent.nonce) || state.active[userId] !== intent.nonce ||
@@ -151,7 +153,9 @@ function publicSource(interaction, context) {
   const canonical = interaction.message?.id === context.state.messageId && panelOwned(interaction.message, context.botId);
   const combined = context.state.portalMessageId && interaction.message?.id === context.state.portalMessageId &&
     portalOwned(interaction.message, context.botId);
-  if (!canonical && !combined) throw problem('SUPPORT_FORM_INVALID');
+  const rescue = [context.state.rescueMessageId, context.state.rescuePreviousMessageId]
+    .some(id => id && interaction.message?.id === id && panelOwned(interaction.message, context.botId));
+  if (!canonical && !combined && !rescue) throw problem('SUPPORT_FORM_INVALID');
 }
 function privateSource(interaction, record, botId) {
   if (interaction.guildId !== record.guildId || interaction.channelId !== record.channelId || interaction.message?.id !== record.messageId ||
@@ -622,7 +626,7 @@ async function submitAiForm(interaction, dir, id, options) {
       const assertAccess = await authorizeTicket(interaction, context, record, false, true);
       assertAccess();
     } else if (form.channelId !== state.channelId ||
-        ![state.messageId, state.portalMessageId].includes(form.messageId)) {
+        ![state.messageId, state.portalMessageId, state.rescueMessageId, state.rescuePreviousMessageId].includes(form.messageId)) {
       throw problem('SUPPORT_FORM_EXPIRED');
     }
     delete state.aiForms[interaction.user.id];

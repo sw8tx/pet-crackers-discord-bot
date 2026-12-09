@@ -10,6 +10,7 @@ const {
   PermissionsBitField, PermissionFlagsBits: P, OverwriteType, ModalSubmitFields, createComponentBuilder,
 } = require('../bot/node_modules/discord.js');
 const { provisionSupportDesk, handleSupportInteraction } = require('../bot/support-desk.cjs');
+const { rescueSupportPanel } = require('../bot/support-panel-rescue.cjs');
 const { buildSupportPanel, buildSupportModal, buildSupportTicket, buildSupportHelp, SUPPORT_IDS: IDS,
   SUPPORT_AREAS: AREAS, SUPPORT_LIMITS: LIMITS, ticketIds } = require('../bot/support-content.cjs');
 const { SUPPORT_TICKET_UI_VERSION, SUPPORT_HISTORY_LIMIT, SUPPORT_RECORD_MAX_BYTES, appendSupportEvent } = require('../bot/support-workflow.cjs');
@@ -441,6 +442,59 @@ test('existing applications post exposes working Support/Ingame dropdowns withou
   assert.equal(record.kind, 'game_bug');
   assert.equal(record.status, 'open', allText(submitFromPortal));
   assert.equal(record.sourceMessageId, oldSupport);
+});
+
+test('explicit rescue publishes one real three-menu support panel after old post was deleted', async t => {
+  const env = await prepared(t);
+  const old = (await readState(env)).messageId;
+  env.guild.source.messages.cache.delete(old);
+  const before = sends(env).length;
+  const result = await rescueSupportPanel(env.client, options(env));
+  assert.equal(result.status, 'complete', JSON.stringify(result));
+  assert.equal(result.posted, true);
+  assert.ok(result.messageId && result.messageId !== old);
+  assert.equal(sends(env).length, before + 1);
+  const current = env.guild.source.messages.cache.get(result.messageId);
+  const menus = current.components.flatMap(part => part.components || []).filter(part => part.type === ComponentType.StringSelect);
+  assert.deepEqual(menus.map(part => part.placeholder), ['Support Options', 'Ingame Options', 'Join the Team']);
+  assert.equal((await readState(env)).rescueMessageId, current.id);
+  const click = interaction(env, IDS.team, { message: current, values: ['team_helper'],
+    isButton: () => false, isStringSelectMenu: () => true });
+  await handle(env, click);
+  assert.ok(click.calls.some(call => call.method === 'modal'), allText(click));
+  const form = (await readState(env)).forms[USER_ID];
+  const submitForm = submit(env, form.nonce, { message: current });
+  await handle(env, submitForm);
+  const record = await readRecord(env, form.nonce);
+  assert.equal(record.kind, 'team_helper');
+  assert.equal(record.status, 'open', allText(submitForm));
+  assert.equal((await rescueSupportPanel(env.client, options(env))).status, 'complete');
+  assert.equal(sends(env).filter(row => row.channelId === SOURCE_ID).length, before + 1,
+    'Private ticket summaries must not count as another public panel post.');
+});
+
+test('explicit rescue reuses an existing exact bot-owned support panel without posting', async t => {
+  const env = await prepared(t);
+  const before = sends(env).length;
+  const result = await rescueSupportPanel(env.client, options(env));
+  assert.equal(result.status, 'complete', JSON.stringify(result));
+  assert.equal(result.posted, false);
+  assert.equal(result.messageId, (await readState(env)).messageId);
+  assert.equal(sends(env).length, before);
+});
+
+test('explicit rescue reconciles a lost successful send response without a duplicate', async t => {
+  const env = await prepared(t);
+  const state = await readState(env);
+  env.guild.source.messages.cache.delete(state.messageId);
+  env.guild.losePanelResponseOnce = true;
+  const initial = await rescueSupportPanel(env.client, options(env));
+  assert.equal(initial.status, 'pending');
+  assert.equal(initial.posted, false);
+  const count = sends(env).length;
+  const recovered = await rescueSupportPanel(env.client, options(env));
+  assert.equal(recovered.status, 'complete', JSON.stringify(recovered));
+  assert.equal(sends(env).length, count);
 });
 
 test('native modal opens without network work and submission ACK precedes all Discord I/O', async t => {

@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "version": "pet-crackers-status-1",
+  "emojis": [
+    {
+      "name": "pc_discord_invite",
+      "file": "pc_discord_invite.webp",
+      "sha256": "7c3dc7c6699651b2fff6f646cdb4f3a32b217241c71705cce20dd04772fa6292",
+      "bytes": 14576
+    }
+  ]
+}
