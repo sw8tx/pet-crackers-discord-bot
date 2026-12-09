@@ -176,7 +176,7 @@ function buildMySuggestions(ideas = []) {
       + (idea.unavailable ? ' · Original message unavailable.' : url ? ' · [View suggestion](' + url + ')' : ' · Waiting to be posted.');
   });
   return message([text('## 📂 My Suggestions'), text(entries.length ? entries.join('\n\n')
-    : 'You have not submitted an idea yet. Choose **Submit Suggestion** to share one with the community.')], true);
+    : '💭 You have not submitted an idea yet. Choose **Submit Suggestion** to share one with the community.')], true);
 }
 function buildSuggestionStatus({ text: value, idea } = {}) {
   const url = idea && suggestionUrl(idea);
@@ -198,14 +198,14 @@ function buildSuggestionHistory({ ideas = [], emojiIds = {} } = {}) {
       + (url ? '\n[Open original suggestion](' + url + ')' : '');
   });
   return message([text('## ' + icon(emojiIds, 'pc_scroll', '📂') + ' My Suggestions'),
-    text(entries.length ? entries.join('\n\n') : 'You have not submitted an idea yet. Choose **Submit Suggestion** to share one with the community.'),
+    text(entries.length ? entries.join('\n\n') : '💭 You have not submitted an idea yet. Choose **Submit Suggestion** to share one with the community.'),
     text('-# Only you can see this browser. Use Previous and Next to browse all your saved ideas. Voting and team decisions stay on the original public card.')], true);
 }
 function buildSuggestionReviews({ idea, reviews = [], unavailable = false, emojiIds = {} } = {}) {
   if (reviews.length > 5) throw new TypeError('Invalid suggestion review page.');
   const heading = text('## ' + icon(emojiIds, 'pc_scroll', '📜') + ' Suggestion Review History');
   if (unavailable) return message([heading,
-    text('**Original suggestion unavailable.**\nIts removed content and review notes are not shown again here.')], true);
+    text('🚫 **Original suggestion unavailable.**\nIts removed content and review notes are not shown again here.')], true);
   if (!idea || !SUGGESTION_STATUSES[idea.status]) throw new TypeError('Invalid reviewed suggestion.');
   const entries = reviews.map(review => {
     if (!SUGGESTION_STATUSES[review.fromStatus] || !SUGGESTION_STATUSES[review.status] || !id(review.by)
