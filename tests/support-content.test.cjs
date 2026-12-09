@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { ComponentType, MessageFlags, createComponentBuilder } = require('../bot/node_modules/discord.js');
-const { buildSupportActionModal, buildSupportTicket, buildSupportHistory, historyIds, ticketIds, SUPPORT_IDS: IDS } = require('../bot/support-content.cjs');
+const { buildSupportPanel, buildSupportActionModal, buildSupportTicket, buildSupportHistory, historyIds, ticketIds, SUPPORT_IDS: IDS } = require('../bot/support-content.cjs');
 const { SUPPORT_HISTORY_LIMIT, SUPPORT_NOTE_LIMIT, newSupportWorkflow, appendSupportEvent } = require('../bot/support-workflow.cjs');
 const USER_ID = '300000000000000002';
 const ADMIN_ID = '300000000000000003';
@@ -79,4 +79,31 @@ test('history builders reject invalid page snapshots instead of serving a differ
   for (const change of [{ page: -1 }, { page: 1 }, { entryCount: 1 }, { entryCount: -1 }, { nonce: 'invalid' }, { createdAt: -1 }]) {
     assert.throws(() => buildSupportHistory(item, { ...view, ...change }));
   }
+});
+
+test('public Support Desk keeps all 16 detailed options, three dropdowns and friendly custom icons', () => {
+  const panel = buildSupportPanel({ emojiIds: {
+    pc_ticket: '900000000000000001', pc_chat: '900000000000000002',
+    pc_paw: '900000000000000003', pc_crown: '900000000000000004',
+    pc_shield: '900000000000000005',
+  } });
+  const result = inspect(panel);
+  const menus = result.controls.filter(component => component.type === ComponentType.StringSelect);
+  assert.deepEqual(menus.map(menu => menu.placeholder), ['Support Options', 'Ingame Options', 'Join the Team']);
+  assert.deepEqual(menus.map(menu => menu.options.length), [7, 4, 5]);
+  for (const phrase of ['General Support', 'Report Someone', 'Host a Giveaway', 'Giveaway Claim',
+    'Helper Application', 'Server Appeal', 'Partnership', 'Game-Breaking Bug',
+    'Tradeban Appeal', 'Blacklist Appeal', 'In-Game Help', 'Content Creator',
+    'Discord Moderator', 'Ingame Moderator', 'Helper', 'Game Tester']) {
+    assert.ok(result.text.includes(phrase), phrase);
+  }
+  assert.match(result.text, /<:pc_chat:900000000000000002>/);
+  assert.match(result.text, /<:pc_shield:900000000000000005>/);
+  assert.match(result.text, /<:pc_crown:900000000000000004>/);
+  assert.match(result.text, /private ticket/);
+  assert.ok(result.text.length > 1200, 'Descriptions stay informative rather than being shortened into vague labels.');
+  assert.ok(result.text.length < 4000, 'Discord V2 text budget is respected.');
+  assert.ok(result.controls.some(control => control.custom_id === IDS.ai));
+  assert.ok(result.controls.some(control => control.custom_id === IDS.mine));
+  assert.ok(result.controls.some(control => control.custom_id === IDS.help));
 });
