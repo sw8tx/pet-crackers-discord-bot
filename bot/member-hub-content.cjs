@@ -6,6 +6,7 @@ const {
 } = require('discord.js');
 const { icon, emoji, brandedPanelHeader } = require('./community-theme.cjs');
 const { buildLocalizedInfo, ui } = require('./localized-content.cjs');
+const { term } = require('./ui-terms.cjs');
 
 const HUB_VERSION = 'pet-crackers-member-hub-1';
 const HUB_IDS = Object.freeze({ roles: 'pc:member:roles', profile: 'pc:member:profile', guide: 'pc:member:guide',
@@ -55,15 +56,15 @@ function buildMemberHub({ channels = {}, emojiIds = {} } = {}) {
 function buildRolePicker({ nonce, selected = [], emojiIds = {}, locale = 'en' }) {
   if (!/^[a-f0-9]{24}$/.test(nonce)) throw new TypeError('Invalid member preferences nonce.');
   const menu = new StringSelectMenuBuilder().setCustomId(HUB_IDS.select + nonce)
-    .setPlaceholder('Choose your notification and platform roles').setMinValues(0).setMaxValues(SELECTABLE.length)
+    .setPlaceholder(term(locale, 'rolePicker')).setMinValues(0).setMaxValues(SELECTABLE.length)
     .addOptions(SELECTABLE.map(role => new StringSelectMenuOptionBuilder().setLabel(role.name).setValue(role.key)
       .setDescription(role.description).setEmoji(emoji(emojiIds, role.icon, role.fallback)).setDefault(selected.includes(role.key))));
   return message([
     text('## ' + icon(emojiIds, 'pc_sparkles', '✨') + ' ' + (locale === 'en' ? 'Make It Yours' : ui(locale, 'roles'))),
     text(locale === 'en' ? 'Select every role you want to keep. Unselected notification and platform roles will be removed. You can select none to opt out.\n\nThe team uses notification roles for relevant announcements; choosing **Playtest Ping** does not approve a tester application.'
-      : ui(locale, 'roles') + ': ' + ui(locale, 'more') + '\n\nPlaytest Ping does not approve a tester application.'),
+      : term(locale, 'roleHint')),
     new ActionRowBuilder().addComponents(menu),
-    text('-# This menu belongs to you and expires after 15 minutes. Open Choose Roles again to change your preferences later.'),
+    text('-# ' + (locale === 'en' ? 'This menu belongs to you and expires after 15 minutes. Open Choose Roles again to change your preferences later.' : term(locale, 'rolesExpire'))),
   ], true);
 }
 function buildMemberStatus(content, emojiIds = {}, title = 'Community Profile') {
@@ -94,7 +95,7 @@ function buildMemberProfile({ userId, progress = null, roles = null, rulesReadAt
   else {
     const filled = Math.floor(progress.levelProgressPercent / 10);
     const bar = '▰'.repeat(filled) + '▱'.repeat(10 - filled);
-    parts.push(text(`${i('pc_star', '⭐')} **Community Progress**\n**Level ${progress.level}** · **${number(progress.xp)} XP**\n${bar}\n`
+    parts.push(text(`${i('pc_star', '⭐')} **${locale === 'en' ? 'Community Progress' : term(locale, 'profileXp')}**\n**Level ${progress.level}** · **${number(progress.xp)} XP**\n${bar}\n`
       + (progress.nextLevel === null ? 'Maximum level reached — all seven level milestones earned.'
         : `${number(progress.xpToNextLevel)} XP until **Level ${progress.nextLevel}** · ${progress.levelProgressPercent}% of this level completed.`)),
     text(`${i('pc_trophy', '🏆')} **Earned milestone:** ${progress.earnedMilestone === null ? 'None yet' : `Level ${progress.earnedMilestone}`}\n`
@@ -113,10 +114,10 @@ function buildMemberProfile({ userId, progress = null, roles = null, rulesReadAt
       + (alwaysStatus || row.state === 'not-held' ? (row.state === 'held' ? ' · Held' : ' · Not currently held') : '')
       + (row.name !== spec.name ? ` (renamed from ${spec.name})` : row.changed ? ' (configuration changed)' : '');
   };
-  parts.push(text(`${i('pc_book', '📖')} **Community Badge & Rules**\n`
+  parts.push(text(`${i('pc_book', '📖')} **${locale === 'en' ? 'Community Badge & Rules' : term(locale, 'profileBadge')}**\n`
     + (roles === null ? 'Current badge status is unavailable.' : roleLine(byKey.get('member'), true))
     + '\n**Rules acknowledgement:** ' + (rulesReadAt === null ? 'Not marked as read yet.' : `<t:${Math.floor(rulesReadAt / 1000)}:D>`)));
-  if (roles === null) parts.push(text(`${i('pc_bell', '🔔')} **Current Community Roles**\nYour current roles could not be verified. Try again shortly.`));
+  if (roles === null) parts.push(text(`${i('pc_bell', '🔔')} **${locale === 'en' ? 'Current Community Roles' : term(locale, 'profileRoles')}**\nYour current roles could not be verified. Try again shortly.`));
   else {
     const group = (keys, empty) => {
       const current = keys.map(key => byKey.get(key)).filter(role => role.state !== 'not-held' || role.changed);
