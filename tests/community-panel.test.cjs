@@ -226,13 +226,13 @@ test('welcome panel serializes as real Components V2 without the banner, with th
   assert.ok(payload.components.every(component => component.type !== ComponentType.Container), 'The welcome message must have no card background or accent line.');
   assert.equal(Number(payload.flags) & MessageFlags.Ephemeral, 0);
   const buttons = components.filter(x => x.type === ComponentType.Button);
-  assert.deepEqual(buttons.map(x => x.custom_id).sort(), EXPECTED_TOPICS.map(x => CUSTOM_ID_PREFIX + x).sort());
+  assert.deepEqual(buttons.map(x => x.custom_id).sort(), [...EXPECTED_TOPICS.map(x => CUSTOM_ID_PREFIX + x), 'pc:lang:open'].sort());
   const section = components.find(x => x.type === ComponentType.Section);
   assert.equal(section.accessory.custom_id, CUSTOM_ID_PREFIX + 'visit_game');
   assert.equal(section.accessory.label, 'Visit Game');
   assert.notEqual(section.accessory.style, ButtonStyle.Link);
   assert.equal(section.accessory.url, undefined);
-  assert.deepEqual(components.filter(x => x.type === ComponentType.ActionRow).map(x => x.components.length), [3, 4]);
+  assert.deepEqual(components.filter(x => x.type === ComponentType.ActionRow).map(x => x.components.length), [3, 4, 1]);
   const gallery = components.find(x => x.type === ComponentType.MediaGallery);
   assert.equal(gallery, undefined);
   assert.match(textOf(payload), /Welcome to Pet Crackers/);
