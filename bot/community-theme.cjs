@@ -5,8 +5,9 @@ const { readJson, object, snowflake } = require('./community-core.cjs');
 const { MediaGalleryBuilder, MediaGalleryItemBuilder, SectionBuilder, TextDisplayBuilder, ThumbnailBuilder } = require('discord.js');
 const manifest = require('./emoji-manifest.json');
 const extraManifest = require('./emoji-expansion-manifest.json');
+const presenceManifest = require('./emoji-presence-manifest.json');
 const extraNames = new Set(extraManifest.emojis.map(item => item.name));
-const specs = new Map([...manifest.emojis, ...extraManifest.emojis].map(item => [item.name, item]));
+const specs = new Map([...manifest.emojis, ...extraManifest.emojis, ...presenceManifest.emojis].map(item => [item.name, item]));
 const BANNERS = Object.freeze({
   'member-hub': ['member-hub.webp', 'Pet Crackers Member Hub'],
   'support': ['support.webp', 'Pet Crackers Support Desk'],
@@ -59,6 +60,7 @@ async function readEmojiIds(dataDir, guild) {
   // cannot erase valid icon bindings from the other pack.
   for (const [filename, pack] of [
     ['emoji-import.json', manifest], ['emoji-import-extra.json', extraManifest],
+    ['emoji-import-presence.json', presenceManifest],
   ]) {
     let state;
     try { state = await readJson(path.join(dataDir, filename), 32768); }
@@ -104,7 +106,7 @@ function brandedHeader(title, description, assetName) {
     .addTextDisplayComponents(new TextDisplayBuilder().setContent(title), new TextDisplayBuilder().setContent(description))
     .setThumbnailAccessory(new ThumbnailBuilder()
       .setURL('https://raw.githubusercontent.com/sw8tx/pet-crackers-discord-bot/main/assets/emotes/' +
-        (assetName === 'pc_verified' ? 'pet-crackers-verified-1/' : extraNames.has(assetName) ? 'pet-crackers-icons-2/' : 'pet-crackers-icons-1/') + assetName + '.webp')
+        (assetName === 'pc_verified' ? 'pet-crackers-verified-1/' : assetName === 'pc_discord_invite' ? 'pet-crackers-status-1/' : extraNames.has(assetName) ? 'pet-crackers-icons-2/' : 'pet-crackers-icons-1/') + assetName + '.webp')
       .setDescription('Pet Crackers ' + assetName.slice(3).replaceAll('_', ' ') + ' icon'));
 }
 

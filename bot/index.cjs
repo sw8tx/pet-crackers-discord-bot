@@ -55,6 +55,8 @@ const { provisionCommunityPanel, handlePanelInteraction } = loadFeature('./commu
 const { provisionBugReports, handleBugReportInteraction } = loadFeature('./bug-reports.cjs');
 const { provisionApplications, handleApplicationInteraction } = loadFeature('./applications.cjs');
 const { repostSupportPortal } = loadFeature('./repost-support-portal.cjs');
+const { rescueSupportPanel } = loadFeature('./support-panel-rescue.cjs');
+const { startPresenceRotation, stopPresenceRotation } = loadFeature('./presence-rotation.cjs');
 const { provisionSuggestions, handleSuggestionInteraction } = loadFeature('./suggestions.cjs');
 const { provisionLeveling, handleXpMessage, handleLevelInteraction, initializeFreshXpAfterCloudMove } = loadFeature('./leveling.cjs');
 const { provisionMemberHub, handleMemberHubInteraction } = loadFeature('./member-hub.cjs');
@@ -162,11 +164,9 @@ async function setupCommunityFeature(key, label, provision) {
     job.status = 'retry';
   } finally { job.busy = false; }
 }
-const setupApplications = async () => {
-  await setupCommunityFeature('applications', 'Tester- und Creator-Bewerbungen', provisionApplications);
-  if (!migrationPending && !stopping && client.isReady())
-    await setupCommunityFeature('support-portal-repost', 'Neues Support- und Team-Panel', repostSupportPortal);
-};
+// The older application-panel repost is superseded by the explicitly
+// requested support-only recovery. Do not send competing public panels.
+const setupApplications = () => setupCommunityFeature('applications', 'Tester- und Creator-Bewerbungen', provisionApplications);
 const setupSuggestions = () => setupCommunityFeature('suggestions', 'Vorschlaege und Abstimmungen', provisionSuggestions);
 const setupLeveling = () => setupCommunityFeature('leveling', 'XP und Level-Rollen', provisionLevelingWithRecovery);
 const setupMemberHub = () => setupCommunityFeature('member-hub', 'Willkommen und Rollenwahl', provisionMemberHub);
@@ -174,6 +174,10 @@ const setupGameStats = () => setupCommunityFeature('game-stats', 'Roblox-Spielst
 const setupGiveaways = () => setupCommunityFeature('giveaways', 'Giveaway-System', provisionGiveaways);
 const setupGuard = () => setupCommunityFeature('server-guard', 'Honeypot und Server-Schutz', provisionServerGuard);
 const setupSupport = () => setupCommunityFeature('support-desk', 'Private Support-Tickets', provisionSupportDesk);
+const setupSupportAndRescue = async () => {
+  await setupSupport();
+  await setupCommunityFeature('support-panel-restoration', 'Support-Panel mit 3 Dropdowns', rescueSupportPanel);
+};
 const setupHealth = () => setupCommunityFeature('server-health', 'Server-Diagnose', provisionServerHealth);
 const setupCodes = () => setupCommunityFeature('game-codes', 'Spielcode-Verwaltung', provisionGameCodes);
 const setupModeration = () => setupCommunityFeature('moderation', 'Automatische Moderation und Purge', provisionModeration);
@@ -231,15 +235,17 @@ async function setupEmojis() {
   if (migrationPending || stopping || emojisBusy || emojisComplete || !client.isReady()) return;
   emojisBusy = true;
   try {
+    const presencePack = await trackWork(() => provisionEmojis(client, { pack: 'presence' }));
     const legacy = await trackWork(() => provisionEmojis(client));
     const extra = await trackWork(() => provisionEmojis(client, { pack: 'extra' }));
     const refresh = extra.status === 'complete'
       ? await trackWork(() => refreshVerifiedEmoji(client))
       : { status: 'pending', code: 'EMOJI_PACK_PENDING' };
-    emojisComplete = legacy.status === 'complete' && extra.status === 'complete' && refresh.status === 'complete';
-    log(emojisComplete ? 'Pet-Crackers-Emojis (35) bereit; altes Verified ersetzt.' :
-      'Emoji-Import wartet: ' + (legacy.status !== 'complete' ? legacy.code :
-        extra.status !== 'complete' ? extra.code : refresh.code));
+    emojisComplete = presencePack.status === 'complete' && legacy.status === 'complete' &&
+      extra.status === 'complete' && refresh.status === 'complete';
+    log(emojisComplete ? 'Pet-Crackers-Emojis (36) bereit, Discord Invite Icon installiert.' :
+      'Emoji-Import wartet: ' + (presencePack.status !== 'complete' ? presencePack.code :
+        legacy.status !== 'complete' ? legacy.code : extra.status !== 'complete' ? extra.code : refresh.code));
   } catch {
     log('Emoji-Import wird spaeter erneut versucht.');
   } finally {
@@ -298,6 +304,7 @@ function log(message) { console.log(`[${new Date().toISOString()}] ${message}`);
 function stop(code) {
   if (stopping) return;
   stopping = true;
+  stopPresenceRotation?.(client);
   clearInterval(watchdog);
   for (const timer of [layoutRetry, emojiRetry, rolesRetry, panelRetry, bugsRetry,
     applicationsRetry, suggestionsRetry, levelingRetry, communityRetry]) {
@@ -323,6 +330,7 @@ client.on(Events.ClientReady, readyClient => {
   if (stopping) return;
   online();
   report('bot-ready');
+  startPresenceRotation?.(client);
   log(`ONLINE: ${readyClient.user.tag} | Server: ${readyClient.guilds.cache.size}`);
   if (migrationPending) {
     log('MIGRATION_PENDING: Discord connected; community features await the existing server data.');
@@ -334,7 +342,7 @@ client.on(Events.ClientReady, readyClient => {
     const jobs = [
       setupPanel(), setupBugReports(), setupLevelRoles(), setupEmojis(),
       setupApplications(), setupSuggestions(), setupLeveling(), setupMemberHub(),
-      setupGameStats(), setupGiveaways(), setupGuard(), setupSupport(),
+      setupGameStats(), setupGiveaways(), setupGuard(), setupSupportAndRescue(),
       setupHealth(), setupCodes(), setupModeration(),
     ];
     // Let normal bound panels refresh first; then clean old/static cards.
@@ -459,7 +467,7 @@ const communityRetry = featureRetry(() => {
   void setupGameStats();
   void setupGiveaways();
   void setupGuard();
-  void setupSupport();
+  void setupSupportAndRescue();
   void setupHealth();
   void setupCodes();
   void setupModeration();
