@@ -1107,7 +1107,8 @@ test('owner-requested repost creates exactly one new three-menu portal and prese
   assert.equal(after, before + 1);
   assert.equal((await repostSupportPortal(env.client, options(env))).status, 'complete');
   assert.equal(env.guild.mutations.filter(row => row.method === 'send' && row.channelId === SOURCE_ID).length, after);
-  assert.equal((await run(env)).status, 'complete');
+  const followup = await run(env);
+  assert.equal(followup.status, 'complete', JSON.stringify(followup));
 });
 
 test('lost successful portal POST is recovered by saved nonce and not duplicated', async t => {
