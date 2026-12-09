@@ -72,7 +72,10 @@ async function repostSupportPortal(client, options = {}) {
       let receipt = await readJson(receiptPath(dir), 32768);
       if (receipt) validReceipt(receipt, guild.id, channel.id, botId);
       else {
-        if (panel.version !== APPLICATION_PANEL_VERSION) throw reject('LAYOUT_PENDING');
+        // The old application post is bound by both immutable IDs and current
+        // Discord ownership. Do not block an explicit repost merely because
+        // its older panel version did not finish its optional UI upgrade.
+        // The exact pre-existing message is verified below before POST.
         if (panel.messageId !== root.messageId) throw reject('GUILD_BINDING_CONFLICT');
         receipt = { schema: 1, request: REQUEST, guildId: guild.id, channelId: channel.id,
           botId, oldId: panel.messageId, newId: null,
@@ -148,6 +151,29 @@ async function repostSupportPortal(client, options = {}) {
           await writeJson(rootPath(dir), current);
         }
       });
+      // Support accepts this same second public message as a verified ticket
+      // source, without changing its original support message ID or records.
+      // Keep the new post even if the optional support index is not ready yet;
+      // normal provision retries reconcile the saved applications binding.
+      try {
+        await lock(dir + ':support-state', async () => {
+          const supportFile = path.join(dir, 'support-desk.json');
+          const support = await readJson(supportFile, 4 * 1024 * 1024);
+          if (!support) return;
+          if (support.schema !== 1 || support.guildId !== guild.id ||
+              support.channelId !== channel.id || !snowflake(support.messageId) ||
+              (support.portalMessageId && ![receipt.oldId, receipt.newId].includes(support.portalMessageId))) {
+            throw reject('GUILD_BINDING_CONFLICT');
+          }
+          if (support.portalMessageId !== receipt.newId) {
+            support.portalMessageId = receipt.newId;
+            await writeJson(supportFile, support);
+          }
+        });
+      } catch {
+        // Existing support records are never reset or discarded. Its normal
+        // provisioner can reconcile this binding on the next ready retry.
+      }
       receipt.done = true;
       await save();
       result.status = 'complete';
