@@ -196,10 +196,11 @@ function validatePanelState(state) {
   return state;
 }
 async function ensurePublicPanel(client, options) {
-  const { feature, channelKey, version, payload, expectedIds } = options;
+  const { feature, channelKey, version, payload, expectedIds, legacyExpectedIds } = options;
   if (typeof feature !== 'string' || !/^[a-z][a-z0-9-]{0,50}$/.test(feature) ||
       typeof version !== 'string' || !/^[a-z0-9-]{1,80}$/.test(version) || !object(payload)) throw problem('STATE_INVALID');
   expectedSet(expectedIds);
+  if (legacyExpectedIds !== undefined) expectedSet(legacyExpectedIds);
   const dir = dataDirectory(options);
   return lock(dir + ':public-panel:' + feature, async () => {
     const filename = path.join(dir, feature + '.json');
@@ -225,9 +226,22 @@ async function ensurePublicPanel(client, options) {
       }
       return current.channel;
     };
-    let message = state.messageId
-      ? await fetchOwnedMessage(channel, state.messageId, botId, expectedIds)
-      : await findOwnedMessage(channel, botId, expectedIds);
+    // A one-time documented panel layout change may alter the exact custom-ID
+    // set. Accept only the explicit previous bot-owned set for the same saved
+    // bound message; then edit it in place to the new set. Never adopt arbitrary
+    // controls or allow this migration to create duplicate panels.
+    let message;
+    if (state.messageId) {
+      try { message = await fetchOwnedMessage(channel, state.messageId, botId, expectedIds); }
+      catch (error) {
+        if (error.code !== 'MESSAGE_CONFLICT' || legacyExpectedIds === undefined) throw error;
+        message = await fetchOwnedMessage(channel, state.messageId, botId, legacyExpectedIds);
+      }
+    } else {
+      message = await findOwnedMessage(channel, botId, expectedIds);
+      if (!message && legacyExpectedIds !== undefined)
+        message = await findOwnedMessage(channel, botId, legacyExpectedIds);
+    }
     if (message && !state.messageId) {
       state.messageId = message.id;
       await save();
