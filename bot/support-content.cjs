@@ -185,7 +185,7 @@ function buildSupportAiModal(formNonce, locale = 'en') {
   return new ModalBuilder().setCustomId(SUPPORT_IDS.aiSend + formNonce)
     .setTitle('Pet Crackers · ' + ui(locale, 'ai'))
     .addLabelComponents(new LabelBuilder().setLabel(term(locale, 'question'))
-      .setDescription(term(locale, 'questionPrivacy'))
+      .setDescription(term(locale, 'questionPrivacy').length <= 100 ? term(locale, 'questionPrivacy') : 'Your question goes to Google Gemini and may be used to improve its products. Never share secrets.')
       .setTextInputComponent(new TextInputBuilder().setCustomId('question')
         .setStyle(TextInputStyle.Paragraph).setRequired(true).setMinLength(5)
         .setMaxLength(800).setPlaceholder('Example: How will Pet Crackers pets and rebirths work?')));
