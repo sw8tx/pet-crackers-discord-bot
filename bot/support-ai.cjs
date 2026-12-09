@@ -64,7 +64,7 @@ function reserveAiRequest(memberId, clock = Date.now()) {
 const MAX_ERROR_BYTES = 8192;
 const QUOTA_CODES = Object.freeze({
   credit_balance_exhausted: 'AI_CREDITS_EXHAUSTED',
-  insufficient_quota: 'AI_CREDITS_EXHAUSTED',
+  insufficient_quota: 'AI_BILLING_ISSUE',
   organization_spend_limit_exceeded: 'AI_ORGANIZATION_SPEND_LIMIT',
   project_spend_limit_exceeded: 'AI_PROJECT_SPEND_LIMIT',
   api_key_spend_limit_exceeded: 'AI_KEY_SPEND_LIMIT',
