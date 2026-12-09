@@ -389,6 +389,36 @@ test('one support panel is independent of the application panel, idempotent and 
   assert.equal((await run(env)).code, 'MESSAGE_UNAVAILABLE'); assert.equal(env.guild.mutations.length, before);
 });
 
+test('existing applications post exposes working Support/Ingame dropdowns without duplicate support panels', async t => {
+  const { buildApplicationPanel } = require('../bot/application-content.cjs');
+  const env = await prepared(t);
+  const oldSupport = (await readState(env)).messageId;
+  const combined = env.guild.source.addMessage(buildApplicationPanel());
+  const binding = { schema: 1, guildId: GUILD_ID, channelId: SOURCE_ID, messageId: combined.id };
+  await fs.writeFile(path.join(env.dataDir, 'applications.json'), JSON.stringify(binding));
+  await fs.writeFile(path.join(env.dataDir, 'applications-panel.json'), JSON.stringify(binding));
+  const result = await run(env);
+  assert.equal(result.status, 'complete');
+  const state = await readState(env);
+  assert.equal(state.portalMessageId, combined.id);
+  assert.equal(state.messageId, oldSupport, 'Canonical support record remains bound to its prior message.');
+  assert.equal(sends(env).filter(row => row.channelId === SOURCE_ID).length, 1, 'No duplicate support posts.');
+
+  const menu = interaction(env, IDS.ingame, { message: combined, values: ['game_bug'],
+    isButton: () => false, isStringSelectMenu: () => true });
+  await handle(env, menu);
+  const modal = menu.calls.find(row => row.method === 'modal');
+  assert.ok(modal, allText(menu));
+  const saved = await readState(env);
+  assert.equal(saved.forms[USER_ID].messageId, combined.id);
+  const submitFromPortal = submit(env, saved.forms[USER_ID].nonce, { message: combined });
+  await handle(env, submitFromPortal);
+  const record = await readRecord(env, saved.forms[USER_ID].nonce);
+  assert.equal(record.kind, 'game_bug');
+  assert.equal(record.status, 'open', allText(submitFromPortal));
+  assert.equal(record.sourceMessageId, oldSupport);
+});
+
 test('native modal opens without network work and submission ACK precedes all Discord I/O', async t => {
   const env = await prepared(t);
   env.guild.ioGuard = () => { throw new Error('No network is permitted before showModal'); };
