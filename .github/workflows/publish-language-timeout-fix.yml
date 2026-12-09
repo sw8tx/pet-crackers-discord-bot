@@ -1,0 +1,34 @@
+name: Publish language selector timeout fix
+on:
+  push:
+    branches:
+      - fix/language-selection-timeout-2026-12-09
+permissions:
+  contents: write
+concurrency:
+  group: publish-language-timeout-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  publish:
+    if: ${{ !contains(github.event.head_commit.message, '[language-timeout-release]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci --prefix bot --ignore-scripts --no-audit --no-fund
+      - run: npm run check
+      - run: npm test
+      - run: node scripts/build-release.cjs 2026.12.09.14
+      - run: npm run release:verify
+      - name: Commit verified language timeout release
+        run: |
+          git config user.name "pet-crackers-release-bot"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add bot/release-info.json releases/2026.12.09.14.json bootstrap.json latest.json
+          git commit -m "Publish language selector timeout fix 2026.12.09.14 [language-timeout-release]"
+          git push origin HEAD:fix/language-selection-timeout-2026-12-09
