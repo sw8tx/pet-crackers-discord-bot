@@ -6,7 +6,7 @@ const { icon, emoji, brandedPanelHeader } = require('./community-theme.cjs');
 const { SUPPORT_HISTORY_LIMIT, SUPPORT_NOTE_LIMIT, validateSupportWorkflow, lastSupportNote } = require('./support-workflow.cjs');
 
 const SUPPORT_VERSION = 'pet-crackers-support-1';
-const SUPPORT_PANEL_VERSION = 'pet-crackers-support-panel-3';
+const SUPPORT_PANEL_VERSION = 'pet-crackers-support-panel-4';
 const SUPPORT_IDS = Object.freeze({ select: 'pc:support:area', ingame: 'pc:support:ingame', team: 'pc:support:team', mine: 'pc:support:mine', help: 'pc:support:help', ai: 'pc:support:ai', aiTicket: 'pc:support:ai-ticket:', aiSend: 'pc:support:ai-send:',
   submit: 'pc:support:submit:', claim: 'pc:support:claim:', release: 'pc:support:release:', close: 'pc:support:close:', reopen: 'pc:support:reopen:',
   info: 'pc:support:info:', details: 'pc:support:details:', history: 'pc:support:history:', note: 'pc:support:note:',
