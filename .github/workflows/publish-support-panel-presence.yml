@@ -1,0 +1,38 @@
+name: Publish confirmed Support panel and rotating presence
+on:
+  push:
+    branches:
+      - fix/support-panel-send-presence-2026-12-09
+permissions:
+  contents: write
+concurrency:
+  group: support-panel-presence-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  publish:
+    if: ${{ !contains(github.event.head_commit.message, '[panel-presence-release]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: python3 -m pip install Pillow CairoSVG
+      - name: Render and hash 128px fluffy Discord invite emoji
+        run: python3 scripts/render_presence_icon.py
+      - run: npm ci --prefix bot --ignore-scripts --no-audit --no-fund
+      - run: npm run check
+      - run: npm test
+      - run: node scripts/build-release.cjs 2026.12.09.8
+      - run: npm run release:verify
+      - name: Commit immutable, source-matched release
+        run: |
+          git config user.name "pet-crackers-release-bot"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add assets/emotes/pet-crackers-status-1/pc_discord_invite.webp bot/emoji-presence-manifest.json
+          git add bot/release-info.json releases/2026.12.09.8.json bootstrap.json latest.json
+          git commit -m "Publish Support panel and presence rotation 2026.12.09.8 [panel-presence-release]"
+          git push origin HEAD:fix/support-panel-send-presence-2026-12-09
