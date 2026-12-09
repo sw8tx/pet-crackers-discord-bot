@@ -300,7 +300,7 @@ async function handlePanelInteraction(interaction, options = {}) {
     const emojiIds = guild ? await readEmojiIds(dataDir, guild) : {};
     const topic = interaction.customId.slice(CUSTOM_ID_PREFIX.length);
     const game = await getConfiguredGame(interaction.client, { dataDir });
-    const locale = await getUserLocale(interaction.guildId, interaction.user.id, { dataDir });
+    const locale = await getUserLocale(interaction.guildId, interaction.user?.id, { dataDir });
     const reply = { ...buildInfoReply(topic, { channels: layout.channelIds, emojiIds, gameUrl: game?.url, locale }) };
     // Visibility is fixed by deferReply. Edit flags can add V2 but cannot change Ephemeral.
     if (reply.flags !== undefined) {
