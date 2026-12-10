@@ -13,6 +13,7 @@ const GUILD = '123456789012345678';
 const DISCORD_A = '123456789012345679';
 const DISCORD_B = '123456789012345680';
 const ROLE = '123456789012345681';
+const LINK_ROLE = '123456789012345682';
 const USER = '987654321';
 const GAMEPASS = '90001';
 const UNIVERSE = '80001';
@@ -35,6 +36,7 @@ function fakeDiscord({ addDelay = null, permissions = new Set(), botCanManageRol
     [PermissionFlagsBits.KickMembers, 'KickMembers']]);
   const hasRolePermission = value => permissions.has(value) || permissions.has(permissionNames.get(value));
   const role = { id: ROLE, guild: { id: GUILD }, managed: false, permissions: { has: hasRolePermission } };
+  const linkedRole = { id: LINK_ROLE, guild: { id: GUILD }, managed: false, permissions: { has: () => false } };
   const me = { permissions: { has: value => value === PermissionFlagsBits.ManageRoles && botCanManageRoles }, roles: { highest: {
     comparePositionTo: target => target.id === ROLE && highEnough ? 1 : -1,
   } } };
@@ -47,7 +49,7 @@ function fakeDiscord({ addDelay = null, permissions = new Set(), botCanManageRol
     },
   };
   const guild = { id: GUILD,
-    roles: { fetch: async id => id === ROLE ? role : null },
+    roles: { fetch: async id => id === ROLE ? role : id === LINK_ROLE ? linkedRole : null },
     members: { fetchMe: async () => me, fetch: async options => options.user === DISCORD_A ? member : null },
   };
   return { held, role, guild, member, client: { guilds: { cache: new Map([[GUILD, guild]]) } } };
@@ -155,6 +157,51 @@ test('Roblox /link code creates the verified identity but requires a fresh VIP s
     body: JSON.stringify({userId: Number(USER),universeId:Number(UNIVERSE)}),
   });
   assert.equal(JSON.parse(read.body).linked, true);
+});
+
+test('optional existing Discord Linked role is granted after identity proof and removed on unlink', async t => {
+  const dir = tempDir(), discord = fakeDiscord();
+  const env = makeBridge({dir, discord, env: baseEnv(dir, {DISCORD_LINKED_ROLE_ID: LINK_ROLE})});
+  t.after(() => stop(env.bridge));
+  const link = fakeInteraction('link');
+  await env.bridge.handleInteraction(link);
+  const code = link.state.content.match(/\/link ([A-F0-9]{20})/)[1];
+  const claim = {
+    userId: Number(USER), username:'Sparkle', universeId:Number(UNIVERSE),
+    code, observedAt: Date.now(), eventId:'dd000000-0000-0000-0000-000000000001',
+  };
+  assert.equal((await post(env.bridge, {path:'/roblox/account-link',body:JSON.stringify(claim)})).status, 200);
+  await env.bridge._syncRole(DISCORD_A);
+  assert.equal(discord.held.has(LINK_ROLE), true);
+  assert.equal(discord.held.has(ROLE), false);
+  const unlink = fakeInteraction('unlink');
+  await env.bridge.handleInteraction(unlink);
+  assert.equal(discord.held.has(LINK_ROLE), false);
+});
+
+test('slash registration migrates the old username /link and retires only owned /verify', async t => {
+  const dir = tempDir(), discord = fakeDiscord();
+  const specs = [
+    {id:'link123',name:'link',type:1,description:'Link your Discord account to your Roblox account.',
+      options:[{name:'username',type:3}]},
+    {id:'verify123',name:'verify',type:1,description:'Verify Roblox account ownership with your one-time code.',
+      options:[{name:'code',type:3}]},
+    {id:'unlink123',name:'unlink',type:1,description:'Unlink your Roblox account and remove its VIP role.',options:[]},
+    {id:'other123',name:'another-command',type:1,description:'Unrelated',options:[]},
+  ];
+  const changes = [];
+  discord.guild.commands = {
+    fetch: async () => specs,
+    create: async spec => changes.push(['create',spec.name]),
+    edit: async (id,spec) => changes.push(['edit',id,spec.options.length]),
+    delete: async id => changes.push(['delete',id]),
+  };
+  discord.client.guilds.fetch = async id => id===GUILD?discord.guild:null;
+  const env = makeBridge({dir,discord,env:baseEnv(dir,{PORT:''})});
+  t.after(() => stop(env.bridge));
+  const status = await env.bridge.start();
+  assert.equal(status.httpEnabled,false);
+  assert.deepEqual(changes,[['edit','link123',0],['delete','verify123']]);
 });
 
 test('codes cannot be replayed after unlink and /verify only explains the new flow', async t => {
