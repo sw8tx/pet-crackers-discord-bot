@@ -125,11 +125,18 @@ test('real entrypoint sends bot-ready before any slow provisioning; new feature 
 test('entrypoint preserves standard intents, disabled blind REST retries and the requested status', () => {
   const env = harness();
   assert.deepEqual([...env.client.options.intents].sort((a, b) => a - b),
-    [GatewayIntentBits.Guilds, GatewayIntentBits.GuildExpressions, GatewayIntentBits.GuildMessages,
-      GatewayIntentBits.GuildMembers].sort((a, b) => a - b));
+    [GatewayIntentBits.Guilds, GatewayIntentBits.GuildExpressions, GatewayIntentBits.GuildMessages]
+      .sort((a, b) => a - b));
   assert.equal(env.client.options.rest.retries, 0);
   assert.equal(env.client.options.presence.status, 'online');
   assert.equal(env.client.options.presence.activities[0].state, '🐾 Playing Pet Crackers');
+});
+
+test('GuildMembers gateway intent is explicitly opt-in to avoid unconfigured 4014 disconnects', () => {
+  const enabled = harness({ environment: { PET_CRACKERS_VIP_MEMBERS_INTENT: 'enabled' } });
+  assert.ok([...enabled.client.options.intents].includes(GatewayIntentBits.GuildMembers));
+  const disabled = harness({ environment: { PET_CRACKERS_VIP_MEMBERS_INTENT: 'false' } });
+  assert.equal([...disabled.client.options.intents].includes(GatewayIntentBits.GuildMembers), false);
 });
 
 test('actual InteractionCreate dispatch routes every feature and slash command to exactly one correct handler', async () => {
@@ -409,8 +416,8 @@ test('pending migration logs into the real entrypoint with unchanged presence an
   const env = pendingHarness();
   assert.equal(env.trace.filter(item => item.event === 'login').length, 1);
   assert.deepEqual([...env.client.options.intents].sort((a, b) => a - b),
-    [GatewayIntentBits.Guilds, GatewayIntentBits.GuildExpressions, GatewayIntentBits.GuildMessages,
-      GatewayIntentBits.GuildMembers].sort((a, b) => a - b));
+    [GatewayIntentBits.Guilds, GatewayIntentBits.GuildExpressions, GatewayIntentBits.GuildMessages]
+      .sort((a, b) => a - b));
   assert.equal(env.client.options.rest.retries, 0);
   assert.equal(env.client.options.presence.activities[0].state, '🐾 Playing Pet Crackers');
   assert.equal(env.client.options.presence.status, 'online');
