@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { Readable } = require('node:stream');
 const { PermissionFlagsBits } = require('../bot/node_modules/discord.js');
-const { createRobloxVipBridge, openVipDatabase } = require('../bot/roblox-vip.cjs');
+const { createRobloxVipBridge, openVipDatabase, loadConfig } = require('../bot/roblox-vip.cjs');
 
 const GUILD = '123456789012345678';
 const DISCORD_A = '123456789012345679';
@@ -101,6 +101,28 @@ function fakeHttpRequest({ body, secret = SECRET, proto = 'https', host = 'vip.e
 }
 async function post(bridge, opts) { const call = fakeHttpRequest(opts); await bridge._handleHttp(call.req, call.res); return call.state; }
 async function stop(bridge) { await bridge.stop(); }
+
+test('finds only the saved validated guild when DISCORD_GUILD_ID is absent', () => {
+  const dir = tempDir();
+  const filename = path.join(dir, 'server-layout.json');
+  fs.writeFileSync(filename, JSON.stringify({ schema: 1, guildId: GUILD,
+    categoryIds: {}, channelIds: {}, completedVersion: null }));
+  assert.equal(loadConfig(baseEnv(dir, { DISCORD_GUILD_ID: '' })).guildId, GUILD);
+  assert.equal(loadConfig(baseEnv(dir, { DISCORD_GUILD_ID: 'not-an-id' })).guildId, null);
+  fs.writeFileSync(filename, JSON.stringify({ schema: 1, guildId: GUILD,
+    categoryIds: {}, channelIds: {}, completedVersion: 'corrupted' }));
+  assert.equal(loadConfig(baseEnv(dir, { DISCORD_GUILD_ID: '' })).guildId, null);
+  assert.equal(loadConfig(baseEnv(dir, { DISCORD_GUILD_ID: '', PET_CRACKERS_MIGRATION_MODE: 'pending' })).guildId, null);
+});
+
+test('link refuses to issue a one-time code until Open Cloud verification is configured', async t => {
+  const env = makeBridge({ env: baseEnv(tempDir(), { ROBLOX_OPEN_CLOUD_API_KEY: '' }) });
+  t.after(() => stop(env.bridge));
+  const interaction = fakeInteraction('link');
+  await env.bridge.handleInteraction(interaction);
+  assert.match(interaction.state.content, /not activated yet/);
+  assert.equal(env.bridge._database().prepare('SELECT count(*) n FROM link_codes').get().n, 0);
+});
 
 test('links a Roblox account only after Open Cloud bio proof and restores VIP role', async t => {
   const env = makeBridge(); t.after(() => stop(env.bridge));
