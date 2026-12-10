@@ -6,7 +6,7 @@ This feature is integrated into the existing bot client. It creates no second bo
 
 1. Use the existing VIP role and its uploaded crown icon. Set its ID as `VIP_ROLE_ID`; the bot does not create or rename roles.
 2. The existing bot needs **Manage Roles**, and its highest role must sit above the VIP role. Keep the VIP role free of Administrator, Manage Roles, Manage Server, Manage Channels, Ban Members, and Kick Members permissions; the bot refuses to grant a role with those dangerous permissions.
-3. Enable **Server Members Intent** in the existing bot's Developer Portal settings. This lets the bot restore the role when a verified member rejoins.
+3. **Server Members Intent is optional for initial linking, purchases and role changes.** If you want immediate role restoration when a member rejoins, first enable **Server Members Intent** in the Discord Developer Portal, *then* set `PET_CRACKERS_VIP_MEMBERS_INTENT=enabled` in Railway. Do not set it first: Discord disconnects bots requesting an unapproved privileged intent (4014). Without it, linked users regain VIP when their next confirmed Roblox event arrives.
 4. Configure the existing bot's variables. Keep the current bot token in the existing credential store; never put it in this repository or the Roblox place.
 
 ## Environment variables
@@ -14,17 +14,18 @@ This feature is integrated into the existing bot client. It creates no second bo
 | Variable | Purpose |
 | --- | --- |
 | `DISCORD_BOT_TOKEN` | Existing bot token, supplied by the existing runtime. |
-| `DISCORD_GUILD_ID` | One Discord server where the existing VIP role and link commands are used. |
-| `VIP_ROLE_ID` | ID of the existing crown VIP role. |
+| `DISCORD_GUILD_ID` | One Discord server where the existing VIP role and link commands are used. If unset, `/link`, `/verify` and `/unlink` use only the bot's *validated saved* `server-layout.json` guild binding; explicit invalid IDs fail closed. Set this ID explicitly for reliable configuration. |
+| `VIP_ROLE_ID` | ID of the existing crown VIP role; grants/removals remain disabled until set. |
 | `VIP_GAMEPASS_ID` | Actual Roblox VIP game-pass ID, not a developer-product ID. |
 | `ROBLOX_UNIVERSE_ID` | Roblox experience universe ID. |
 | `ROBLOX_SYNC_SECRET` | Random secret of at least 32 characters, shared with the Roblox Experience Secret. |
-| `ROBLOX_OPEN_CLOUD_API_KEY` | Roblox Open Cloud API key used only to read a user's visible profile bio during `/verify`. Store it in the runtime secret manager; never commit it. Grant the key the minimum read permission required for `GET /cloud/v2/users/{user_id}`. |
+| `ROBLOX_OPEN_CLOUD_API_KEY` | Roblox Open Cloud API key used only to read a user's visible profile bio during `/verify`. Store it in the runtime secret manager; never commit it. Grant the key the minimum read permission required for `GET /cloud/v2/users/{user_id}`. Until this key exists, `/link` privately reports that setup is pending and never issues an unusable code. |
+| `PET_CRACKERS_VIP_MEMBERS_INTENT` | Optional: set exactly `enabled` **only after** enabling Server Members Intent for this bot in the Discord Developer Portal; otherwise leave unset for safe gateway login. |
 | `VIP_SYNC_PUBLIC_URL` | Public HTTPS endpoint, exactly `https://<Railway-domain>/roblox/vip-sync`. |
 | `PORT` | Existing Railway service port for the bot's HTTP bridge. Railway terminates public TLS; the endpoint accepts only HTTPS-forwarded requests for the configured host. |
 | `PET_CRACKERS_DATA_DIR` | Existing persistent directory; on Railway mount the volume at `/data` and set this to `/data`. SQLite uses `roblox-vip.sqlite` there. |
 
-Do not redeploy or restart the production service until its configuration, bot role position, and HTTP domain are reviewed. This change only prepares source and tests; it does not deploy to Railway.
+The code can be published with missing VIP configuration without granting roles or exposing an HTTP bridge. However, the commands cannot verify accounts until the Open Cloud key is set, and no role is assigned without `VIP_ROLE_ID` plus a confirmed Roblox server observation. Review the bot role position and public HTTPS domain before enabling the live bridge.
 
 ## Roblox Studio setup
 
