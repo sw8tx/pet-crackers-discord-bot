@@ -1,62 +1,87 @@
-# Pet Crackers Roblox VIP ↔ Discord
+# Pet Crackers · Roblox chat code ↔ Discord linking
 
-This feature is integrated into the existing bot client. It creates no second bot and uses the existing persistent data directory. The bot assigns the existing VIP role only after the player proves Roblox account ownership and a Roblox game server confirms permanent game-pass ownership.
+## What members do
 
-## Discord setup
+1. In the **Pet Crackers Discord server**, run **`/link`** (no username and no profile-bio editing).
+2. A private Discord response displays a **20-character one-time code**, valid for 15 minutes.
+3. Join the **published Pet Crackers Roblox game**, open the native Roblox chat, and type `/link CODE`.
+4. The Roblox **server** receives the chat command and securely POSTs the code and the real `TextSource.UserId` to the bot. Neither the client nor an arbitrary game RemoteEvent can assert a Discord identity or VIP status.
+5. The bot consumes the code atomically, saves the verified Roblox ↔ Discord account pair, and queues role reconciliation.
+6. The Roblox server separately performs a fresh purchased Gamepass ownership check. Only a **confirmed VIP event** may grant the configured VIP Discord role. A later confirmed revocation removes it.
+7. Members can use **`/unlink`** in Discord to remove the link and queue role removal.
 
-1. Use the existing VIP role and its uploaded crown icon. Set its ID as `VIP_ROLE_ID`; the bot does not create or rename roles.
-2. The existing bot needs **Manage Roles**, and its highest role must sit above the VIP role. Keep the VIP role free of Administrator, Manage Roles, Manage Server, Manage Channels, Ban Members, and Kick Members permissions; the bot refuses to grant a role with those dangerous permissions.
-3. **Server Members Intent is optional for initial linking, purchases and role changes.** If you want immediate role restoration when a member rejoins, first enable **Server Members Intent** in the Discord Developer Portal, *then* set `PET_CRACKERS_VIP_MEMBERS_INTENT=enabled` in Railway. Do not set it first: Discord disconnects bots requesting an unapproved privileged intent (4014). Without it, linked users regain VIP when their next confirmed Roblox event arrives.
-4. Configure the existing bot's variables. Keep the current bot token in the existing credential store; never put it in this repository or the Roblox place.
+Roblox's `TextChatCommand` intercepts `/link CODE` before it is sent as a public chat message. For users unable to access chat, the **profile panel in the top-right** provides a code field that sends **only** the code through a server-side RemoteEvent: the server still derives the authenticated `Player.UserId` and verifies the code with the bot.
 
-## Environment variables
+**Bio-based Discord `/verify` has been retired**; pending legacy bio codes do not authorize the new flow. Existing verified links remain stored. Do not delete the bot's `/data/roblox-vip.sqlite` database.
 
-| Variable | Purpose |
+## Files and where they go in Roblox Studio
+
+| GitHub source | Roblox Studio destination |
 | --- | --- |
-| `DISCORD_BOT_TOKEN` | Existing bot token, supplied by the existing runtime. |
-| `DISCORD_GUILD_ID` | One Discord server where the existing VIP role and link commands are used. If unset, `/link`, `/verify` and `/unlink` use only the bot's *validated saved* `server-layout.json` guild binding; explicit invalid IDs fail closed. Set this ID explicitly for reliable configuration. |
-| `VIP_ROLE_ID` | ID of the existing crown VIP role; grants/removals remain disabled until set. |
-| `VIP_GAMEPASS_ID` | Actual Roblox VIP game-pass ID, not a developer-product ID. |
-| `ROBLOX_UNIVERSE_ID` | Roblox experience universe ID. |
-| `ROBLOX_SYNC_SECRET` | Random secret of at least 32 characters, shared with the Roblox Experience Secret. |
-| `ROBLOX_OPEN_CLOUD_API_KEY` | Roblox Open Cloud API key used only to read a user's visible profile bio during `/verify`. Store it in the runtime secret manager; never commit it. Grant the key the minimum read permission required for `GET /cloud/v2/users/{user_id}`. Until this key exists, `/link` privately reports that setup is pending and never issues an unusable code. |
-| `PET_CRACKERS_VIP_MEMBERS_INTENT` | Optional: set exactly `enabled` **only after** enabling Server Members Intent for this bot in the Discord Developer Portal; otherwise leave unset for safe gateway login. |
-| `VIP_SYNC_PUBLIC_URL` | Public HTTPS endpoint, exactly `https://<Railway-domain>/roblox/vip-sync`. |
-| `PORT` | Existing Railway service port for the bot's HTTP bridge. Railway terminates public TLS; the endpoint accepts only HTTPS-forwarded requests for the configured host. |
-| `PET_CRACKERS_DATA_DIR` | Existing persistent directory; on Railway mount the volume at `/data` and set this to `/data`. SQLite uses `roblox-vip.sqlite` there. |
+| `roblox/VIPPlayers.server.lua` | Replace **the one existing** `ServerScriptService > VIPPlayers` **Script**. Never run two VIP scripts. |
+| `roblox/StarterPlayerScripts/PetCrackersProfile.client.lua` | Create a **LocalScript** at `StarterPlayer > StarterPlayerScripts > PetCrackersProfile`. |
 
-The code can be published with missing VIP configuration without granting roles or exposing an HTTP bridge. However, the commands cannot verify accounts until the Open Cloud key is set, and no role is assigned without `VIP_ROLE_ID` plus a confirmed Roblox server observation. Review the bot role position and public HTTPS domain before enabling the live bridge.
+The server script creates the `TextChatService > PetCrackersLinkCommand` with `PrimaryAlias = /link` automatically. Do not create a second conflicting TextChatCommand with the same alias. The script also creates the necessary `ReplicatedStorage > PetCrackersAccountLink` folder and two RemoteEvents (SubmitCode/Feedback). RemoteEvents do **not** set VIP status: code submission is only an account-ownership request.
 
-## Roblox Studio setup
+The profile icon uses the player's Roblox headshot and opens a lightweight top-right panel showing **General Information** (username, Roblox ID, VIP status, Discord link status, standard game mode). **Custom Modes** says "Coming soon" and does not invent an unfinished gameplay system. Attributes `SPARKLE_IsVIP`, `SPARKLE_VIPSource` and `SPARKLE_DiscordLinked` are written only by the server.
 
-Replace the existing `ServerScriptService.VIPPlayers` script with the supplied `VIPPlayers.server.lua` reference (do not run two VIP scripts). Set:
+### Roblox server configuration
 
-- `VIP_GAMEPASS_ID` to the pass ID.
-- `DISCORD_SYNC_URL` to the configured endpoint URL.
-- Create the Roblox Experience Secret `VIP_DISCORD_BRIDGE_KEY` with the exact same value as `ROBLOX_SYNC_SECRET`.
-- Enable HTTP Requests for the experience and allowlist only the bot's Railway host.
+At the top of `ServerScriptService.VIPPlayers` check:
 
-The server checks `MarketplaceService:GetPassOwnershipAsync(player, passId).Owned`, so an active free trial is not treated as a paid VIP purchase. It sends `source`, `gamepassId`, `universeId`, an increasing observation timestamp and a unique event ID. It preserves the three allowlisted IDs already present in the saved Studio script: `7383597684`, `2004690946`, and `5806237807`. Until the pass, URL and secret are configured, network sync stays disabled and existing game behavior remains available.
-
-## Player flow
-
-1. Run `/link username` in the configured Discord server.
-2. Add the private one-time code to the Roblox profile bio.
-3. Run `/verify code` within 15 minutes. The bot resolves the exact Roblox username, then uses the authenticated Roblox Open Cloud `GET /cloud/v2/users/{user_id}` endpoint to check the visible `about` bio before it consumes the code and stores the unique account pair. Configure `ROBLOX_OPEN_CLOUD_API_KEY` before enabling `/verify`.
-4. Roblox profile visibility settings can hide the bio from this API. If `about` is absent or does not contain the code, verification fails safely: no account link is created and the one-time code remains available until it expires. The bot does not fall back to an unauthenticated legacy endpoint or bypass Roblox privacy settings. Make the bio visible and retry, or use another official ownership proof flow.
-5. Remove the code from the profile bio after verification.
-6. `/unlink` removes the link and queues removal of the VIP role. If Discord is temporarily unavailable, the persistent role outbox retries; the unlinked Roblox account cannot re-grant the role.
-
-The Roblox endpoint requires HTTPS at the Railway edge, exact configured host, JSON with a strict schema, matching `x-api-key`, bounded request size, rate limits and recent monotonically increasing observations. Duplicate event IDs are idempotent. Stale or out-of-order status messages cannot revert newer VIP state. It records link verification, VIP observations, event receipts and pending role reconciliation in SQLite transactions with unique constraints.
-
-## Verification
-
-Run the bot source checks and repository tests from the repository root:
-
-```powershell
-npm run check
-npm test
+```lua
+local VIP_GAMEPASS_ID = 2117065315
+local DISCORD_SYNC_URL = "https://pet-crackers-production.up.railway.app/roblox/vip-sync"
+local DISCORD_SECRET_NAME = "VIP_DISCORD_BRIDGE_KEY"
+local RECHECK_SECONDS = 300
 ```
 
-The tests use temporary databases and fake Discord/Roblox clients. They do not connect to a real Discord server, change a real role, or deploy the Railway service. A live test still needs the actual pass ID, server/role IDs, HTTP host and matching secrets.
+The existing allowlist remains `7383597684`, `2004690946`, and `5806237807`.
 
+In **Roblox Creator Dashboard → Pet Crackers → Secrets**, the experience secret named `VIP_DISCORD_BRIDGE_KEY` must have the **same value** as the Railway environment variable `ROBLOX_SYNC_SECRET`. Do not add a secret to Roblox code, GitHub, screenshots, chat or the client. Allowlist the single Railway domain `pet-crackers-production.up.railway.app`.
+
+In Studio **File → Experience Settings → Security**, enable **Allow HTTP Requests**. Use **TextChatService** for in-game text chat. The script uses `TextChatCommand.Triggered` (not `Player.Chatted` or unfiltered general chat). Code submissions aren't broadcast to other players.
+
+**Local Playtest vs live server:** Experience Secrets are normally unavailable in the ordinary local Studio Playtest; a "secret not found" message there does not prove that the published experience is broken. Use a published private test server with real secrets for end-to-end testing or configure Roblox Local Secrets separately for isolated testing. Merely saving a Studio place doesn't publish it. You must manually publish both scripts into the Roblox experience.
+
+## Discord and Railway configuration
+
+In Railway, the existing service `pet-crackers` already contains the bot process. Keep that service and its persistent `/data` volume. Do not start a second Discord client or delete existing data.
+
+| Variable | Value or purpose |
+| --- | --- |
+| `DISCORD_BOT_TOKEN` | Existing secret token (never show or change unnecessarily). |
+| `DISCORD_GUILD_ID` | Exact Pet Crackers Discord server ID. |
+| `VIP_ROLE_ID` | Existing crown VIP role, `1580658079182364825`. |
+| `DISCORD_LINKED_ROLE_ID` | **Optional:** ID of an existing, unprivileged "🔗 Discord Linked" role. The bot never creates it. If unset, the member still gets the in-game Linked badge and the verified link; no additional Discord role is added. |
+| `VIP_GAMEPASS_ID` | `2117065315`. |
+| `ROBLOX_UNIVERSE_ID` | `10780508953`. |
+| `ROBLOX_SYNC_SECRET` | Shared random secret, at least 32 characters. Must equal Roblox `VIP_DISCORD_BRIDGE_KEY`. Never share its value. |
+| `VIP_SYNC_PUBLIC_URL` | `https://pet-crackers-production.up.railway.app/roblox/vip-sync`. The bridge derives `/roblox/account-link` and `/roblox/link-status` on this same host. |
+| `PORT` | `3000` for the Railway HTTPS domain mapping. |
+| `PET_CRACKERS_DATA_DIR` | `/data` on Railway. |
+| `PET_CRACKERS_VIP_MEMBERS_INTENT` | Optional `enabled`, **only after** enabling Server Members Intent in the Discord Developer Portal. |
+
+The old `ROBLOX_OPEN_CLOUD_API_KEY` is **not required** for chat-code linking. It was used by the retired profile-bio `/verify` and can be removed from Railway later by the owner after confirming nothing else uses it.
+
+The bot must have **Manage Roles** and its highest role must be **above** the existing VIP role and any optional Linked role. Both member roles must not have administrator, moderation or role-management permissions. The bot preserves existing role IDs and never invents or creates a new role.
+
+### Private HTTP routes
+
+All three require HTTPS from Railway, exact configured host, JSON, the same `x-api-key` server secret, size limits and per-user rate limiting:
+
+- `POST /roblox/vip-sync`: existing separate trusted gamepass/allowlist status observations (with replay and timestamp checks).
+- `POST /roblox/account-link`: consumes one-time Discord code, maps **actual Roblox server UserId** to Discord, with event-ID idempotence.
+- `POST /roblox/link-status`: returns only a Boolean link state for the authenticated Roblox server's private profile HUD.
+
+A code **does not grant VIP**. The account-link transaction discards any older VIP observation for that Roblox account; a fresh server ownership check must arrive before VIP is granted.
+
+## Verification and release
+
+- `npm run check` and `npm test` verify JavaScript code.
+- Confirm in Discord that `/link` shows **no username option** and `/verify` is removed; that old command is updated/deleted only when it matches the bot's known previous command definitions.
+- Test wrong, expired, repeated and stolen codes, mismatched Universe IDs, already-linked accounts, `/unlink` and server-confirmed VIP removal.
+- Test the top-right profile on both desktop and mobile in a **published** game server; confirm that a private chat command does not display the code to bystanders.
+- Test the optional "Discord Linked" role only if the existing role ID is configured.
+
+This source branch is for review. **No Roblox place publish, GitHub merge or Railway deployment should happen without an explicit request.**
