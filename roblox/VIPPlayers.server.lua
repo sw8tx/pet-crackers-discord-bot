@@ -243,8 +243,13 @@ local function submitLinkForPlayer(player, value)
                 scheduleCheck(player)
             end
         else
-            notify(player, reason == "SETUP" or reason == "SECRET" and "SETUP" or
-                reason == "RATE_LIMITED" and "RATE_LIMITED" or "LINK_FAILED")
+            if reason == "SETUP" or reason == "SECRET" then
+                notify(player, "SETUP")
+            elseif reason == "RATE_LIMITED" then
+                notify(player, "RATE_LIMITED")
+            else
+                notify(player, "LINK_FAILED")
+            end
         end
         linkBusy[userId] = nil
     end)
