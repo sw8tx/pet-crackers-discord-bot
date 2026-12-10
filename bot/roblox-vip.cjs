@@ -258,14 +258,14 @@ function createRobloxVipBridge(client, options = {}) {
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     if (!config.syncEnabled) throw safeError('VIP_SETUP_PENDING');
     const { code } = issueChatCode(database(), interaction.user.id, now(), randomBytes);
-    await interaction.editReply({ content:
-      '🔗 **Pet Crackers · Connect Roblox**\\n\\n' +
-      'Join the published Pet Crackers game and enter this in the **Roblox chat**:\\n' +
-      '\\`/link ' + code + '\\`\\n\\n' +
-      '⏳ This one-time code expires in **15 minutes**. Roblox confirms your account on its server. ' +
-      'No Roblox profile bio, username input, or Discord \`/verify\` is needed.\\n' +
-      '🔒 Your code is private here. The Roblox chat command does not broadcast it to other players.'
-    });
+    await interaction.editReply({ content: [
+      '🔗 **Pet Crackers · Connect Roblox**',
+      'Join the published Pet Crackers game and type this in the **Roblox chat**:',
+      '**/link ' + code + '**',
+      '⏳ This one-time code expires in **15 minutes**. Roblox verifies your identity on its server.',
+      'No Roblox profile bio, username input, or Discord /verify is needed.',
+      '🔒 Your code stays private here. The Roblox chat command does not broadcast it to other players.',
+    ].join('\n\n') });
   }
 
   async function unlink(interaction) {
