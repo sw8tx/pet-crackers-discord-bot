@@ -41,10 +41,11 @@ function loadConfig(env = process.env) {
   const endpointValid = endpoint?.protocol === 'https:' && endpoint.pathname === '/roblox/vip-sync' &&
     endpoint.search === '' && endpoint.hash === '';
   const secret = typeof env.ROBLOX_SYNC_SECRET === 'string' ? env.ROBLOX_SYNC_SECRET : '';
+  const openCloudApiKey = typeof env.ROBLOX_OPEN_CLOUD_API_KEY === 'string' ? env.ROBLOX_OPEN_CLOUD_API_KEY.trim() : '';
   const syncEnabled = Boolean(guildId && vipRoleId && gamePassId && universeId && secret.length >= 32 &&
     endpointValid && Number.isInteger(port) && port > 0 && port <= 65535);
   return Object.freeze({ guildId, vipRoleId, gamePassId, universeId, endpoint: endpointValid ? endpoint : null,
-    secret, port: Number.isInteger(port) ? port : 0, syncEnabled,
+    secret, openCloudApiKey, port: Number.isInteger(port) ? port : 0, syncEnabled,
     dataDir: dataDirectory({ dataDir: env.PET_CRACKERS_DATA_DIR || undefined }) });
 }
 
@@ -187,13 +188,13 @@ function createRobloxVipBridge(client, options = {}) {
     return current.finally(() => { if (locks.get(key) === current) locks.delete(key); });
   }
 
-  async function robloxJson(url, body) {
+  async function robloxJson(url, body, extraHeaders = {}) {
     if (typeof fetchImpl !== 'function') throw safeError('ROBLOX_API_UNAVAILABLE');
     let response;
     try {
       response = await fetchImpl(url, {
         method: body ? 'POST' : 'GET',
-        headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' },
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'Cache-Control': 'no-cache', ...extraHeaders },
         ...(body ? { body: JSON.stringify(body) } : {}),
         signal: AbortSignal.timeout(8000),
       });
@@ -277,8 +278,12 @@ function createRobloxVipBridge(client, options = {}) {
     const conn = database();
     const candidate = conn.prepare('SELECT * FROM link_codes WHERE discord_user_id=? AND code_hash=?').get(discordId, CODE_HASH(code));
     if (!candidate || candidate.used_at !== null || candidate.expires_at <= now()) throw safeError('CODE_INVALID');
-    const profile = await robloxJson(`https://users.roblox.com/v1/users/${encodeURIComponent(candidate.roblox_user_id)}`);
-    if (!profile || String(profile.id) !== candidate.roblox_user_id || typeof profile.description !== 'string' || !profile.description.includes(code)) {
+    if (!config.openCloudApiKey) throw safeError('ROBLOX_API_UNAVAILABLE');
+    const profile = await robloxJson(`https://apis.roblox.com/cloud/v2/users/${encodeURIComponent(candidate.roblox_user_id)}`,
+      null, { 'x-api-key': config.openCloudApiKey });
+    // Open Cloud calls the bio `about`. Roblox omits it when unset or hidden by
+    // the account's audience setting; an omitted field is never proof of ownership.
+    if (!profile || String(profile.id) !== candidate.roblox_user_id || typeof profile.about !== 'string' || !profile.about.includes(code)) {
       throw safeError('PROFILE_CODE_MISSING');
     }
     const verifiedAt = now();
@@ -341,7 +346,7 @@ function createRobloxVipBridge(client, options = {}) {
         ROBLOX_ALREADY_LINKED: 'That Roblox account is already linked to another Discord account.',
         ALREADY_LINKED: 'Your Discord account is already linked. Use `/unlink` before linking another Roblox account.',
         CODE_INVALID: 'That code is invalid or expired. Start again with `/link`.',
-        PROFILE_CODE_MISSING: 'I could not find your code in that Roblox profile description. Keep the code in the profile and try `/verify` again.',
+        PROFILE_CODE_MISSING: 'I could not verify the code in your visible Roblox profile bio. Roblox may hide the bio because of its privacy settings. No link was created; use a different official verification method or make the bio visible, then try again.',
       };
       const content = `🐾 ${messages[error?.code] || 'The VIP link could not be completed safely. Please try again later.'}`;
       if (interaction.deferred || interaction.replied) await interaction.editReply({ content });

@@ -19,6 +19,7 @@ This feature is integrated into the existing bot client. It creates no second bo
 | `VIP_GAMEPASS_ID` | Actual Roblox VIP game-pass ID, not a developer-product ID. |
 | `ROBLOX_UNIVERSE_ID` | Roblox experience universe ID. |
 | `ROBLOX_SYNC_SECRET` | Random secret of at least 32 characters, shared with the Roblox Experience Secret. |
+| `ROBLOX_OPEN_CLOUD_API_KEY` | Roblox Open Cloud API key used only to read a user's visible profile bio during `/verify`. Store it in the runtime secret manager; never commit it. Grant the key the minimum read permission required for `GET /cloud/v2/users/{user_id}`. |
 | `VIP_SYNC_PUBLIC_URL` | Public HTTPS endpoint, exactly `https://<Railway-domain>/roblox/vip-sync`. |
 | `PORT` | Existing Railway service port for the bot's HTTP bridge. Railway terminates public TLS; the endpoint accepts only HTTPS-forwarded requests for the configured host. |
 | `PET_CRACKERS_DATA_DIR` | Existing persistent directory; on Railway mount the volume at `/data` and set this to `/data`. SQLite uses `roblox-vip.sqlite` there. |
@@ -39,10 +40,11 @@ The server checks `MarketplaceService:GetPassOwnershipAsync(player, passId).Owne
 ## Player flow
 
 1. Run `/link username` in the configured Discord server.
-2. Add the private one-time code to the Roblox profile description.
-3. Run `/verify code` within 15 minutes. The bot resolves the exact Roblox username and checks the official Roblox profile API for the code before it consumes the code and stores the unique account pair.
-4. Remove the code from the profile description after verification.
-5. `/unlink` removes the link and queues removal of the VIP role. If Discord is temporarily unavailable, the persistent role outbox retries; the unlinked Roblox account cannot re-grant the role.
+2. Add the private one-time code to the Roblox profile bio.
+3. Run `/verify code` within 15 minutes. The bot resolves the exact Roblox username, then uses the authenticated Roblox Open Cloud `GET /cloud/v2/users/{user_id}` endpoint to check the visible `about` bio before it consumes the code and stores the unique account pair. Configure `ROBLOX_OPEN_CLOUD_API_KEY` before enabling `/verify`.
+4. Roblox profile visibility settings can hide the bio from this API. If `about` is absent or does not contain the code, verification fails safely: no account link is created and the one-time code remains available until it expires. The bot does not fall back to an unauthenticated legacy endpoint or bypass Roblox privacy settings. Make the bio visible and retry, or use another official ownership proof flow.
+5. Remove the code from the profile bio after verification.
+6. `/unlink` removes the link and queues removal of the VIP role. If Discord is temporarily unavailable, the persistent role outbox retries; the unlinked Roblox account cannot re-grant the role.
 
 The Roblox endpoint requires HTTPS at the Railway edge, exact configured host, JSON with a strict schema, matching `x-api-key`, bounded request size, rate limits and recent monotonically increasing observations. Duplicate event IDs are idempotent. Stale or out-of-order status messages cannot revert newer VIP state. It records link verification, VIP observations, event receipts and pending role reconciliation in SQLite transactions with unique constraints.
 

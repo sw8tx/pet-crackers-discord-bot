@@ -21,6 +21,7 @@ const baseEnv = (dir, more = {}) => ({
   DISCORD_GUILD_ID: GUILD, VIP_ROLE_ID: ROLE, VIP_GAMEPASS_ID: GAMEPASS,
   ROBLOX_UNIVERSE_ID: UNIVERSE, ROBLOX_SYNC_SECRET: SECRET,
   VIP_SYNC_PUBLIC_URL: 'https://vip.example.test/roblox/vip-sync',
+  ROBLOX_OPEN_CLOUD_API_KEY: 'test-roblox-open-cloud-key',
   PORT: '3000', PET_CRACKERS_DATA_DIR: dir, ...more,
 });
 const payload = (more = {}) => ({ userId: Number(USER), isVip: true, source: 'gamepass', gamepassId: Number(GAMEPASS),
@@ -63,18 +64,22 @@ function fakeInteraction(commandName, { discordId = DISCORD_A, username = 'Spark
     state,
   };
 }
-function fakeRobloxFetch({ description = '', reject = false } = {}) {
-  return async (url, options = {}) => {
+function fakeRobloxFetch({ description = '', reject = false, hideAbout = false } = {}) {
+  const requests = [];
+  const fetcher = async (url, options = {}) => {
+    requests.push({ url: String(url), options });
     if (reject) throw new Error('test network error');
     const body = options.body ? JSON.parse(options.body) : null;
     const response = url.endsWith('/v1/usernames/users')
       ? { data: [{ id: Number(USER), name: body.usernames[0] }] }
-      : { id: Number(USER), name: 'Sparkle', description };
+      : { id: Number(USER), name: 'Sparkle', ...(hideAbout ? {} : { about: description }) };
     return { ok: true, async text() { return JSON.stringify(response); } };
   };
+  fetcher.requests = requests;
+  return fetcher;
 }
 function makeBridge({ dir = tempDir(), fetch = fakeRobloxFetch(), discord = fakeDiscord(), now = Date.now, env = null } = {}) {
-  return { dir, discord, bridge: createRobloxVipBridge(discord.client, {
+  return { dir, discord, fetch, bridge: createRobloxVipBridge(discord.client, {
     env: env || baseEnv(dir), fetch, now, randomBytes: n => Buffer.alloc(n, 7),
   }) };
 }
@@ -97,18 +102,22 @@ function fakeHttpRequest({ body, secret = SECRET, proto = 'https', host = 'vip.e
 async function post(bridge, opts) { const call = fakeHttpRequest(opts); await bridge._handleHttp(call.req, call.res); return call.state; }
 async function stop(bridge) { await bridge.stop(); }
 
-test('links a Roblox account only after profile description proof and restores VIP role', async t => {
+test('links a Roblox account only after Open Cloud bio proof and restores VIP role', async t => {
   const env = makeBridge(); t.after(() => stop(env.bridge));
   env.bridge._applyStatus(env.bridge._normalizeVipPayload(payload()));
   const link = fakeInteraction('link');
   await env.bridge.handleInteraction(link);
   assert.match(link.state.content, /15 minutes/);
   const code = link.state.content.match(/\*\*([A-Za-z0-9_-]{20,64})\*\*/)[1];
-  const verified = createRobloxVipBridge(env.discord.client, { env: baseEnv(env.dir), fetch: fakeRobloxFetch({ description: `Proof: ${code}` }) });
+  const verifiedFetch = fakeRobloxFetch({ description: `Proof: ${code}` });
+  const verified = createRobloxVipBridge(env.discord.client, { env: baseEnv(env.dir), fetch: verifiedFetch });
   t.after(() => stop(verified));
   const result = fakeInteraction('verify', { code });
   await verified.handleInteraction(result);
   assert.match(result.state.content, /now linked/);
+  const profileRequest = verifiedFetch.requests.find(item => item.url.includes('/cloud/v2/users/'));
+  assert.ok(profileRequest);
+  assert.equal(profileRequest.options.headers['x-api-key'], 'test-roblox-open-cloud-key');
   assert.ok(env.discord.held.has(ROLE));
   assert.equal(verified._database().prepare('SELECT count(*) n FROM link_codes').get().n, 0);
 });
@@ -152,9 +161,9 @@ test('VIP status true grants and confirmed false removes only the configured VIP
   assert.equal(env.discord.held.has(ROLE), false);
 });
 
-test('accepts both allowlist VIP IDs from the trusted game server payload source', t => {
+test('accepts all configured allowlist VIP IDs from the trusted game server payload source', t => {
   const env = makeBridge(); t.after(() => stop(env.bridge));
-  for (const [index, id] of ['7383597684', '2004690946'].entries()) {
+  for (const [index, id] of ['7383597684', '2004690946', '5806237807'].entries()) {
     env.bridge._applyStatus(env.bridge._normalizeVipPayload(payload({ userId: Number(id), source: 'allowlist', eventId: `20000000-0000-0000-0000-00000000000${index + 1}` })));
     assert.equal(env.bridge._database().prepare('SELECT is_vip FROM vip_status WHERE roblox_user_id=?').get(id).is_vip, 1);
   }
@@ -209,6 +218,33 @@ test('Roblox API failure fails closed and creates neither a code nor a link', as
   await env.bridge.handleInteraction(link);
   assert.match(link.state.content, /could not verify/);
   assert.equal(env.bridge._database().prepare('SELECT count(*) n FROM link_codes').get().n, 0);
+  assert.equal(env.bridge._database().prepare('SELECT count(*) n FROM roblox_links').get().n, 0);
+});
+
+test('a hidden or omitted Roblox bio cannot verify ownership', async t => {
+  const fetch = fakeRobloxFetch({ hideAbout: true });
+  const env = makeBridge({ fetch }); t.after(() => stop(env.bridge));
+  const link = fakeInteraction('link');
+  await env.bridge.handleInteraction(link);
+  const code = link.state.content.match(/\*\*([A-Za-z0-9_-]{20,64})\*\*/)[1];
+  const verify = fakeInteraction('verify', { code });
+  await env.bridge.handleInteraction(verify);
+  assert.match(verify.state.content, /privacy settings/);
+  assert.equal(env.bridge._database().prepare('SELECT count(*) n FROM roblox_links').get().n, 0);
+  assert.equal(env.bridge._database().prepare('SELECT count(*) n FROM link_codes').get().n, 1);
+});
+
+test('verification fails closed when the Open Cloud API key is missing', async t => {
+  const fetch = fakeRobloxFetch({ description: 'This would contain the proof code.' });
+  const env = makeBridge({ fetch, env: baseEnv(tempDir(), { ROBLOX_OPEN_CLOUD_API_KEY: '' }) });
+  t.after(() => stop(env.bridge));
+  const link = fakeInteraction('link');
+  await env.bridge.handleInteraction(link);
+  const code = link.state.content.match(/\*\*([A-Za-z0-9_-]{20,64})\*\*/)[1];
+  const verify = fakeInteraction('verify', { code });
+  await env.bridge.handleInteraction(verify);
+  assert.match(verify.state.content, /could not verify that account right now/);
+  assert.equal(fetch.requests.filter(item => item.url.includes('/cloud/v2/users/')).length, 0);
   assert.equal(env.bridge._database().prepare('SELECT count(*) n FROM roblox_links').get().n, 0);
 });
 
