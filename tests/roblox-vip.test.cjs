@@ -88,10 +88,11 @@ function verifiedLink(bridge, discordId = DISCORD_A) {
   db.prepare('INSERT INTO roblox_links(discord_user_id,roblox_user_id,roblox_username,verified_at) VALUES(?,?,?,?)')
     .run(discordId, USER, 'Sparkle', Date.now());
 }
-function fakeHttpRequest({ body, secret = SECRET, proto = 'https', host = 'vip.example.test', method = 'POST', length = null, remote = '127.0.0.1' } = {}) {
+function fakeHttpRequest({ body, secret = SECRET, proto = 'https', host = 'vip.example.test', method = 'POST',
+  length = null, remote = '127.0.0.1', path: pathname = '/roblox/vip-sync' } = {}) {
   const req = Readable.from([Buffer.from(body ?? JSON.stringify(payload()))]);
   req.method = method;
-  req.url = '/roblox/vip-sync';
+  req.url = pathname;
   req.headers = { 'x-api-key': secret, 'x-forwarded-proto': proto, host, 'content-type': 'application/json',
     ...(length === null ? {} : { 'content-length': String(length) }) };
   req.socket = { remoteAddress: remote };
@@ -115,58 +116,66 @@ test('finds only the saved validated guild when DISCORD_GUILD_ID is absent', () 
   assert.equal(loadConfig(baseEnv(dir, { DISCORD_GUILD_ID: '', PET_CRACKERS_MIGRATION_MODE: 'pending' })).guildId, null);
 });
 
-test('link refuses to issue a one-time code until Open Cloud verification is configured', async t => {
+test('Discord /link issues a private chat code without username or Open Cloud bio access', async t => {
   const env = makeBridge({ env: baseEnv(tempDir(), { ROBLOX_OPEN_CLOUD_API_KEY: '' }) });
   t.after(() => stop(env.bridge));
   const interaction = fakeInteraction('link');
   await env.bridge.handleInteraction(interaction);
-  assert.match(interaction.state.content, /not activated yet/);
+  assert.match(interaction.state.content, /Roblox chat/);
+  assert.match(interaction.state.content, /\/link [A-F0-9]{20}/);
+  assert.doesNotMatch(interaction.state.content, /profile description/i);
+  assert.equal(env.bridge._database().prepare('SELECT count(*) n FROM chat_link_codes').get().n, 1);
   assert.equal(env.bridge._database().prepare('SELECT count(*) n FROM link_codes').get().n, 0);
 });
 
-test('links a Roblox account only after Open Cloud bio proof and restores VIP role', async t => {
-  const env = makeBridge(); t.after(() => stop(env.bridge));
+test('Roblox /link code creates the verified identity but requires a fresh VIP server event', async t => {
+  const env = makeBridge();
+  t.after(() => stop(env.bridge));
   env.bridge._applyStatus(env.bridge._normalizeVipPayload(payload()));
   const link = fakeInteraction('link');
   await env.bridge.handleInteraction(link);
-  assert.match(link.state.content, /15 minutes/);
-  const code = link.state.content.match(/\*\*([A-Za-z0-9_-]{20,64})\*\*/)[1];
-  const verifiedFetch = fakeRobloxFetch({ description: `Proof: ${code}` });
-  const verified = createRobloxVipBridge(env.discord.client, { env: baseEnv(env.dir), fetch: verifiedFetch });
-  t.after(() => stop(verified));
-  const result = fakeInteraction('verify', { code });
-  await verified.handleInteraction(result);
-  assert.match(result.state.content, /now linked/);
-  const profileRequest = verifiedFetch.requests.find(item => item.url.includes('/cloud/v2/users/'));
-  assert.ok(profileRequest);
-  assert.equal(profileRequest.options.headers['x-api-key'], 'test-roblox-open-cloud-key');
-  assert.ok(env.discord.held.has(ROLE));
-  assert.equal(verified._database().prepare('SELECT count(*) n FROM link_codes').get().n, 0);
+  const code = link.state.content.match(/\/link ([A-F0-9]{20})/)[1];
+  const claim = {
+    userId: Number(USER), username: 'Sparkle', universeId: Number(UNIVERSE),
+    code, observedAt: Date.now(), eventId: 'aa000000-0000-0000-0000-000000000001',
+  };
+  const accepted = await post(env.bridge, { path: '/roblox/account-link', body: JSON.stringify(claim) });
+  assert.equal(accepted.status, 200);
+  assert.equal(JSON.parse(accepted.body).linked, true);
+  assert.equal(env.bridge._database().prepare('SELECT discord_user_id FROM roblox_links WHERE roblox_user_id=?').get(USER).discord_user_id, DISCORD_A);
+  assert.equal(env.bridge._database().prepare('SELECT count(*) n FROM vip_status WHERE roblox_user_id=?').get(USER).n, 0);
+  await env.bridge._syncRole(DISCORD_A);
+  assert.equal(env.discord.held.has(ROLE), false, 'A link code alone must not grant VIP');
+  const fresh = payload({ eventId: 'aa000000-0000-0000-0000-000000000002', observedAt: Date.now() + 1 });
+  env.bridge._applyStatus(env.bridge._normalizeVipPayload(fresh));
+  await env.bridge._syncRole(DISCORD_A);
+  assert.equal(env.discord.held.has(ROLE), true, 'A trusted VIP observation grants VIP');
+  const read = await post(env.bridge, {
+    path: '/roblox/link-status',
+    body: JSON.stringify({userId: Number(USER),universeId:Number(UNIVERSE)}),
+  });
+  assert.equal(JSON.parse(read.body).linked, true);
 });
 
-test('rejects wrong, malformed, expired and reused one-time codes', async t => {
-  let time = Date.now();
-  const env = makeBridge({ now: () => time }); t.after(() => stop(env.bridge));
-  const linked = fakeInteraction('link');
-  await env.bridge.handleInteraction(linked);
-  const code = linked.state.content.match(/\*\*([A-Za-z0-9_-]{20,64})\*\*/)[1];
-  const wrong = fakeInteraction('verify', { code: 'wrong-code-that-is-long-enough-123' });
-  await env.bridge.handleInteraction(wrong);
-  assert.match(wrong.state.content, /invalid or expired/);
-  time += 15 * 60_000;
-  const expired = fakeInteraction('verify', { code });
-  await env.bridge.handleInteraction(expired);
-  assert.match(expired.state.content, /invalid or expired/);
-  assert.equal(env.bridge._database().prepare('SELECT count(*) n FROM roblox_links').get().n, 0);
-});
-
-test('rejects Roblox accounts already linked to another Discord account', async t => {
-  const env = makeBridge(); t.after(() => stop(env.bridge));
-  verifiedLink(env.bridge, DISCORD_B);
+test('codes cannot be replayed after unlink and /verify only explains the new flow', async t => {
+  const env = makeBridge();
+  t.after(() => stop(env.bridge));
   const link = fakeInteraction('link');
   await env.bridge.handleInteraction(link);
-  assert.match(link.state.content, /already linked to another Discord account/);
-  assert.equal(env.bridge._database().prepare('SELECT count(*) n FROM roblox_links WHERE roblox_user_id=?').get(USER).n, 1);
+  const code = link.state.content.match(/\/link ([A-F0-9]{20})/)[1];
+  const claim = {
+    userId: Number(USER), username: 'Sparkle', universeId: Number(UNIVERSE),
+    code, observedAt: Date.now(), eventId: 'bb000000-0000-0000-0000-000000000001',
+  };
+  assert.equal((await post(env.bridge, { path: '/roblox/account-link', body: JSON.stringify(claim) })).status, 200);
+  assert.equal((await post(env.bridge, { path: '/roblox/account-link', body: JSON.stringify(claim) })).status, 200);
+  const unlink = fakeInteraction('unlink');
+  await env.bridge.handleInteraction(unlink);
+  assert.equal(env.bridge._database().prepare('SELECT count(*) n FROM roblox_links').get().n, 0);
+  assert.equal((await post(env.bridge, { path: '/roblox/account-link', body: JSON.stringify(claim) })).status, 409);
+  const old = fakeInteraction('verify', { code });
+  await env.bridge.handleInteraction(old);
+  assert.match(old.state.content, /Bio verification is retired/);
 });
 
 test('VIP status true grants and confirmed false removes only the configured VIP role', async t => {
@@ -234,45 +243,21 @@ test('duplicate status events are idempotent and older events cannot revert newe
   assert.equal(env.bridge._database().prepare('SELECT is_vip FROM vip_status WHERE roblox_user_id=?').get(USER).is_vip, 1);
 });
 
-test('Roblox API failure fails closed and creates neither a code nor a link', async t => {
-  const env = makeBridge({ fetch: fakeRobloxFetch({ reject: true }) }); t.after(() => stop(env.bridge));
-  const link = fakeInteraction('link');
-  await env.bridge.handleInteraction(link);
-  assert.match(link.state.content, /could not verify/);
-  assert.equal(env.bridge._database().prepare('SELECT count(*) n FROM link_codes').get().n, 0);
-  assert.equal(env.bridge._database().prepare('SELECT count(*) n FROM roblox_links').get().n, 0);
-});
-
-test('a hidden or omitted Roblox bio cannot verify ownership', async t => {
-  const fetch = fakeRobloxFetch({ hideAbout: true });
-  const env = makeBridge({ fetch }); t.after(() => stop(env.bridge));
-  const link = fakeInteraction('link');
-  await env.bridge.handleInteraction(link);
-  const code = link.state.content.match(/\*\*([A-Za-z0-9_-]{20,64})\*\*/)[1];
-  const verify = fakeInteraction('verify', { code });
-  await env.bridge.handleInteraction(verify);
-  assert.match(verify.state.content, /privacy settings/);
-  assert.equal(env.bridge._database().prepare('SELECT count(*) n FROM roblox_links').get().n, 0);
-  assert.equal(env.bridge._database().prepare('SELECT count(*) n FROM link_codes').get().n, 1);
-});
-
-test('verification fails closed when the Open Cloud API key disappears after link', async t => {
-  const fetch = fakeRobloxFetch({ description: 'This would contain the proof code.' });
-  const dir = tempDir();
-  const env = makeBridge({ dir, fetch });
+test('chat endpoint rejects unauthorized, invalid and client-claimed VIP', async t => {
+  const env = makeBridge();
   t.after(() => stop(env.bridge));
   const link = fakeInteraction('link');
   await env.bridge.handleInteraction(link);
-  const code = link.state.content.match(/\*\*([A-Za-z0-9_-]{20,64})\*\*/)[1];
-  const withoutKey = createRobloxVipBridge(env.discord.client, {
-    env: baseEnv(dir, { ROBLOX_OPEN_CLOUD_API_KEY: '' }), fetch,
-  });
-  t.after(() => stop(withoutKey));
-  const verify = fakeInteraction('verify', { code });
-  await withoutKey.handleInteraction(verify);
-  assert.match(verify.state.content, /could not verify that account right now/);
-  assert.equal(fetch.requests.filter(item => item.url.includes('/cloud/v2/users/')).length, 0);
-  assert.equal(withoutKey._database().prepare('SELECT count(*) n FROM roblox_links').get().n, 0);
+  const code = link.state.content.match(/\/link ([A-F0-9]{20})/)[1];
+  const claim = {
+    userId: Number(USER), username: 'Sparkle', universeId: Number(UNIVERSE), code,
+    observedAt: Date.now(), eventId: 'cc000000-0000-0000-0000-000000000001',
+  };
+  assert.equal((await post(env.bridge, { path: '/roblox/account-link', secret: 'wrong', body: JSON.stringify(claim) })).status, 401);
+  assert.equal((await post(env.bridge, { path: '/roblox/account-link', body: JSON.stringify({...claim, isVip: true}) })).status, 422);
+  assert.equal((await post(env.bridge, { path: '/roblox/account-link', body: JSON.stringify({...claim, universeId: 99}) })).status, 422);
+  assert.equal((await post(env.bridge, { path: '/roblox/account-link', body: JSON.stringify({...claim, code: 'AAAAAAAAAAAAAAAAAAAA'}) })).status, 422);
+  assert.equal(env.bridge._database().prepare('SELECT count(*) n FROM roblox_links').get().n, 0);
 });
 
 test('pending role outbox survives database restart and reconciles from saved status', async t => {
