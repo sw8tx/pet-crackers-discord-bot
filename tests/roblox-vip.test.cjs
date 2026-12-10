@@ -256,18 +256,23 @@ test('a hidden or omitted Roblox bio cannot verify ownership', async t => {
   assert.equal(env.bridge._database().prepare('SELECT count(*) n FROM link_codes').get().n, 1);
 });
 
-test('verification fails closed when the Open Cloud API key is missing', async t => {
+test('verification fails closed when the Open Cloud API key disappears after link', async t => {
   const fetch = fakeRobloxFetch({ description: 'This would contain the proof code.' });
-  const env = makeBridge({ fetch, env: baseEnv(tempDir(), { ROBLOX_OPEN_CLOUD_API_KEY: '' }) });
+  const dir = tempDir();
+  const env = makeBridge({ dir, fetch });
   t.after(() => stop(env.bridge));
   const link = fakeInteraction('link');
   await env.bridge.handleInteraction(link);
   const code = link.state.content.match(/\*\*([A-Za-z0-9_-]{20,64})\*\*/)[1];
+  const withoutKey = createRobloxVipBridge(env.discord.client, {
+    env: baseEnv(dir, { ROBLOX_OPEN_CLOUD_API_KEY: '' }), fetch,
+  });
+  t.after(() => stop(withoutKey));
   const verify = fakeInteraction('verify', { code });
-  await env.bridge.handleInteraction(verify);
+  await withoutKey.handleInteraction(verify);
   assert.match(verify.state.content, /could not verify that account right now/);
   assert.equal(fetch.requests.filter(item => item.url.includes('/cloud/v2/users/')).length, 0);
-  assert.equal(env.bridge._database().prepare('SELECT count(*) n FROM roblox_links').get().n, 0);
+  assert.equal(withoutKey._database().prepare('SELECT count(*) n FROM roblox_links').get().n, 0);
 });
 
 test('pending role outbox survives database restart and reconciles from saved status', async t => {
