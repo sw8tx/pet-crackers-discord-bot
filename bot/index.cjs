@@ -70,9 +70,12 @@ const { provisionGameCodes, handleGameCodeInteraction } = loadFeature('./game-co
 const { provisionModeration, handlePurgeInteraction, auditInteraction } = loadFeature('./moderation.cjs');
 const { createRobloxVipBridge } = loadFeature('./roblox-vip.cjs');
 const client = new Client({
-  // GuildMembers is needed only to restore a verified VIP role when a linked
-  // player returns to the configured server. Enable it in the Developer Portal.
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildExpressions, GatewayIntentBits.GuildMessages, GatewayIntentBits.GuildMembers],
+  // Do not request a privileged intent until it is explicitly enabled in the
+  // Discord Developer Portal. An unapproved GuildMembers intent closes the
+  // entire gateway with 4014, which would take unrelated bot systems offline.
+  // Role grants on verified link and Roblox status events work without it.
+  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildExpressions, GatewayIntentBits.GuildMessages,
+    ...(process.env.PET_CRACKERS_VIP_MEMBERS_INTENT === 'enabled' ? [GatewayIntentBits.GuildMembers] : [])],
   // A lost POST response is reconciled from Discord before our next attempt.
   rest: { retries: 0 },
   presence: {
