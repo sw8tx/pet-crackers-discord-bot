@@ -2,11 +2,13 @@
 
 const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
+const fsSync = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { PermissionFlagsBits: P, MessageFlags } = require('discord.js');
 const { dataDirectory, snowflake } = require('./community-core.cjs');
+const { validateLayoutState } = require('./layout-state.cjs');
 
 const CODE_TTL_MS = 15 * 60_000;
 const MAX_BODY_BYTES = 4096;
@@ -30,8 +32,26 @@ function parseDiscordId(value) {
   return typeof value === 'string' && /^[1-9][0-9]{5,19}$/.test(value) ? value : null;
 }
 
+// A configured Discord guild ID wins. When it is absent, use only the bot's
+// existing validated Pet Crackers layout binding, never the first cached guild.
+// This makes /link available in the original server before VIP role setup.
+function savedGuildId(dataDir) {
+  try {
+    const filename = path.join(dataDir, 'server-layout.json');
+    const stat = fsSync.lstatSync(filename);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 32768) return null;
+    const bytes = fsSync.readFileSync(filename);
+    if (bytes.length > 32768) return null;
+    const layout = validateLayoutState(JSON.parse(bytes.toString('utf8')));
+    return parseDiscordId(layout.guildId);
+  } catch { return null; }
+}
+
 function loadConfig(env = process.env) {
-  const guildId = parseDiscordId(env.DISCORD_GUILD_ID || '');
+  const dataDir = dataDirectory({ dataDir: env.PET_CRACKERS_DATA_DIR || undefined });
+  const explicitlyConfigured = typeof env.DISCORD_GUILD_ID === 'string' && env.DISCORD_GUILD_ID.length > 0;
+  const guildId = explicitlyConfigured ? parseDiscordId(env.DISCORD_GUILD_ID)
+    : env.PET_CRACKERS_MIGRATION_MODE === 'pending' ? null : savedGuildId(dataDir);
   const vipRoleId = parseDiscordId(env.VIP_ROLE_ID || '');
   const gamePassId = parsePositiveId(env.VIP_GAMEPASS_ID || '');
   const universeId = parsePositiveId(env.ROBLOX_UNIVERSE_ID || '');
@@ -46,7 +66,7 @@ function loadConfig(env = process.env) {
     endpointValid && Number.isInteger(port) && port > 0 && port <= 65535);
   return Object.freeze({ guildId, vipRoleId, gamePassId, universeId, endpoint: endpointValid ? endpoint : null,
     secret, openCloudApiKey, port: Number.isInteger(port) ? port : 0, syncEnabled,
-    dataDir: dataDirectory({ dataDir: env.PET_CRACKERS_DATA_DIR || undefined }) });
+    dataDir });
 }
 
 function openVipDatabase(filename) {
@@ -248,6 +268,7 @@ function createRobloxVipBridge(client, options = {}) {
     const discordId = interaction.user.id;
     const username = interaction.options.getString('username', true).trim();
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    if (!config.openCloudApiKey) throw safeError('VIP_SETUP_PENDING');
     const user = await resolveUsername(username);
     const conn = database();
     const existing = conn.prepare('SELECT discord_user_id FROM roblox_links WHERE roblox_user_id=?').get(user.userId);
@@ -340,6 +361,7 @@ function createRobloxVipBridge(client, options = {}) {
       else await unlink(interaction);
     } catch (error) {
       const messages = {
+        VIP_SETUP_PENDING: 'VIP linking is not activated yet. Staff must configure the Roblox Open Cloud API key first; no verification code was created.',
         USERNAME_INVALID: 'Enter a valid Roblox username (3–20 letters, numbers, or underscores).',
         ROBLOX_API_UNAVAILABLE: 'Roblox could not verify that account right now. Please try again later; no link was created.',
         ROBLOX_USER_NOT_FOUND: 'That exact Roblox username could not be found.',
