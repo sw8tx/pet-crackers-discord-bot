@@ -68,10 +68,14 @@ const { provisionSupportDesk, handleSupportInteraction, handleSupportAiMention }
 const { provisionServerHealth, handleServerHealthInteraction } = loadFeature('./server-health.cjs');
 const { provisionGameCodes, handleGameCodeInteraction } = loadFeature('./game-codes.cjs');
 const { provisionModeration, handlePurgeInteraction, auditInteraction } = loadFeature('./moderation.cjs');
+const { createRobloxVipBridge } = loadFeature('./roblox-vip.cjs');
 const client = new Client({
-  // XP uses message metadata only. All three intents are standard; neither
-  // Message Content nor Guild Members needs enabling in the Developer Portal.
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildExpressions, GatewayIntentBits.GuildMessages],
+  // Do not request a privileged intent until it is explicitly enabled in the
+  // Discord Developer Portal. An unapproved GuildMembers intent closes the
+  // entire gateway with 4014, which would take unrelated bot systems offline.
+  // Role grants on verified link and Roblox status events work without it.
+  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildExpressions, GatewayIntentBits.GuildMessages,
+    ...(process.env.PET_CRACKERS_VIP_MEMBERS_INTENT === 'enabled' ? [GatewayIntentBits.GuildMembers] : [])],
   // A lost POST response is reconciled from Discord before our next attempt.
   rest: { retries: 0 },
   presence: {
@@ -83,6 +87,7 @@ const client = new Client({
     }],
   },
 });
+const robloxVip = createRobloxVipBridge?.(client) || null;
 const handleMigrationInteraction = migrationPending ? require('./migration-mode.cjs').createMigrationHandler(client) : null;
 // Reconnect deadlines measure elapsed time. Windows clock synchronisation
 // must neither trigger an immediate restart nor postpone one indefinitely.
@@ -306,6 +311,7 @@ function stop(code) {
   if (stopping) return;
   stopping = true;
   stopPresenceRotation?.(client);
+  const vipQuiescing = robloxVip?.quiesce();
   clearInterval(watchdog);
   for (const timer of [layoutRetry, emojiRetry, rolesRetry, panelRetry, bugsRetry,
     applicationsRetry, suggestionsRetry, levelingRetry, communityRetry]) {
@@ -323,7 +329,11 @@ function stop(code) {
   const deadline = setTimeout(exit, 5000);
   deadline.unref();
   Promise.allSettled([...activeWork])
-    .then(() => client.destroy())
+    .then(async () => {
+      await vipQuiescing;
+      await robloxVip?.stop();
+      await client.destroy();
+    })
     .catch(() => { /* Do not expose raw shutdown errors. */ })
     .finally(() => { clearTimeout(deadline); exit(); });
 }
@@ -338,6 +348,15 @@ client.on(Events.ClientReady, readyClient => {
     return;
   }
   moderationInitialized = true;
+  if (robloxVip) {
+    void trackWork(() => robloxVip.start()).then(result => {
+      if (!stopping) log(result?.httpEnabled
+        ? 'Roblox VIP bridge ready; role synchronization is active.'
+        : 'Roblox VIP linking is ready; automatic status sync awaits its secure configuration.');
+    }).catch(() => {
+      if (!stopping) log('Roblox VIP bridge setup is waiting for valid configuration or service availability.');
+    });
+  }
   // Readiness stays independent of provisioning and Discord's emoji rate limits.
   void setupLayout().then(() => {
     const jobs = [
@@ -360,7 +379,9 @@ client.on(Events.InteractionCreate, interaction => {
       await handleMigrationInteraction(interaction);
       return;
     }
-    if ((interaction.isChatInputCommand?.() && interaction.commandName === 'language-set') ||
+    if (robloxVip && await robloxVip.handleInteraction(interaction)) {
+      // The private VIP commands are handled separately from public panels.
+    } else if ((interaction.isChatInputCommand?.() && interaction.commandName === 'language-set') ||
         (typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:lang:'))) {
       await handleLanguageInteraction(interaction);
     } else if (typeof interaction.customId === 'string' && interaction.customId.startsWith('pc:bugs:')) {
@@ -397,6 +418,12 @@ client.on(Events.InteractionCreate, interaction => {
     }
   }).catch(() => {
     log('Interaktion konnte nicht verarbeitet werden.');
+  });
+});
+client.on(Events.GuildMemberAdd, member => {
+  if (!robloxVip || migrationPending || stopping) return;
+  void trackWork(() => robloxVip.memberJoined(member)).catch(() => {
+    if (!stopping) log('VIP role restoration is queued for retry.');
   });
 });
 client.on(Events.MessageCreate, message => {

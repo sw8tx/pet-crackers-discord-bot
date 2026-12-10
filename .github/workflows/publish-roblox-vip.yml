@@ -1,0 +1,37 @@
+name: Publish Pet Crackers Roblox VIP Bridge
+on:
+  push:
+    branches:
+      - feat/roblox-vip-discord-link
+permissions:
+  contents: write
+concurrency:
+  group: publish-roblox-vip-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: ${{ !contains(github.event.head_commit.message, '[vip-bridge-release]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci --prefix bot --ignore-scripts --no-audit --no-fund
+      - run: npm run check
+      - run: npm test
+      - run: node scripts/build-release.cjs 2026.12.10.1
+      - run: npm run release:verify
+      - name: Commit verified VIP release once
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "pet-crackers-release-bot"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add bot/release-info.json releases/2026.12.10.1.json bootstrap.json latest.json
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "Publish verified Roblox VIP bridge 2026.12.10.1 [vip-bridge-release]"
+          git push origin HEAD:feat/roblox-vip-discord-link
