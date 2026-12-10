@@ -38,7 +38,7 @@ function fakeDiscord({ addDelay = null, permissions = new Set(), botCanManageRol
   const role = { id: ROLE, guild: { id: GUILD }, managed: false, permissions: { has: hasRolePermission } };
   const linkedRole = { id: LINK_ROLE, guild: { id: GUILD }, managed: false, permissions: { has: () => false } };
   const me = { permissions: { has: value => value === PermissionFlagsBits.ManageRoles && botCanManageRoles }, roles: { highest: {
-    comparePositionTo: target => target.id === ROLE && highEnough ? 1 : -1,
+    comparePositionTo: target => [ROLE, LINK_ROLE].includes(target.id) && highEnough ? 1 : -1,
   } } };
   const member = {
     id: DISCORD_A, user: { id: DISCORD_A }, guild: { id: GUILD },
