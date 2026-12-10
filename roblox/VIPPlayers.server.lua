@@ -9,19 +9,49 @@ local VIP_USER_IDS = {
 }
 
 -- Configuration: use the actual VIP GAME PASS asset ID, not a developer product.
-local VIP_GAMEPASS_ID = 0
-local DISCORD_SYNC_URL = "" -- Example: https://your-bot.up.railway.app/roblox/vip-sync
+local VIP_GAMEPASS_ID = 2117065315
+local DISCORD_SYNC_URL = "https://pet-crackers-production.up.railway.app/roblox/vip-sync"
 local DISCORD_SECRET_NAME = "VIP_DISCORD_BRIDGE_KEY" -- Value lives ONLY in Roblox Experience Secrets.
 local RECHECK_SECONDS = 300 -- Check online players every five minutes for refunds and expirations.
 
 local Players = game:GetService("Players")
 local MarketplaceService = game:GetService("MarketplaceService")
 local HttpService = game:GetService("HttpService")
+local TextChatService = game:GetService("TextChatService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local VIP_ATTRIBUTE = "SPARKLE_IsVIP"
 
 local checksRunning = {}
 local needsCheck = {}
 local lastObservedAt = {}
+local lastChatLinkAt = {}
+local linkBusy = {}
+
+-- Only server-to-client status and client-to-server *codes* are replicated.
+-- Roblox supplies the sender Player to OnServerEvent; a client never provides
+-- its own user ID, VIP ownership or Discord identity.
+local linkFolder = ReplicatedStorage:FindFirstChild("PetCrackersAccountLink")
+if not linkFolder then
+    linkFolder = Instance.new("Folder")
+    linkFolder.Name = "PetCrackersAccountLink"
+    linkFolder.Parent = ReplicatedStorage
+end
+local function getRemote(name)
+    local remote = linkFolder:FindFirstChild(name)
+    if not remote then
+        remote = Instance.new("RemoteEvent")
+        remote.Name = name
+        remote.Parent = linkFolder
+    end
+    assert(remote:IsA("RemoteEvent"), "Pet Crackers link remote type conflict")
+    return remote
+end
+local submitCode = getRemote("SubmitCode")
+local feedback = getRemote("Feedback")
+
+local function notify(player, code)
+    if player.Parent == Players then feedback:FireClient(player, code) end
+end
 
 local function bridgeConfigured()
     return VIP_GAMEPASS_ID > 0
@@ -35,6 +65,54 @@ local function newEventTime(userId)
     if now <= last then now = last + 1 end
     lastObservedAt[userId] = now
     return now
+end
+
+local function postBridge(suffix, payload)
+    if DISCORD_SYNC_URL == "" or
+       DISCORD_SYNC_URL:match("^https://[%w%.%-]+/roblox/vip%-sync$") == nil then
+        return nil, "SETUP"
+    end
+    local okSecret, secret = pcall(function() return HttpService:GetSecret(DISCORD_SECRET_NAME) end)
+    if not okSecret then return nil, "SECRET" end
+
+    local route = DISCORD_SYNC_URL:gsub("/vip%-sync$", suffix)
+    local body = HttpService:JSONEncode(payload)
+    local lastCode = "NETWORK"
+    for attempt = 1, 3 do
+        local ok, response = pcall(function()
+            return HttpService:RequestAsync({
+                Url = route,
+                Method = "POST",
+                Headers = {
+                    ["content-type"] = "application/json",
+                    ["x-api-key"] = secret,
+                },
+                Body = body,
+            })
+        end)
+        if ok and response.Success then
+            local parsedOk, result = pcall(HttpService.JSONDecode, HttpService, response.Body)
+            if parsedOk and type(result) == "table" and result.ok == true then return result, nil end
+            return nil, "INVALID_RESPONSE"
+        end
+        local status = ok and tonumber(response.StatusCode) or 0
+        if status == 401 then return nil, "SECRET" end
+        if status == 409 or status == 422 or status == 410 then return nil, "REJECTED" end
+        if status == 429 then lastCode = "RATE_LIMITED" end
+        if attempt < 3 then task.wait(2 ^ attempt) end
+    end
+    return nil, lastCode
+end
+
+local function refreshDiscordLink(player)
+    if player.Parent ~= Players or game.GameId <= 0 then return end
+    local result = postBridge("/link-status", {
+        userId = player.UserId,
+        universeId = game.GameId,
+    })
+    if player.Parent == Players and result and type(result.linked) == "boolean" then
+        player:SetAttribute("SPARKLE_DiscordLinked", result.linked)
+    end
 end
 
 local function publishConfirmedStatus(player, isVip, source)
@@ -128,12 +206,92 @@ local function scheduleCheck(player)
     end)
 end
 
+-- Register a native Roblox chat command. Roblox intercepts /link before it
+-- becomes an ordinary public message. The server sees the actual TextSource
+-- identity; it never trusts an arbitrary client-supplied userId.
+local function submitLinkForPlayer(player, value)
+    if player.Parent ~= Players then return end
+    if type(value) ~= "string" then notify(player, "INVALID_CODE"); return end
+    local code = value:upper()
+    if #code ~= 20 or code:match("^[A-F0-9]+$") == nil then
+        notify(player, "INVALID_CODE")
+        return
+    end
+    local userId = player.UserId
+    local now = os.clock()
+    if linkBusy[userId] or (lastChatLinkAt[userId] and now - lastChatLinkAt[userId] < 3) then
+        notify(player, "RATE_LIMITED")
+        return
+    end
+    lastChatLinkAt[userId] = now
+    linkBusy[userId] = true
+    task.spawn(function()
+        local result, reason = postBridge("/account-link", {
+            userId = player.UserId,
+            username = player.Name,
+            universeId = game.GameId,
+            code = code,
+            observedAt = DateTime.now().UnixTimestampMillis,
+            eventId = HttpService:GenerateGUID(false),
+        })
+        if result and result.linked == true then
+            if player.Parent == Players then
+                player:SetAttribute("SPARKLE_DiscordLinked", true)
+                notify(player, "LINKED")
+                -- The link event is NOT VIP proof. A fresh server-side pass
+                -- ownership check sends a separate authenticated VIP event.
+                scheduleCheck(player)
+            end
+        else
+            notify(player, reason == "SETUP" or reason == "SECRET" and "SETUP" or
+                reason == "RATE_LIMITED" and "RATE_LIMITED" or "LINK_FAILED")
+        end
+        linkBusy[userId] = nil
+    end)
+end
+
+local chatCommand = TextChatService:FindFirstChild("PetCrackersLinkCommand")
+if not chatCommand then
+    chatCommand = Instance.new("TextChatCommand")
+    chatCommand.Name = "PetCrackersLinkCommand"
+    chatCommand.PrimaryAlias = "/link"
+    chatCommand.AutocompleteVisible = true
+    chatCommand.Parent = TextChatService
+end
+assert(chatCommand:IsA("TextChatCommand") and chatCommand.PrimaryAlias == "/link",
+    "Pet Crackers /link TextChatCommand conflict")
+chatCommand.Enabled = true
+-- DeliverMessage exists on newer versions; when false, no other player can
+-- see the code. TextChatCommand normally sinks a matched command already.
+pcall(function() chatCommand.DeliverMessage = false end)
+chatCommand.Triggered:Connect(function(textSource, unfilteredText)
+    if not textSource or type(unfilteredText) ~= "string" then return end
+    local player = Players:GetPlayerByUserId(textSource.UserId)
+    if not player then return end
+    local code = unfilteredText:match("^/[Ll][Ii][Nn][Kk]%s+([A-Za-z0-9_-]+)%s*$")
+    if not code then notify(player, "USE_LINK"); return end
+    submitLinkForPlayer(player, code)
+end)
+
+-- Mobile accessibility: the profile UI can send ONLY the one-time code.
+-- OnServerEvent itself provides the authenticated Roblox Player.
+submitCode.OnServerEvent:Connect(function(player, code)
+    submitLinkForPlayer(player, code)
+end)
+
 local function onPlayerAdded(player)
+    player:SetAttribute("SPARKLE_DiscordLinked", nil) -- Unknown until a server query succeeds.
     scheduleCheck(player)
+    task.spawn(function()
+        refreshDiscordLink(player)
+    end)
     task.spawn(function()
         while player.Parent == Players do
             task.wait(RECHECK_SECONDS)
-            if player.Parent == Players then scheduleCheck(player) end
+            if player.Parent == Players then
+                scheduleCheck(player)
+                refreshDiscordLink(player)
+            end
         end
     end)
 end
@@ -150,5 +308,7 @@ end)
 
 Players.PlayerRemoving:Connect(function(player)
     needsCheck[player.UserId] = nil
+    linkBusy[player.UserId] = nil
+    lastChatLinkAt[player.UserId] = nil
     -- A departing player is NOT a revocation. Roles persist until server confirms false.
 end)
