@@ -9,6 +9,10 @@ const { DatabaseSync } = require('node:sqlite');
 const { PermissionFlagsBits: P, MessageFlags } = require('discord.js');
 const { dataDirectory, snowflake } = require('./community-core.cjs');
 const { validateLayoutState } = require('./layout-state.cjs');
+const {
+  installChatSchema, issueChatCode, normalizeChatLinkPayload, normalizeLinkStatusPayload,
+  linkedRoblox, redeemChatCode,
+} = require('./roblox-chat-link.cjs');
 
 const CODE_TTL_MS = 15 * 60_000;
 const MAX_BODY_BYTES = 4096;
@@ -53,6 +57,8 @@ function loadConfig(env = process.env) {
   const guildId = explicitlyConfigured ? parseDiscordId(env.DISCORD_GUILD_ID)
     : env.PET_CRACKERS_MIGRATION_MODE === 'pending' ? null : savedGuildId(dataDir);
   const vipRoleId = parseDiscordId(env.VIP_ROLE_ID || '');
+  const candidateLinkedRoleId = parseDiscordId(env.DISCORD_LINKED_ROLE_ID || '');
+  const linkedRoleId = candidateLinkedRoleId && candidateLinkedRoleId !== vipRoleId ? candidateLinkedRoleId : null;
   const gamePassId = parsePositiveId(env.VIP_GAMEPASS_ID || '');
   const universeId = parsePositiveId(env.ROBLOX_UNIVERSE_ID || '');
   const port = Number(env.PORT || 0);
@@ -61,11 +67,10 @@ function loadConfig(env = process.env) {
   const endpointValid = endpoint?.protocol === 'https:' && endpoint.pathname === '/roblox/vip-sync' &&
     endpoint.search === '' && endpoint.hash === '';
   const secret = typeof env.ROBLOX_SYNC_SECRET === 'string' ? env.ROBLOX_SYNC_SECRET : '';
-  const openCloudApiKey = typeof env.ROBLOX_OPEN_CLOUD_API_KEY === 'string' ? env.ROBLOX_OPEN_CLOUD_API_KEY.trim() : '';
   const syncEnabled = Boolean(guildId && vipRoleId && gamePassId && universeId && secret.length >= 32 &&
     endpointValid && Number.isInteger(port) && port > 0 && port <= 65535);
-  return Object.freeze({ guildId, vipRoleId, gamePassId, universeId, endpoint: endpointValid ? endpoint : null,
-    secret, openCloudApiKey, port: Number.isInteger(port) ? port : 0, syncEnabled,
+  return Object.freeze({ guildId, vipRoleId, linkedRoleId, gamePassId, universeId, endpoint: endpointValid ? endpoint : null,
+    secret, port: Number.isInteger(port) ? port : 0, syncEnabled,
     dataDir });
 }
 
@@ -115,6 +120,7 @@ function openVipDatabase(filename) {
     CREATE INDEX IF NOT EXISTS vip_status_observed_at ON vip_status(observed_at);
     CREATE INDEX IF NOT EXISTS vip_role_outbox_queued_at ON vip_role_outbox(queued_at);
   `);
+  installChatSchema(db);
   return db;
 }
 
@@ -208,42 +214,11 @@ function createRobloxVipBridge(client, options = {}) {
     return current.finally(() => { if (locks.get(key) === current) locks.delete(key); });
   }
 
-  async function robloxJson(url, body, extraHeaders = {}) {
-    if (typeof fetchImpl !== 'function') throw safeError('ROBLOX_API_UNAVAILABLE');
-    let response;
-    try {
-      response = await fetchImpl(url, {
-        method: body ? 'POST' : 'GET',
-        headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'Cache-Control': 'no-cache', ...extraHeaders },
-        ...(body ? { body: JSON.stringify(body) } : {}),
-        signal: AbortSignal.timeout(8000),
-      });
-      if (!response?.ok) throw safeError('ROBLOX_API_UNAVAILABLE');
-      const text = await response.text();
-      if (Buffer.byteLength(text) > 256 * 1024) throw safeError('ROBLOX_API_UNAVAILABLE');
-      return JSON.parse(text);
-    } catch { throw safeError('ROBLOX_API_UNAVAILABLE'); }
-  }
-
-  async function resolveUsername(username) {
-    if (typeof username !== 'string' || !USERNAME.test(username)) throw safeError('USERNAME_INVALID');
-    const result = await robloxJson('https://users.roblox.com/v1/usernames/users', {
-      usernames: [username], excludeBannedUsers: true,
-    });
-    const user = Array.isArray(result?.data) && result.data.length === 1 ? result.data[0] : null;
-    if (!user || !ROBLOX_ID.test(String(user.id)) || typeof user.name !== 'string' ||
-        user.name.toLowerCase() !== username.toLowerCase()) throw safeError('ROBLOX_USER_NOT_FOUND');
-    return { userId: String(user.id), username: user.name };
-  }
-
+  // Only guild-scoped, bot-owned commands are edited. A legacy /link option is
+  // replaced in-place; the obsolete bio-based /verify is removed by identity.
   function commandSpecs() {
     return [
-      { name: 'link', description: 'Link your Discord account to your Roblox account.', options: [
-        { type: 3, name: 'username', description: 'Your exact Roblox username.', required: true, min_length: 3, max_length: 20 },
-      ] },
-      { name: 'verify', description: 'Verify Roblox account ownership with your one-time code.', options: [
-        { type: 3, name: 'code', description: 'The temporary code from /link.', required: true, min_length: 20, max_length: 64 },
-      ] },
+      { name: 'link', description: 'Link your Discord account to your Roblox account.', options: [] },
       { name: 'unlink', description: 'Unlink your Roblox account and remove its VIP role.', options: [] },
     ];
   }
@@ -251,81 +226,46 @@ function createRobloxVipBridge(client, options = {}) {
   async function registerCommands() {
     if (!config.guildId || !client?.guilds?.fetch) return { status: 'disabled' };
     const guild = await client.guilds.fetch(config.guildId).catch(() => null);
-    if (!guild || guild.id !== config.guildId || !guild.commands?.fetch || !guild.commands?.create) return { status: 'guild-unavailable' };
+    if (!guild || guild.id !== config.guildId || !guild.commands?.fetch || !guild.commands?.create ||
+        !guild.commands?.edit || !guild.commands?.delete) return { status: 'guild-unavailable' };
     const current = await guild.commands.fetch();
     for (const spec of commandSpecs()) {
       const existing = current.find(command => command.name === spec.name);
       if (!existing) { await guild.commands.create(spec); continue; }
-      if (existing.type !== 1 || existing.description !== spec.description ||
-          JSON.stringify(existing.options || []) !== JSON.stringify(spec.options)) throw safeError('COMMAND_CONFLICT');
+      if (existing.type !== 1 || existing.description !== spec.description) throw safeError('COMMAND_CONFLICT');
+      const options = existing.options || [];
+      if (options.length === 0) continue;
+      if (spec.name === 'link' && options.length === 1 && options[0].name === 'username' &&
+          options[0].type === 3) {
+        await guild.commands.edit(existing.id, spec);
+        continue;
+      }
+      throw safeError('COMMAND_CONFLICT');
+    }
+    const previousVerify = current.find(command => command.name === 'verify');
+    if (previousVerify) {
+      if (previousVerify.type !== 1 ||
+          previousVerify.description !== 'Verify Roblox account ownership with your one-time code.' ||
+          previousVerify.options?.length !== 1 || previousVerify.options[0]?.name !== 'code') {
+        throw safeError('COMMAND_CONFLICT');
+      }
+      await guild.commands.delete(previousVerify.id);
     }
     return { status: 'ready' };
   }
 
-  function createCode() { return randomBytes(24).toString('base64url'); }
-
   async function link(interaction) {
-    const discordId = interaction.user.id;
-    const username = interaction.options.getString('username', true).trim();
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-    if (!config.openCloudApiKey) throw safeError('VIP_SETUP_PENDING');
-    const user = await resolveUsername(username);
-    const conn = database();
-    const existing = conn.prepare('SELECT discord_user_id FROM roblox_links WHERE roblox_user_id=?').get(user.userId);
-    if (existing && existing.discord_user_id !== discordId) throw safeError('ROBLOX_ALREADY_LINKED');
-    if (existing) throw safeError('ALREADY_LINKED');
-    const code = createCode();
-    const createdAt = now();
-    const expiresAt = createdAt + CODE_TTL_MS;
-    withTransaction(conn, () => {
-      conn.prepare('DELETE FROM link_codes WHERE expires_at<=?').run(createdAt);
-      const linked = conn.prepare('SELECT discord_user_id FROM roblox_links WHERE roblox_user_id=?').get(user.userId);
-      if (linked) throw safeError(linked.discord_user_id === discordId ? 'ALREADY_LINKED' : 'ROBLOX_ALREADY_LINKED');
-      conn.prepare(`INSERT INTO link_codes(discord_user_id, roblox_user_id, roblox_username, code_hash, created_at, expires_at, used_at)
-        VALUES(?, ?, ?, ?, ?, ?, NULL)
-        ON CONFLICT(discord_user_id) DO UPDATE SET roblox_user_id=excluded.roblox_user_id,
-          roblox_username=excluded.roblox_username, code_hash=excluded.code_hash,
-          created_at=excluded.created_at, expires_at=excluded.expires_at, used_at=NULL`)
-        .run(discordId, user.userId, user.username, CODE_HASH(code), createdAt, expiresAt);
+    if (!config.syncEnabled) throw safeError('VIP_SETUP_PENDING');
+    const { code } = issueChatCode(database(), interaction.user.id, now(), randomBytes);
+    await interaction.editReply({ content:
+      '🔗 **Pet Crackers · Connect Roblox**\\n\\n' +
+      'Join the published Pet Crackers game and enter this in the **Roblox chat**:\\n' +
+      '\\`/link ' + code + '\\`\\n\\n' +
+      '⏳ This one-time code expires in **15 minutes**. Roblox confirms your account on its server. ' +
+      'No Roblox profile bio, username input, or Discord \`/verify\` is needed.\\n' +
+      '🔒 Your code is private here. The Roblox chat command does not broadcast it to other players.'
     });
-    await interaction.editReply({ content: `🔗 To verify **${user.username}**, add this temporary code to your Roblox profile description, then run /verify before it expires in 15 minutes:\n\n**${code}**\n\nThe code is private to you. Remove it from your profile after verification.` });
-  }
-
-  async function verify(interaction) {
-    const discordId = interaction.user.id;
-    const code = interaction.options.getString('code', true).trim();
-    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-    if (!/^[A-Za-z0-9_-]{20,64}$/.test(code)) throw safeError('CODE_INVALID');
-    const conn = database();
-    const candidate = conn.prepare('SELECT * FROM link_codes WHERE discord_user_id=? AND code_hash=?').get(discordId, CODE_HASH(code));
-    if (!candidate || candidate.used_at !== null || candidate.expires_at <= now()) throw safeError('CODE_INVALID');
-    if (!config.openCloudApiKey) throw safeError('ROBLOX_API_UNAVAILABLE');
-    const profile = await robloxJson(`https://apis.roblox.com/cloud/v2/users/${encodeURIComponent(candidate.roblox_user_id)}`,
-      null, { 'x-api-key': config.openCloudApiKey });
-    // Open Cloud calls the bio `about`. Roblox omits it when unset or hidden by
-    // the account's audience setting; an omitted field is never proof of ownership.
-    if (!profile || String(profile.id) !== candidate.roblox_user_id || typeof profile.about !== 'string' || !profile.about.includes(code)) {
-      throw safeError('PROFILE_CODE_MISSING');
-    }
-    const verifiedAt = now();
-    withTransaction(conn, () => {
-      const current = conn.prepare('SELECT * FROM link_codes WHERE discord_user_id=? AND code_hash=?').get(discordId, CODE_HASH(code));
-      if (!current || current.used_at !== null || current.expires_at <= verifiedAt ||
-          current.roblox_user_id !== candidate.roblox_user_id) throw safeError('CODE_INVALID');
-      const linkedRoblox = conn.prepare('SELECT discord_user_id FROM roblox_links WHERE roblox_user_id=?').get(candidate.roblox_user_id);
-      if (linkedRoblox && linkedRoblox.discord_user_id !== discordId) throw safeError('ROBLOX_ALREADY_LINKED');
-      const linkedDiscord = conn.prepare('SELECT roblox_user_id FROM roblox_links WHERE discord_user_id=?').get(discordId);
-      if (linkedDiscord && linkedDiscord.roblox_user_id !== candidate.roblox_user_id) throw safeError('ALREADY_LINKED');
-      conn.prepare(`INSERT INTO roblox_links(discord_user_id, roblox_user_id, roblox_username, verified_at)
-        VALUES(?, ?, ?, ?) ON CONFLICT(discord_user_id) DO UPDATE SET
-        roblox_user_id=excluded.roblox_user_id, roblox_username=excluded.roblox_username, verified_at=excluded.verified_at`)
-        .run(discordId, candidate.roblox_user_id, candidate.roblox_username, verifiedAt);
-      conn.prepare('UPDATE link_codes SET used_at=? WHERE discord_user_id=?').run(verifiedAt, discordId);
-      conn.prepare('DELETE FROM link_codes WHERE discord_user_id=?').run(discordId);
-      queueRoleSync(conn, discordId, verifiedAt);
-    });
-    await syncRole(discordId);
-    await interaction.editReply({ content: `✅ Roblox account **${candidate.roblox_username}** is now linked. Your existing VIP status will be checked and synchronized with the server's crown VIP role.` });
   }
 
   async function unlink(interaction) {
@@ -335,12 +275,14 @@ function createRobloxVipBridge(client, options = {}) {
     const existing = conn.prepare('SELECT roblox_user_id, roblox_username FROM roblox_links WHERE discord_user_id=?').get(discordId);
     if (!existing) {
       conn.prepare('DELETE FROM link_codes WHERE discord_user_id=?').run(discordId);
-      await interaction.editReply({ content: '🔗 No Roblox account is linked to your Discord account.' });
+      conn.prepare('DELETE FROM chat_link_codes WHERE discord_user_id=?').run(discordId);
+      await interaction.editReply({ content: '🔗 No Roblox account is linked. Any pending /link code was cancelled.' });
       return;
     }
     withTransaction(conn, () => {
       conn.prepare('DELETE FROM roblox_links WHERE discord_user_id=?').run(discordId);
       conn.prepare('DELETE FROM link_codes WHERE discord_user_id=?').run(discordId);
+      conn.prepare('DELETE FROM chat_link_codes WHERE discord_user_id=?').run(discordId);
       queueRoleSync(conn, discordId, now());
     });
     let syncResult;
@@ -357,24 +299,24 @@ function createRobloxVipBridge(client, options = {}) {
     }
     try {
       if (interaction.commandName === 'link') await link(interaction);
-      else if (interaction.commandName === 'verify') await verify(interaction);
-      else await unlink(interaction);
+      else if (interaction.commandName === 'verify') {
+        await interaction.reply({ content: '🔗 Bio verification is retired. Run **/link** in Discord, then type **/link CODE** in the Roblox game chat.', flags: MessageFlags.Ephemeral });
+      } else await unlink(interaction);
     } catch (error) {
       const messages = {
-        VIP_SETUP_PENDING: 'VIP linking is not activated yet. Staff must configure the Roblox Open Cloud API key first; no verification code was created.',
-        USERNAME_INVALID: 'Enter a valid Roblox username (3–20 letters, numbers, or underscores).',
-        ROBLOX_API_UNAVAILABLE: 'Roblox could not verify that account right now. Please try again later; no link was created.',
-        ROBLOX_USER_NOT_FOUND: 'That exact Roblox username could not be found.',
-        ROBLOX_ALREADY_LINKED: 'That Roblox account is already linked to another Discord account.',
-        ALREADY_LINKED: 'Your Discord account is already linked. Use `/unlink` before linking another Roblox account.',
-        CODE_INVALID: 'That code is invalid or expired. Start again with `/link`.',
-        PROFILE_CODE_MISSING: 'I could not verify the code in your visible Roblox profile bio. Roblox may hide the bio because of its privacy settings. No link was created; use a different official verification method or make the bio visible, then try again.',
+        VIP_SETUP_PENDING: 'Linking is not fully configured yet. Ask staff to check the secure Roblox bridge settings.',
+        LINK_ALREADY_CONNECTED: 'Your Discord account is already linked. Use \`/unlink\` first.',
+        LINK_CODE_INVALID: 'Could not create a new code. Please try again later.',
       };
       const content = `🐾 ${messages[error?.code] || 'The VIP link could not be completed safely. Please try again later.'}`;
       if (interaction.deferred || interaction.replied) await interaction.editReply({ content });
       else await interaction.reply({ content, flags: MessageFlags.Ephemeral });
     }
     return true;
+  }
+
+  function desiredLinked(discordId) {
+    return Boolean(database().prepare('SELECT 1 FROM roblox_links WHERE discord_user_id=?').get(discordId));
   }
 
   function desiredVip(discordId) {
@@ -400,14 +342,24 @@ function createRobloxVipBridge(client, options = {}) {
         const guild = client?.guilds?.cache?.get(config.guildId);
         if (!guild || guild.id !== config.guildId) { await finishOutbox(discordId, outbox.revision, 'GUILD_UNAVAILABLE'); return { status: 'pending' }; }
         try {
-          const role = await guild.roles.fetch(config.vipRoleId);
-          if (!role || role.id !== config.vipRoleId || role.guild?.id !== config.guildId || role.managed) throw safeError('VIP_ROLE_INVALID');
           const me = await guild.members.fetchMe({ force: true });
           if (!me?.permissions?.has?.(P.ManageRoles)) throw safeError('MISSING_MANAGE_ROLES');
-          if (!me.roles?.highest?.comparePositionTo || me.roles.highest.comparePositionTo(role) <= 0) throw safeError('VIP_ROLE_HIERARCHY');
-          if (role.permissions?.has?.(P.Administrator) || role.permissions?.has?.(P.ManageRoles) ||
-              role.permissions?.has?.(P.ManageGuild) || role.permissions?.has?.(P.ManageChannels) ||
-              role.permissions?.has?.(P.BanMembers) || role.permissions?.has?.(P.KickMembers)) throw safeError('VIP_ROLE_PRIVILEGED');
+          async function safeRole(roleId) {
+            const role = await guild.roles.fetch(roleId);
+            if (!role || role.id !== roleId || role.guild?.id !== config.guildId || role.managed) {
+              throw safeError('VIP_ROLE_INVALID');
+            }
+            if (!me.roles?.highest?.comparePositionTo ||
+                me.roles.highest.comparePositionTo(role) <= 0) throw safeError('VIP_ROLE_HIERARCHY');
+            if (role.permissions?.has?.(P.Administrator) || role.permissions?.has?.(P.ManageRoles) ||
+                role.permissions?.has?.(P.ManageGuild) || role.permissions?.has?.(P.ManageChannels) ||
+                role.permissions?.has?.(P.BanMembers) || role.permissions?.has?.(P.KickMembers)) {
+              throw safeError('VIP_ROLE_PRIVILEGED');
+            }
+            return role;
+          }
+          const vipRole = await safeRole(config.vipRoleId);
+          const linkedRole = config.linkedRoleId ? await safeRole(config.linkedRoleId) : null;
           let member;
           try { member = await guild.members.fetch({ user: discordId, force: true }); }
           catch (error) {
@@ -418,10 +370,13 @@ function createRobloxVipBridge(client, options = {}) {
             throw safeError('MEMBER_FETCH_FAILED');
           }
           if (!member || member.user?.id !== discordId || member.guild?.id !== config.guildId) throw safeError('MEMBER_FETCH_FAILED');
-          const hasRole = member.roles.cache.has(config.vipRoleId);
-          if (hasRole !== wanted) {
-            if (wanted) await member.roles.add(config.vipRoleId, 'Verified Pet Crackers Roblox VIP status');
-            else await member.roles.remove(config.vipRoleId, 'Pet Crackers Roblox VIP status ended or account unlinked');
+          for (const [role, shouldHave, reason] of [
+            [vipRole, wanted, 'Pet Crackers confirmed server-side VIP status'],
+            ...(linkedRole ? [[linkedRole, desiredLinked(discordId), 'Verified Pet Crackers Roblox account link']] : []),
+          ]) {
+            if (member.roles.cache.has(role.id) === shouldHave) continue;
+            if (shouldHave) await member.roles.add(role.id, reason);
+            else await member.roles.remove(role.id, reason);
           }
           await finishOutbox(discordId, outbox.revision);
         } catch (error) {
@@ -461,8 +416,8 @@ function createRobloxVipBridge(client, options = {}) {
     });
   }
 
-  function respond(res, status, code) {
-    const body = JSON.stringify(code ? { ok: status < 400, code } : { ok: status < 400 });
+  function respond(res, status, code, extra = {}) {
+    const body = JSON.stringify({ ok: status < 400, ...(code ? { code } : {}), ...extra });
     res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'content-length': Buffer.byteLength(body) });
     res.end(body);
   }
@@ -484,7 +439,8 @@ function createRobloxVipBridge(client, options = {}) {
     if (String(req.headers.host || '').toLowerCase() !== config.endpoint.host.toLowerCase()) { respond(res, 400, 'HOST_INVALID'); return; }
     let url;
     try { url = new URL(req.url, config.endpoint); } catch { respond(res, 400, 'REQUEST_INVALID'); return; }
-    if (url.pathname !== '/roblox/vip-sync' || url.search || url.hash) { respond(res, 404, 'NOT_FOUND'); return; }
+    if (!['/roblox/vip-sync', '/roblox/account-link', '/roblox/link-status'].includes(url.pathname) ||
+        url.search || url.hash) { respond(res, 404, 'NOT_FOUND'); return; }
     if (req.method !== 'POST') { res.setHeader('allow', 'POST'); respond(res, 405, 'METHOD_NOT_ALLOWED'); return; }
     const type = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
     if (type !== 'application/json') { respond(res, 415, 'CONTENT_TYPE_INVALID'); return; }
@@ -495,6 +451,32 @@ function createRobloxVipBridge(client, options = {}) {
     catch (error) { respond(res, error?.code === 'BODY_TOO_LARGE' ? 413 : 400, error?.code || 'REQUEST_INVALID'); return; }
     let value;
     try { value = JSON.parse(body); } catch { respond(res, 400, 'JSON_INVALID'); return; }
+    if (url.pathname === '/roblox/link-status') {
+      let userId;
+      try { userId = normalizeLinkStatusPayload(value, config.universeId); }
+      catch { respond(res, 422, 'LINK_PAYLOAD_INVALID'); return; }
+      if (!underRateLimit('link-status:' + userId, 20)) { respond(res, 429, 'RATE_LIMITED'); return; }
+      respond(res, 200, 'STATUS', { linked: linkedRoblox(database(), userId) });
+      return;
+    }
+    if (url.pathname === '/roblox/account-link') {
+      let claim;
+      try { claim = normalizeChatLinkPayload(value, config.universeId, now()); }
+      catch { respond(res, 422, 'LINK_PAYLOAD_INVALID'); return; }
+      if (!underRateLimit('link-user:' + claim.userId, 8)) { respond(res, 429, 'RATE_LIMITED'); return; }
+      let result;
+      try { result = redeemChatCode(database(), claim, now(), queueRoleSync); }
+      catch (error) {
+        const conflict = ['LINK_ALREADY_CONNECTED', 'LINK_REVOKED', 'LINK_EVENT_REPLAY'].includes(error?.code);
+        respond(res, conflict ? 409 : 422, conflict ? 'LINK_CONFLICT' : 'LINK_CODE_INVALID');
+        return;
+      }
+      // A chat code links identity only; it never conveys VIP ownership.
+      // The game must send a *fresh* /roblox/vip-sync observation afterward.
+      void syncRole(result.discordId).catch(() => {});
+      respond(res, 200, result.status === 'duplicate' ? 'LINK_DUPLICATE' : 'LINKED', { linked: true });
+      return;
+    }
     const payload = (() => { try { return normalizeVipPayload(value, config, now()); } catch (error) { respond(res, 422, error?.code || 'PAYLOAD_INVALID'); return null; } })();
     if (!payload) return;
     if (!underRateLimit('user:' + payload.userId, RATE_LIMIT_PER_ROBLOX_USER)) { respond(res, 429, 'RATE_LIMITED'); return; }
@@ -562,7 +544,8 @@ function createRobloxVipBridge(client, options = {}) {
   return Object.freeze({ config, start, quiesce, stop, handleInteraction, memberJoined,
     _database: database, _syncRole: syncRole, _applyStatus: applyStatus,
     _normalizeVipPayload: value => normalizeVipPayload(value, config, now()),
-    _handleHttp: handleHttp, _resolveUsername: resolveUsername });
+    _handleHttp: handleHttp, _normalizeChatLink: value => normalizeChatLinkPayload(value, config.universeId, now()),
+    _redeemChatLink: value => redeemChatCode(database(), value, now(), queueRoleSync) });
 }
 
 module.exports = {
