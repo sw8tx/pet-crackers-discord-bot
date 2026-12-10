@@ -26,6 +26,7 @@ local needsCheck = {}
 local lastObservedAt = {}
 local lastChatLinkAt = {}
 local linkBusy = {}
+local linkQueryRevision = {}
 
 -- Only server-to-client status and client-to-server *codes* are replicated.
 -- Roblox supplies the sender Player to OnServerEvent; a client never provides
@@ -106,11 +107,15 @@ end
 
 local function refreshDiscordLink(player)
     if player.Parent ~= Players or game.GameId <= 0 then return end
+    local id = player.UserId
+    local revision = (linkQueryRevision[id] or 0) + 1
+    linkQueryRevision[id] = revision
     local result = postBridge("/link-status", {
-        userId = player.UserId,
+        userId = id,
         universeId = game.GameId,
     })
-    if player.Parent == Players and result and type(result.linked) == "boolean" then
+    if player.Parent == Players and revision == linkQueryRevision[id] and
+        result and type(result.linked) == "boolean" then
         player:SetAttribute("SPARKLE_DiscordLinked", result.linked)
     end
 end
@@ -236,6 +241,7 @@ local function submitLinkForPlayer(player, value)
         })
         if result and result.linked == true then
             if player.Parent == Players then
+                linkQueryRevision[userId] = (linkQueryRevision[userId] or 0) + 1
                 player:SetAttribute("SPARKLE_DiscordLinked", true)
                 notify(player, "LINKED")
                 -- The link event is NOT VIP proof. A fresh server-side pass
@@ -314,6 +320,7 @@ end)
 Players.PlayerRemoving:Connect(function(player)
     needsCheck[player.UserId] = nil
     linkBusy[player.UserId] = nil
+    linkQueryRevision[player.UserId] = nil
     lastChatLinkAt[player.UserId] = nil
     -- A departing player is NOT a revocation. Roles persist until server confirms false.
 end)
