@@ -33,7 +33,7 @@ local gui = make("ScreenGui", playerGui, {
     ResetOnSpawn = false,
     IgnoreGuiInset = false,
     ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
-    DisplayOrder = 20,
+    DisplayOrder = 50,
 })
 
 local avatarButton = make("TextButton", gui, {
@@ -80,7 +80,7 @@ local panel = make("Frame", gui, {
 round(panel, 15)
 make("UIStroke", panel, { Color = Color3.fromRGB(73, 78, 91), Thickness = 1 })
 
-make("TextLabel", panel, {
+local generalHeading = make("TextLabel", panel, {
     BackgroundTransparency = 1,
     Position = UDim2.fromOffset(16, 12),
     Size = UDim2.new(1, -50, 0, 27),
@@ -99,7 +99,7 @@ local close = make("TextButton", panel, {
     Font = Enum.Font.GothamBold,
     TextSize = 21,
 })
-make("Frame", panel, {
+local divider = make("Frame", panel, {
     BackgroundColor3 = RED,
     BorderSizePixel = 0,
     Position = UDim2.fromOffset(16, 42),
@@ -204,6 +204,43 @@ local note = make("TextLabel", panel, {
     TextXAlignment = Enum.TextXAlignment.Left,
     TextYAlignment = Enum.TextYAlignment.Top,
 })
+
+-- Reflow the same controls into a short card on landscape phones. This keeps
+-- the code field and LINK button on screen without shrinking touch targets.
+local function layoutProfile()
+    local viewport = gui.AbsoluteSize
+    local compact = viewport.Y < 500 or viewport.X < 600
+    local width = math.max(260, math.min(288, viewport.X - 20))
+    panel.Position = UDim2.new(1, -10, 0, compact and 8 or 113)
+    panel.Size = UDim2.fromOffset(width, compact and 284 or 345)
+    if not compact then return end
+
+    username.Position = UDim2.fromOffset(16, 49)
+    username.Size = UDim2.new(1, -32, 0, 23)
+    generalHeading.Position = UDim2.fromOffset(16, 73)
+    generalHeading.Size = UDim2.new(1, -32, 0, 16)
+    local compactRows = { 93, 112, 131, 150, 169 }
+    for i, field in ipairs({ fields.robloxId, fields.vip, fields.discord, fields.mode, fields.custom }) do
+        field.label.Position = UDim2.fromOffset(17, compactRows[i])
+        field.label.Size = UDim2.new(0.52, -13, 0, 18)
+        field.label.TextSize = 11
+        field.value.Position = UDim2.new(0.52, 0, 0, compactRows[i])
+        field.value.Size = UDim2.new(0.48, -17, 0, 18)
+        field.value.TextSize = 11
+    end
+    divider.Position = UDim2.fromOffset(16, 191)
+    codeBox.Position = UDim2.fromOffset(16, 201)
+    codeBox.Size = UDim2.new(1, -108, 0, 32)
+    submit.Position = UDim2.new(1, -85, 0, 201)
+    submit.Size = UDim2.fromOffset(69, 32)
+    note.Position = UDim2.fromOffset(16, 239)
+    note.Size = UDim2.new(1, -32, 0, 36)
+    note.TextSize = 10
+end
+layoutProfile()
+gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(layoutProfile)
+local camera = workspace.CurrentCamera
+if camera then camera:GetPropertyChangedSignal("ViewportSize"):Connect(layoutProfile) end
 
 local function refresh()
     local vip = player:GetAttribute("SPARKLE_IsVIP")
